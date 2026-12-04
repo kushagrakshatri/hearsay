@@ -103,8 +103,13 @@ object Brain {
         val asked = Timing.now()
         return withContext(asr) {
             val began = Timing.now(); asrLoadMs = 0
+            val before = engine?.lastSplit
             try { block() } finally {
-                t?.apply { asrWait = began - asked; asrLoad = asrLoadMs; asr = Timing.now() - began - asrLoadMs; speechEngine = engine?.backend }
+                t?.apply {
+                    asrWait = began - asked; asrLoad = asrLoadMs; asr = Timing.now() - began - asrLoadMs; speechEngine = engine?.backend
+                    engine?.lastSplit?.takeIf { it !== before }?.let { speechSplit = it }
+                    engine?.takeWarm()?.let { speechWarm = it }
+                }
             }
         }
     }
@@ -166,12 +171,17 @@ object Brain {
         return onAsr(t) { engine(models).transcribe(audio) }
     }
 
-    /** Live transcription for a dictation about to start, or null when speech runs in the cloud. */
-    fun liveSpeech(ctx: Context, models: ModelManager, scope: kotlinx.coroutines.CoroutineScope, style: Style = Style.POLISHED): LiveSpeech? =
-        if (CloudClient.speechOn(ctx) || !models.isReady(models.selected)) null
-        else LiveSpeech(scope, { engine(models).transcribe(it) }) { soFar ->
+    /**
+     * Live transcription for a dictation about to start (mic press), or null when speech runs in the cloud.
+     * Also queues a speech warm-up ahead of any live piece, so a short clip with no pause doesn't run cold.
+     */
+    fun liveSpeech(ctx: Context, models: ModelManager, scope: kotlinx.coroutines.CoroutineScope, style: Style = Style.POLISHED): LiveSpeech? {
+        if (CloudClient.speechOn(ctx) || !models.isReady(models.selected)) return null
+        scope.launch(asr) { runCatching { engine(models).warmUp() }.onFailure { Log.w(TAG, "speech warm-up failed", it) } }
+        return LiveSpeech(scope, { engine(models).transcribe(it) }) { soFar ->
             scope.launch(llm) { cleanAhead(ctx, soFar, style) }
         }
+    }
 
     /** Live cleanup: cleans the newest piece while the user keeps talking, if the model is already loaded. [llm] thread. */
     private fun cleanAhead(ctx: Context, soFar: List<String>, style: Style) {

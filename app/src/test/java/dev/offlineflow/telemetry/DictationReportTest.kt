@@ -105,4 +105,17 @@ class DictationReportTest {
         assertEquals(DictationReport.TEXT_MAX + 50, f.contexts.getValue("dictation")["raw_chars"])
         assertTrue(f.tags.values.all { it.length <= 200 })
     }
+
+    @Test fun speechSplitAndWarmUpGoInTheirOwnContext() {
+        val f = facts().copy(
+            speechSplit = dev.offlineflow.asr.SpeechSplit(fbankMs = 12, encoderMs = 380, decodeMs = 40, idleMs = 1500, audioMs = 4200),
+            speechWarm = dev.offlineflow.asr.SpeechWarm(ms = 1400, idleMs = 600_000),
+        )
+        val s = DictationReport.fields(f).contexts["speech"]!!
+        assertEquals(380L, s["encoder_ms"])
+        assertEquals(1500L, s["idle_before_ms"])
+        assertEquals(1400L, s["warmup_ms"])
+        assertEquals(600_000L, s["idle_before_warmup_ms"])
+        assertNull(DictationReport.fields(facts()).contexts["speech"])
+    }
 }

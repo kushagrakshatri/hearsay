@@ -11,6 +11,16 @@ interface SpeechEngine : AutoCloseable {
      */
     fun transcribeDetailed(samples: FloatArray, layer11: Layer11Request? = null): SpeechResult? = null
 
+    /**
+     * Runs a short silent clip through the model when it has been idle, so the first real run doesn't pay for
+     * memory the phone packed away or a cold CPU. Called at mic press, on the speech thread. Default: nothing.
+     */
+    fun warmUp() {}
+
+    /** Where the last transcription's time went, and the last warm-up; null when the engine can't say. */
+    val lastSplit: SpeechSplit? get() = null
+    fun takeWarm(): SpeechWarm? = null
+
     /** Which runtime ran the last transcription, in plain words for Settings ("own engine", "sherpa ..."); null = n/a. */
     val backend: String? get() = null
 }
@@ -42,3 +52,9 @@ class SpeechResult(
 ) {
     companion object { const val LAYER11_DIM = 1024 }
 }
+
+/** One transcription's time in ms (features, encoder, decoder loop) and how long the engine sat idle before it. */
+data class SpeechSplit(val fbankMs: Long, val encoderMs: Long, val decodeMs: Long, val idleMs: Long, val audioMs: Long)
+
+/** A warm-up at mic press: how long it took and how long the engine had been idle before it. */
+data class SpeechWarm(val ms: Long, val idleMs: Long)

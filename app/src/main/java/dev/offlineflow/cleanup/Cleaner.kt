@@ -7,7 +7,7 @@ interface Cleaner {
 
 /** Deterministic fallback: drops fillers, tidies spacing, capitalization and end punctuation. */
 object RulesCleaner : Cleaner {
-    private val fillers = Regex("""\b(um+|uh+|erm+|hmm+)\s*""", RegexOption.IGNORE_CASE)
+    private val fillers = Regex("""(?<![\w'-])(um+|uh+|erm+|hmm+)(?![\w'-])\s*""", RegexOption.IGNORE_CASE)
     private val bracketed = Regex("""\[[^\]]*]|\([^)]*\)""") // whisper's [BLANK_AUDIO], (laughs)
     private val spaces = Regex("""\s+""")
     private val spaceBeforePunct = Regex("""\s+([,.!?;:])""")

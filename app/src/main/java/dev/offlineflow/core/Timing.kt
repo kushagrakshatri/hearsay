@@ -37,6 +37,9 @@ class Timing {
     }
     /** Which runtime ran speech ("own engine", "sherpa (…)"), from the engine; null for Whisper or cloud speech. */
     @Volatile var speechEngine: String? = null
+    /** The final speech run's split (features / encoder / decoder, idle before it) and this dictation's warm-up. */
+    var speechSplit: dev.offlineflow.asr.SpeechSplit? = null
+    var speechWarm: dev.offlineflow.asr.SpeechWarm? = null
     var ranLlm = false
     var cloud = false
 
@@ -49,6 +52,7 @@ class Timing {
         add("speech ${secs(asr)}" + (if (audioMs > 0) " for ${secs(audioMs)} of audio" else "") +
             (if (liveAudioMs > 0) " (${secs(liveAudioMs)} done while you talked)" else "") +
             (speechEngine?.let { " on $it" } ?: ""))
+        speechWarm?.takeIf { it.ms >= MIN }?.let { add("speech warm-up at mic press ${secs(it.ms)}") }
         when {
             liveFailed -> add("live speech failed, redid the whole recording")
             livePauses == 0 -> add("no pause caught while talking")

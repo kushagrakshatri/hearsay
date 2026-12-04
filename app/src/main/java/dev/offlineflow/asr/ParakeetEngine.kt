@@ -31,10 +31,35 @@ class ParakeetEngine private constructor(
     override fun transcribe(samples: FloatArray, prompt: String?): String =
         transcribeDetailed(samples)?.text ?: sherpaTranscribe(samples)
 
+    /** Elapsed-realtime ms when the engine last finished a run (warm-up included); 0 = never ran. */
+    @Volatile private var lastRunEnd = 0L
+    @Volatile private var split: SpeechSplit? = null
+    @Volatile private var warm: SpeechWarm? = null
+    override val lastSplit: SpeechSplit? get() = split
+    override fun takeWarm(): SpeechWarm? = warm.also { warm = null }
+
+    private fun idleMs(now: Long) = if (lastRunEnd == 0L) -1L else now - lastRunEnd
+
+    override fun warmUp() {
+        val n = native ?: return
+        val began = android.os.SystemClock.elapsedRealtime()
+        val idle = idleMs(began)
+        if (idle in 0 until WARM_AFTER_IDLE_MS) return
+        runCatching { n.run(FloatArray(SAMPLE_RATE / 2)) }.onFailure { Log.w(TAG, "warm-up failed", it) }
+        val end = android.os.SystemClock.elapsedRealtime()
+        lastRunEnd = end
+        warm = SpeechWarm(end - began, idle)
+        Log.d(TAG, "warm-up ${end - began} ms after ${idle} ms idle")
+    }
+
     override fun transcribeDetailed(samples: FloatArray, layer11: Layer11Request?): SpeechResult? {
         val n = native ?: return null
+        val began = android.os.SystemClock.elapsedRealtime()
+        val idle = idleMs(began)
         return try {
             n.run(samples, layer11).also { r ->
+                lastRunEnd = android.os.SystemClock.elapsedRealtime()
+                split = SpeechSplit(r.fbankMs.toLong(), r.encoderMs.toLong(), r.decodeMs.toLong(), idle, samples.size * 1000L / SAMPLE_RATE)
                 Log.d(TAG, "own engine: %.2f s audio, fbank %.0f ms, encoder %.0f ms, decode %.0f ms, layer-11 rows %d".format(
                     samples.size / SAMPLE_RATE.toFloat(), r.fbankMs, r.encoderMs, r.decodeMs,
                     (r.layer11Tail?.size ?: 0) / SpeechResult.LAYER11_DIM + (r.layer11Words?.sumOf { it.size } ?: 0) / SpeechResult.LAYER11_DIM))
@@ -69,6 +94,8 @@ class ParakeetEngine private constructor(
     companion object {
         private const val TAG = "HearsayParakeet"
         private const val SAMPLE_RATE = 16_000
+        /** A warm-up runs only when the engine has been idle at least this long (a dictation just before is warm enough). */
+        private const val WARM_AFTER_IDLE_MS = 20_000L
 
         /** [useSherpa]: the Settings switch for the old recognizer. */
         fun load(dir: File, useSherpa: Boolean = false): ParakeetEngine {

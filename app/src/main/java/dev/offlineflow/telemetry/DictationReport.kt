@@ -58,6 +58,9 @@ data class DictationFacts(
     val raw: String,
     /** What was typed into the field. */
     val final: String,
+    /** The final speech run's split, and the warm-up run at mic press (null when none ran or the engine can't say). */
+    val speechSplit: dev.offlineflow.asr.SpeechSplit? = null,
+    val speechWarm: dev.offlineflow.asr.SpeechWarm? = null,
 )
 
 /** A Sentry event's fields, independent of the SDK. */
@@ -152,6 +155,7 @@ object DictationReport {
             "line" to f.dictationLine,
         )
         val contexts = linkedMapOf<String, Map<String, Any>>("dictation" to dictation)
+        speech(f)?.let { contexts["speech"] = it }
         f.run?.let { contexts["cleanup"] = run(it) + listOfNotNull(f.cleanupLine?.let { l -> "line" to l }) }
         f.pieceRun?.takeIf { it !== f.run }?.let { contexts["cleanup_last_piece"] = run(it) }
 
@@ -160,6 +164,17 @@ object DictationReport {
             "final_text" to f.final.take(TEXT_MAX),
         )
         return EventFields(tags, contexts, extras)
+    }
+
+    /** The speech engine's own numbers: the final run's features / encoder / decoder ms and idle time, and the warm-up. */
+    fun speech(f: DictationFacts): Map<String, Any>? {
+        val m = linkedMapOf<String, Any>()
+        f.speechSplit?.let {
+            m["run_audio_ms"] = it.audioMs; m["fbank_ms"] = it.fbankMs; m["encoder_ms"] = it.encoderMs
+            m["decode_ms"] = it.decodeMs; m["idle_before_ms"] = it.idleMs
+        }
+        f.speechWarm?.let { m["warmup_ms"] = it.ms; m["idle_before_warmup_ms"] = it.idleMs }
+        return m.takeIf { it.isNotEmpty() }
     }
 
     /** Every number of one model call ([RunStats]), with the prompt read split into setup and passes. */
