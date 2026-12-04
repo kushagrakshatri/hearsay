@@ -1,0 +1,290 @@
+dev.hearsay.debug/dev.offlineflow.bubble.BubbleService
+com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME
+     Bound services:{Service[label=Hearsay floating mic, feedbackType[FEEDBACK_GENERIC], capabilities=1, eventTypes=[TYPE_VIEW_CLICKED, TYPE_VIEW_FOCUSED, TYPE_VIEW_TEXT_CHANGED, TYPE_WINDOW_STATE_CHANGED, TYPE_VIEW_TEXT_SELECTION_CHANGED, TYPE_WINDOWS_CHANGED], notificationTimeout=100, requestA11yBtn=false]}
+     Enabled services:{{dev.hearsay.debug/dev.offlineflow.bubble.BubbleService}}
+[com.google.android.apps.messaging][com.google.android.googlequicksearchbox][com.google.android.as][com.google.android.apps.wellbeing][com.google.android.googlequicksearchbox][com.google.android.apps.nexuslauncher][com.google.android.tts][dev.hearsay.debug][com.google.android.inputmethod.latin]}]
+A11yWindow[AccessibilityWindowInfo[title=Hearsay Debug, displayId=0, id=1099, taskId=14, type=TYPE_APPLICATION, layer=0, region=SkRegion((0,0,1080,2400)), bounds=Rect(0, 0 - 1080, 2400), focused=true, active=true, pictureInPicture=false, transitionTime=415269, hasParent=false, isAnchored=false, hasChildren=false]]
+WindowInfo[WindowInfo[title=Hearsay Debug, displayId=0, taskId=14, type=1, layer=1, token=android.os.BinderProxy@90bf3f4, region=SkRegion((0,0,1080,2400)), bounds=Rect(0, 0 - 1080, 2400), parent=null, focused=true, children=null, accessibility anchor=9223372034707292159, pictureInPicture=false, watchOutsideTouch=false, mTransformMatrix=Matrix{[1.0, 0.0, 0.0][0.0, 1.0, 0.0][0.0, 0.0, 1.0]}, mMagnificationSpec=<scale:1.0,offsetX:0.0,offsetY:0.0>, locales=[en_US]]]
+Window attributes:[{1090=AccessibilityWindowAttributes{mAccessibilityWindowTitle=nullmLocales=[en_US]}, 1091=AccessibilityWindowAttributes{mAccessibilityWindowTitle=nullmLocales=[en_US]}, 1092=AccessibilityWindowAttributes{mAccessibilityWindowTitle=nullmLocales=[en_US]}, 1093=AccessibilityWindowAttributes{mAccessibilityWindowTitle=nullmLocales=[en_US]}, 1094=AccessibilityWindowAttributes{mAccessibilityWindowTitle=nullmLocales=[en_US]}, 1095=AccessibilityWindowAttributes{mAccessibilityWindowTitle=Navigation bar Edge PanelmLocales=[en_US]}, 1096=AccessibilityWindowAttributes{mAccessibilityWindowTitle=Navigation barmLocales=[en_US]}, 1097=AccessibilityWindowAttributes{mAccessibilityWindowTitle=HomemLocales=[en_US]}, 1098=AccessibilityWindowAttributes{mAccessibilityWindowTitle=nullmLocales=[en_US]}, 1099=AccessibilityWindowAttributes{mAccessibilityWindowTitle=Hearsay DebugmLocales=[en_US]}}]
+     Bound services:{Service[label=Hearsay floating mic, feedbackType[FEEDBACK_GENERIC], capabilities=1, eventTypes=[TYPE_VIEW_CLICKED, TYPE_VIEW_FOCUSED, TYPE_VIEW_TEXT_CHANGED, TYPE_WINDOW_STATE_CHANGED, TYPE_VIEW_TEXT_SELECTION_CHANGED, TYPE_WINDOWS_CHANGED], notificationTimeout=100, requestA11yBtn=false]}
+--------- beginning of system
+12-04 00:52:12.332   550   584 D AccessibilityManagerService: Ignoring non-encryption-aware service ComponentInfo{com.android.systemui.accessibility.accessibilitymenu/com.android.systemui.accessibility.accessibilitymenu.AccessibilityMenuService}
+12-04 00:52:13.776   550   584 D AccessibilityManagerService: Ignoring non-encryption-aware service ComponentInfo{com.android.systemui.accessibility.accessibilitymenu/com.android.systemui.accessibility.accessibilitymenu.AccessibilityMenuService}
+12-04 00:52:28.146   550  1226 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:52:29.450   550  2169 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:52:30.902   550  1985 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:52:31.944   550  1694 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:52:33.029   550  1987 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:52:34.080   550  1986 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:52:38.014   550  1516 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:52:39.052   550  1512 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:52:40.594   550  1516 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:52:41.658   550  1495 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:52:42.693   550  1512 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:52:43.704   550  1516 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:52:47.480   550  1520 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:52:48.544   550  1516 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:52:50.315   550   570 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:52:51.486   550  1694 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:52:52.694   550  1687 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:52:53.791   550   570 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:52:57.760   550  1687 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:52:58.831   550   636 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:53:00.457   550  1687 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:53:01.477   550  1694 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:53:02.486   550  1687 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:53:03.525   550  1516 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:53:07.326   550  1009 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:53:08.352   550  1520 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:53:09.689   550  2248 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:53:10.700   550  1516 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:53:11.678   550  2248 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:53:12.704   550  1987 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:53:16.446   550  1520 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:53:17.467   550  1520 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:53:18.853   550  1694 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:53:19.876   550  1987 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:53:20.891   550  1694 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:53:21.904   550  1516 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:53:25.630   550  2248 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:53:26.655   550  1695 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:53:27.892   550  2248 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:53:28.903   550  1516 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:53:29.906   550  1520 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:53:30.915   550  1695 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:53:34.639   550  1520 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:53:35.664   550  1033 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:53:38.678   550  1516 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:53:39.705   550  1687 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:53:42.717   550  1694 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:53:43.747   550  1520 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:53:46.788   550  1987 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:53:47.810   550  1516 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:53:52.310   550  2248 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:53:53.355   550  2248 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:53:54.335   550   569 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:53:55.366   550  1687 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:53:59.097   550  1687 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:54:00.118   550  1009 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:54:02.426   550  1009 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:54:03.456   550   569 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:54:04.434   550  1687 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:54:05.476   550  1687 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:54:09.198   550  1009 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:54:10.212   550  1009 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:54:12.468   550  1518 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:54:13.495   550  2248 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:54:14.472   550  1518 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:54:15.497   550  1009 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:54:19.222   550  1009 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:54:20.235   550  1521 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:54:22.496   550  1033 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:54:23.519   550  1009 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:54:24.490   550  1987 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:54:25.511   550  2249 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:54:29.231   550  1033 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:54:30.239   550   569 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:54:32.496   550  1033 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:54:33.529   550  1009 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:54:34.495   550  1987 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:54:35.518   550  1687 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:54:37.821   550  2249 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:54:38.968   550  2249 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:54:42.691   550  1033 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:54:43.705   550  1687 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:54:53.389   550  1004 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:54:54.417   550  1521 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:54:55.637   550  1515 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:54:56.652   550  1515 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:54:57.626   550  1521 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:54:58.637   550  1518 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:55:02.359   550  1521 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:55:03.372   550  1515 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:55:04.586   550  1693 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:55:05.599   550  1009 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:55:06.573   550  1521 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:55:07.586   550  1009 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:55:11.311   550  1009 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:55:12.328   550  1009 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:55:13.547   550  1515 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:55:14.566   550  1009 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:55:15.542   550  1226 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:55:16.556   550  1515 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:55:20.279   550  1693 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:55:21.310   550  1693 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:55:22.530   550  1515 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:55:23.545   550  1693 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:55:24.519   550  1518 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:55:25.532   550  1009 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:55:29.252   550  1518 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:55:30.264   550  1693 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:55:31.481   550  1518 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:55:32.504   550  1693 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:55:33.473   550  1693 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:55:34.484   550  1693 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:55:38.209   550  1521 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:55:39.224   550  2249 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:55:40.440   550  1518 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:55:41.453   550  2249 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:55:42.430   550  2249 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:55:43.459   550  1518 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:55:47.179   550  1226 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:55:48.195   550  1693 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:55:49.410   550  1515 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:55:50.441   550  1693 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:55:51.420   550  1004 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:55:52.433   550  1004 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:55:56.161   550  1693 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:55:57.187   550  1004 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:56:00.307   550  1004 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:56:01.376   550  1226 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:56:04.449   550  1693 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:56:05.474   550  1693 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:56:08.531   550  1693 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:56:09.564   550  1521 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:56:14.020   550  1987 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:56:15.065   550  1694 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:56:16.050   550  1694 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:56:17.103   550  1009 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:56:20.840   550  1686 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:56:21.857   550  1511 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:56:24.167   550  2169 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:56:25.202   550  1694 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:56:26.178   550  1686 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:56:27.203   550  1694 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:56:30.933   550  1686 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:56:31.970   550  1686 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:56:34.236   550  2169 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:56:35.259   550  1515 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:56:36.237   550  1009 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:56:37.263   550  1516 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:56:40.988   550  1516 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:56:42.001   550  1511 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:56:44.279   550  1686 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:56:45.317   550  1686 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:56:46.293   550  1516 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:56:47.320   550  1516 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:56:51.044   550  1515 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:56:52.059   550  1987 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:56:54.317   550  1516 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:56:55.349   550  2169 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:56:56.328   550  1987 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:56:57.354   550  1518 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:56:59.716   550  1516 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:57:00.824   550  1987 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:57:04.545   550  1987 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:57:05.556   550  1009 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:57:12.087   550  1516 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:57:13.129   550  2169 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:57:14.111   550  1009 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:57:15.148   550  2169 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:57:17.384   550  1009 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:57:18.426   550  1515 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:57:19.411   550  1693 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:57:20.438   550  2169 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:57:23.696   550   570 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:57:24.730   550  1987 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:57:25.704   550  1009 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:57:26.729   550  1009 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:57:28.951   550  1515 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:57:29.962   550  1693 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:57:30.938   550  1693 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:57:31.951   550  1009 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:57:34.179   550  1686 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:57:35.192   550  1693 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:57:36.170   550  1009 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:57:37.184   550  1693 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:57:45.425   550   570 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:57:46.440   550   570 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:57:55.072   550  1987 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:57:56.108   550  1515 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:57:57.332   550  1515 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:57:58.363   550   570 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:57:59.331   550   570 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:58:00.359   550  1987 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:58:05.083   550  1033 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:58:06.117   550  1521 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:58:08.895   550  2248 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:58:09.953   550  1515 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:58:17.517   550  1687 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:58:18.540   550  1518 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:58:20.802   550  1518 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:58:21.828   550  1518 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:58:29.387   550  1694 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:58:30.418   550  1694 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:58:31.392   550  1516 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:58:32.412   550  1588 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:58:37.142   550  1693 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:58:38.164   550  1033 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+--------- beginning of main
+12-04 00:58:41.510  7296  7296 I HearsayBubble: connected 263198092
+12-04 00:58:47.850  7468  7468 I HearsayBubble: connected 139647367
+12-04 00:58:56.545   550  1688 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:58:56.546  7468  7468 I HearsayBubble: unbind 139647367
+12-04 00:58:56.547  7468  7468 I HearsayBubble: destroy 139647367
+12-04 00:58:56.547  7468  7468 I HearsayBubble: java.lang.Throwable: where
+12-04 00:58:56.547  7468  7468 I HearsayBubble: 	at dev.offlineflow.bubble.BubbleService.onDestroy(BubbleService.kt:672)
+12-04 00:58:56.547  7468  7468 I HearsayBubble: 	at android.app.ActivityThread.handleStopService(ActivityThread.java:5177)
+12-04 00:58:56.547  7468  7468 I HearsayBubble: 	at android.app.ActivityThread.-$$Nest$mhandleStopService(Unknown Source:0)
+12-04 00:58:56.547  7468  7468 I HearsayBubble: 	at android.app.ActivityThread$H.handleMessage(ActivityThread.java:2477)
+12-04 00:58:56.547  7468  7468 I HearsayBubble: 	at android.os.Handler.dispatchMessage(Handler.java:107)
+12-04 00:58:56.547  7468  7468 I HearsayBubble: 	at android.os.Looper.loopOnce(Looper.java:232)
+12-04 00:58:56.547  7468  7468 I HearsayBubble: 	at android.os.Looper.loop(Looper.java:317)
+12-04 00:58:56.547  7468  7468 I HearsayBubble: 	at android.app.ActivityThread.main(ActivityThread.java:8705)
+12-04 00:58:56.547  7468  7468 I HearsayBubble: 	at java.lang.reflect.Method.invoke(Native Method)
+12-04 00:58:56.547  7468  7468 I HearsayBubble: 	at com.android.internal.os.RuntimeInit$MethodAndArgsCaller.run(RuntimeInit.java:580)
+12-04 00:58:56.547  7468  7468 I HearsayBubble: 	at com.android.internal.os.ZygoteInit.main(ZygoteInit.java:886)
+12-04 00:58:57.570   550  1688 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:58:57.579  7468  7468 I HearsayBubble: connected 52960437
+12-04 00:58:58.826   550  1986 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:58:58.828  7468  7468 I HearsayBubble: unbind 52960437
+12-04 00:58:58.828  7468  7468 I HearsayBubble: destroy 52960437
+12-04 00:58:58.828  7468  7468 I HearsayBubble: java.lang.Throwable: where
+12-04 00:58:58.828  7468  7468 I HearsayBubble: 	at dev.offlineflow.bubble.BubbleService.onDestroy(BubbleService.kt:672)
+12-04 00:58:58.828  7468  7468 I HearsayBubble: 	at android.app.ActivityThread.handleStopService(ActivityThread.java:5177)
+12-04 00:58:58.828  7468  7468 I HearsayBubble: 	at android.app.ActivityThread.-$$Nest$mhandleStopService(Unknown Source:0)
+12-04 00:58:58.828  7468  7468 I HearsayBubble: 	at android.app.ActivityThread$H.handleMessage(ActivityThread.java:2477)
+12-04 00:58:58.828  7468  7468 I HearsayBubble: 	at android.os.Handler.dispatchMessage(Handler.java:107)
+12-04 00:58:58.828  7468  7468 I HearsayBubble: 	at android.os.Looper.loopOnce(Looper.java:232)
+12-04 00:58:58.828  7468  7468 I HearsayBubble: 	at android.os.Looper.loop(Looper.java:317)
+12-04 00:58:58.828  7468  7468 I HearsayBubble: 	at android.app.ActivityThread.main(ActivityThread.java:8705)
+12-04 00:58:58.828  7468  7468 I HearsayBubble: 	at java.lang.reflect.Method.invoke(Native Method)
+12-04 00:58:58.828  7468  7468 I HearsayBubble: 	at com.android.internal.os.RuntimeInit$MethodAndArgsCaller.run(RuntimeInit.java:580)
+12-04 00:58:58.828  7468  7468 I HearsayBubble: 	at com.android.internal.os.ZygoteInit.main(ZygoteInit.java:886)
+12-04 00:58:59.848   550  1986 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:58:59.862  7468  7468 I HearsayBubble: connected 198598616
+12-04 00:59:00.847   550  1986 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:59:00.848  7468  7468 I HearsayBubble: unbind 198598616
+12-04 00:59:00.848  7468  7468 I HearsayBubble: destroy 198598616
+12-04 00:59:00.848  7468  7468 I HearsayBubble: java.lang.Throwable: where
+12-04 00:59:00.848  7468  7468 I HearsayBubble: 	at dev.offlineflow.bubble.BubbleService.onDestroy(BubbleService.kt:672)
+12-04 00:59:00.848  7468  7468 I HearsayBubble: 	at android.app.ActivityThread.handleStopService(ActivityThread.java:5177)
+12-04 00:59:00.848  7468  7468 I HearsayBubble: 	at android.app.ActivityThread.-$$Nest$mhandleStopService(Unknown Source:0)
+12-04 00:59:00.848  7468  7468 I HearsayBubble: 	at android.app.ActivityThread$H.handleMessage(ActivityThread.java:2477)
+12-04 00:59:00.848  7468  7468 I HearsayBubble: 	at android.os.Handler.dispatchMessage(Handler.java:107)
+12-04 00:59:00.848  7468  7468 I HearsayBubble: 	at android.os.Looper.loopOnce(Looper.java:232)
+12-04 00:59:00.848  7468  7468 I HearsayBubble: 	at android.os.Looper.loop(Looper.java:317)
+12-04 00:59:00.848  7468  7468 I HearsayBubble: 	at android.app.ActivityThread.main(ActivityThread.java:8705)
+12-04 00:59:00.848  7468  7468 I HearsayBubble: 	at java.lang.reflect.Method.invoke(Native Method)
+12-04 00:59:00.848  7468  7468 I HearsayBubble: 	at com.android.internal.os.RuntimeInit$MethodAndArgsCaller.run(RuntimeInit.java:580)
+12-04 00:59:00.848  7468  7468 I HearsayBubble: 	at com.android.internal.os.ZygoteInit.main(ZygoteInit.java:886)
+12-04 00:59:01.871   550   570 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:59:01.878  7468  7468 I HearsayBubble: connected 7375767
+12-04 00:59:03.531   550   550 W AccessibilityManagerService:  wait for adding window timeout: 1108
+12-04 00:59:07.132   550  1694 D AccessibilityManagerService: changeCurrentUserForTestAutomationIfNeededLocked(0): ignoring because device doesn't support visible background users
+12-04 00:59:07.132  7468  7468 I HearsayBubble: unbind 7375767
+12-04 00:59:07.132  7468  7468 I HearsayBubble: destroy 7375767
+12-04 00:59:07.132  7468  7468 I HearsayBubble: java.lang.Throwable: where
+12-04 00:59:07.132  7468  7468 I HearsayBubble: 	at dev.offlineflow.bubble.BubbleService.onDestroy(BubbleService.kt:672)
+12-04 00:59:07.132  7468  7468 I HearsayBubble: 	at android.app.ActivityThread.handleStopService(ActivityThread.java:5177)
+12-04 00:59:07.132  7468  7468 I HearsayBubble: 	at android.app.ActivityThread.-$$Nest$mhandleStopService(Unknown Source:0)
+12-04 00:59:07.132  7468  7468 I HearsayBubble: 	at android.app.ActivityThread$H.handleMessage(ActivityThread.java:2477)
+12-04 00:59:07.132  7468  7468 I HearsayBubble: 	at android.os.Handler.dispatchMessage(Handler.java:107)
+12-04 00:59:07.132  7468  7468 I HearsayBubble: 	at android.os.Looper.loopOnce(Looper.java:232)
+12-04 00:59:07.132  7468  7468 I HearsayBubble: 	at android.os.Looper.loop(Looper.java:317)
+12-04 00:59:07.132  7468  7468 I HearsayBubble: 	at android.app.ActivityThread.main(ActivityThread.java:8705)
+12-04 00:59:07.132  7468  7468 I HearsayBubble: 	at java.lang.reflect.Method.invoke(Native Method)
+12-04 00:59:07.132  7468  7468 I HearsayBubble: 	at com.android.internal.os.RuntimeInit$MethodAndArgsCaller.run(RuntimeInit.java:580)
+12-04 00:59:07.132  7468  7468 I HearsayBubble: 	at com.android.internal.os.ZygoteInit.main(ZygoteInit.java:886)
+12-04 00:59:08.152   550  1688 D AccessibilityManagerService: restoreCurrentUserForTestAutomationIfNeededLocked(): ignoring because device doesn't support visible background users
+12-04 00:59:08.158  7468  7468 I HearsayBubble: connected 206365171
