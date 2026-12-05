@@ -1,0 +1,62 @@
+# Builds the LiteRT-LM Android JNI library from upstream main (pinned), because the
+# Kotlin SessionConfig.applyPromptTemplate switch (answer prefill) is not in a Maven
+# release yet (0.20.1 lacks it). Manual run only. Output: artifact litertlm-main
+# (jni/arm64-v8a/liblitertlm_jni.so + the matching Kotlin sources). Drop this once
+# a release with applyPromptTemplate ships.
+name: litertlm-main
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: LiteRT-LM commit
+        default: 54d04ba334708ce2a6671636d716d8fd9a276622
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - name: Free disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/node_modules/@angular /opt/hostedtoolcache/CodeQL || true
+          df -h /
+      - name: Checkout LiteRT-LM
+        uses: actions/checkout@v4
+        with:
+          repository: google-ai-edge/LiteRT-LM
+          ref: ${{ inputs.ref }}
+          lfs: true
+          path: lrt
+      - name: Rust
+        run: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+      - name: Bazelisk
+        run: npm install -g @bazel/bazelisk
+      - name: NDK
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r28b
+          add-to-path: false
+      - name: Android env
+        run: |
+          echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> $GITHUB_ENV
+          echo "ANDROID_NDK_HOME=${{ steps.ndk.outputs.ndk-path }}" >> $GITHUB_ENV
+      - name: Build JNI (arm64)
+        working-directory: lrt
+        run: |
+          bazelisk build --config=android_arm64 --deleted_packages=swift \
+            //kotlin/java/com/google/ai/edge/litertlm/jni:litertlm_jni 2>&1 | tail -200
+          ls -la bazel-bin/kotlin/java/com/google/ai/edge/litertlm/jni/
+      - name: Package
+        run: |
+          mkdir -p out/jni/arm64-v8a out/kotlin
+          cp lrt/bazel-bin/kotlin/java/com/google/ai/edge/litertlm/jni/liblitertlm_jni.so out/jni/arm64-v8a/
+          cp lrt/kotlin/java/com/google/ai/edge/litertlm/*.kt out/kotlin/
+          cp lrt/LICENSE out/
+          echo "${{ inputs.ref }}" > out/REF
+          ls -laR out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: litertlm-main
+          path: out
