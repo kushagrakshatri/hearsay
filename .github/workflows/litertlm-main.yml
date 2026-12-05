@@ -5,6 +5,9 @@
 # a release with applyPromptTemplate ships.
 name: litertlm-main
 on:
+  push:
+    branches: [litert/from-main]
+    paths: ['.github/workflows/litertlm-main.yml']
   workflow_dispatch:
     inputs:
       ref:
@@ -25,7 +28,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: google-ai-edge/LiteRT-LM
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.ref || '54d04ba334708ce2a6671636d716d8fd9a276622' }}
           lfs: true
           path: lrt
       - name: Rust
@@ -54,7 +57,7 @@ jobs:
           cp lrt/bazel-bin/kotlin/java/com/google/ai/edge/litertlm/jni/liblitertlm_jni.so out/jni/arm64-v8a/
           cp lrt/kotlin/java/com/google/ai/edge/litertlm/*.kt out/kotlin/
           cp lrt/LICENSE out/
-          echo "${{ inputs.ref }}" > out/REF
+          echo "${{ inputs.ref || '54d04ba334708ce2a6671636d716d8fd9a276622' }}" > out/REF
           ls -laR out
       - uses: actions/upload-artifact@v4
         with:
