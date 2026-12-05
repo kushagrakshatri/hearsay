@@ -65,6 +65,13 @@ class LlmCleaner private constructor(
         // Sentence-by-sentence live cleanup (testing switch): finish the open tail.
         if (usesOpenTail && style != Style.VERBATIM && pieces != null && pieces.isNotEmpty() && Joins.join(pieces) == raw.trim()) {
             val t = tailFor(pieces, style)
+            // Nothing was cleaned while talking (or the pieces no longer match): one whole-text
+            // pass is far faster than replaying every piece now (Dec 5: 9 pieces took 31 s).
+            if (t.pieceCount == 0 && pieces.size > 2) {
+                tail = null
+                lastLive = mapOf("mode" to "open_tail_whole", "pieces" to pieces.size)
+                return cleanWhole(raw, style, names)
+            }
             lastReused = t.pieceCount; lastPieces = pieces.size
             t.add(pieces)
             tail = null
@@ -84,6 +91,11 @@ class LlmCleaner private constructor(
             if (lastStatus == null) lastStatus = lastPieceRun?.let { CleanupStatus.line(modelName, it, piece = true) }
             return if (zeroShot) Lists.format(if (style == Style.CASUAL) casualEnding(out) else out) else out
         }
+        return cleanWhole(raw, style, names)
+    }
+
+    /** One pass over the whole text in [style], with [names] hints. */
+    private fun cleanWhole(raw: String, style: Style, names: List<String>): String {
         val out = cleanWith(raw, style) { input, words ->
             val note = if (zeroShot) null else namesNote(hints(learned + names, input))
             llm.complete(prefixFor(style), note, input, maxTokens = words * 2 + 32).let(::strip)

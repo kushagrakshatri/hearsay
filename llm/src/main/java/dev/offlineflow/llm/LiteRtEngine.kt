@@ -86,7 +86,7 @@ class LiteRtEngine private constructor(
     private fun baseFor(handle: Int): Conversation? {
         if (!policy.on) return null
         if (baseHandle == handle) base?.let { return it }
-        closeBase(); closeSessionBase()
+        closeBase() // the answer-prefill session stays: both kinds are kept (Dec 5, switching re-read ~400 tokens)
         val p = prompts[handle]
         return try {
             val t0 = System.nanoTime()
@@ -144,7 +144,7 @@ class LiteRtEngine private constructor(
      * Answer prefill (Session API, prompt template off): one session per prepared prompt holds the
      * system prompt and examples, written out in Gemma 4's chat format; each call copies it, reads
      * the user's turn plus the start of the answer, and writes only the rest. Only one prefilled
-     * prompt is kept at a time, conversation or session, to keep memory as before.
+     * prompt of each kind is kept (one conversation, one session), so switching between them costs nothing.
      */
     private var sessionBase: Session? = null
     private var sessionHandle = -1
@@ -154,13 +154,20 @@ class LiteRtEngine private constructor(
 
     private fun sessionFor(handle: Int): Session {
         if (sessionHandle == handle) sessionBase?.let { return it }
-        closeSessionBase(); closeBase()
+        closeSessionBase() // the conversation base stays: both kinds are kept
         val p = prompts[handle]
-        val s = engine.createSession(SessionConfig(
+        fun create() = engine.createSession(SessionConfig(
             samplerConfig = SamplerConfig(topK = 1, topP = 1.0, temperature = 0.0),
             maxOutputTokens = 512,
             applyPromptTemplate = false,
         ))
+        val s = try { create() } catch (t: Throwable) {
+            // A build that allows one prefilled prompt at a time: drop the conversation one and retry.
+            if (base == null) throw t
+            Log.w(TAG, "can't open a session beside the prefilled conversation; closing it and retrying", t)
+            Diagnostics.problem("litert: session beside conversation refused", t, mapOf("backend" to backend))
+            closeBase(); create()
+        }
         try {
             // BOS is added by the session on its first read.
             s.runPrefill(listOf(InputData.Text(gemmaPrefix(p.system, p.examples))))

@@ -213,8 +213,13 @@ object Brain {
         var note: String? = null
         suspend fun local() = onLlm(t) {
             when (val c = cleaner(models, saved)) {
+                // Live pieces were cleaned with the saved dictionary only (cleanAhead), so the final
+                // pass matches them in that form; on-screen names are fixed on the output. Applying the
+                // names first changed word counts ("on device" -> "On-Device"), broke the match and
+                // replayed every piece at release (Dec 5: 31 s for 9 pieces).
                 is LlmCleaner -> respell(ctx, c, fix(c.also { it.openTailOn = dev.offlineflow.Prefs.openTailCleanup(ctx) }
-                    .clean(heard, style, names, pieces?.map(::fix))), saved, names)
+                    .let { if (pieces != null) it.clean(saved.apply(raw), style, names, pieces.map(saved::apply))
+                           else it.clean(heard, style, names) })), saved, names)
                     .also { dev.offlineflow.Prefs.recordCleanup(ctx, c.lastStatus); t?.livePieces(c) }
                 else -> fix(rules(heard, style))
             }
