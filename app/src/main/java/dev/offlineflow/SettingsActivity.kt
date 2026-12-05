@@ -269,6 +269,9 @@ class SettingsActivity : AppCompatActivity() {
                     switch("Send test logs to developer (testing builds)", Prefs.sendTestLogs(context)) { Prefs.setSendTestLogs(context, it) },
                     ui.hint("Sends crash reports, engine fallbacks and, for each dictation, its timings, what you said and " +
                         "what Hearsay typed, so the developer can fix mistakes. Public builds don't include this."),
+                    switch("Sentence-by-sentence live cleanup", Prefs.openTailCleanup(context)) { Prefs.setOpenTailCleanup(context, it) },
+                    ui.hint("With Best on the graphics chip: cleans what you've said so far as whole sentences while you " +
+                        "talk, instead of each pause on its own, and only writes the words still changing. Off: the old way."),
                 ))
             }
 

@@ -354,7 +354,7 @@ class OfflineFlowIME : InputMethodService() {
         val s = style
         if (CloudText.on(this)) return // cloud cleanup: keep the local LLM unloaded
         scope.launch(llmDispatcher) {
-            runCatching { (cleanerForSelected() as? LlmCleaner)?.warm(s) }
+            runCatching { (cleanerForSelected() as? LlmCleaner)?.apply { openTailOn = dev.offlineflow.Prefs.openTailCleanup(this@OfflineFlowIME) }?.warm(s) }
                 .onFailure { Log.e(TAG, "cleanup model load failed", it) }
         }
     }

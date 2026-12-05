@@ -99,6 +99,14 @@ object Prefs {
     }
 
     /**
+     * Testing: sentence-by-sentence live cleanup (cleanup/OpenTail) for Gemma on the graphics chip.
+     * On by default in testing builds; public builds keep today's piece-by-piece cleanup.
+     */
+    fun openTailCleanup(c: Context): Boolean =
+        dev.offlineflow.telemetry.Telemetry.available && p(c).getBoolean("open_tail_cleanup", true)
+    fun setOpenTailCleanup(c: Context, on: Boolean) = p(c).edit().putBoolean("open_tail_cleanup", on).apply()
+
+    /**
      * Testing builds: send diagnostics (crashes, engine fallbacks, each dictation's timings and
      * text) to the developer's Sentry. On by default when the build has a DSN; absent from public builds.
      */

@@ -2,7 +2,7 @@ name: Android build
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'litert/**']
   pull_request:
   workflow_dispatch:
     inputs:
@@ -41,8 +41,8 @@ jobs:
         with:
           name: hearsay-debug-apk
           path: app/build/outputs/apk/debug/*.apk
-      - name: Build signed release APK + AAB (main only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - name: Build signed release APK + AAB (main, and litert/ test branches)
+        if: github.event_name == 'push'
         env:
           HEARSAY_SIGNING_PASSWORD: ${{ secrets.HEARSAY_SIGNING_PASSWORD }}
           HEARSAY_SENTRY_DSN: ${{ secrets.HEARSAY_SENTRY_DSN }}
@@ -56,6 +56,16 @@ jobs:
           cp app/build/outputs/apk/release/app-release.apk hearsay.apk
           cp app/build/outputs/bundle/release/app-release.aab hearsay.aab
           ls -l hearsay.apk hearsay.aab
+      - name: Publish test pre-release (litert/ branches; never "latest")
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/litert/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk hearsay-debug.apk
+          gh release create "test-${{ github.run_number }}" hearsay-debug.apk $(ls hearsay.apk 2>/dev/null) \
+            --repo "${{ github.repository }}" --target "${{ github.sha }}" --prerelease --latest=false \
+            --title "Hearsay test build ${{ github.run_number }} (${{ github.ref_name }})" \
+            --notes "Test build of ${{ github.sha }} from ${{ github.ref_name }}. Not a release; main's builds stay the latest."
       - name: Publish release (main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:

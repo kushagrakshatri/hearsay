@@ -32,6 +32,8 @@ data class RunStats(
     val copyingOff: Boolean = false,
     /** The first try failed and the call was redone on a fresh conversation. */
     val retried: Boolean = false,
+    /** Answer prefill: words of the answer given to the model rather than written by it; null when none were. */
+    val answerStartWords: Int? = null,
     /** Time to copy the prefilled prompt for this call (outside [ms]); null when it wasn't copied or measured. */
     val copyMs: Long? = null,
     /** Runs of the model's fixed-size prefill graph that reading [promptTokens] took; null when unknown. */

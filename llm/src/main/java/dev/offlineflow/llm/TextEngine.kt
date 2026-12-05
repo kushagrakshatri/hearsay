@@ -27,6 +27,23 @@ interface TextEngine : AutoCloseable {
      */
     fun warm(handle: Int) {}
 
+    /**
+     * Whether [continueAnswer] works here: the model's answer can be started with given words, so
+     * only the rest is written (LiteRT-LM with Gemma 4; built from upstream main).
+     */
+    val canPrefillAnswer: Boolean get() = false
+
+    /**
+     * Like [complete] with no note, but the model's answer already begins with [answerStart]: those
+     * words are read, not written again. Returns only what the model writes after them (often
+     * starting with a space). Throws when [canPrefillAnswer] is false or the call fails.
+     */
+    fun continueAnswer(handle: Int, user: String, answerStart: String, maxTokens: Int): String =
+        throw UnsupportedOperationException("answer prefill not supported by $backend")
+
+    /** Like [warm], for prompts used with [continueAnswer]. */
+    fun warmForAnswer(handle: Int) = warm(handle)
+
     /** What the last [complete] did (chip, speed-up, timing); null before the first call. */
     val lastRun: RunStats? get() = null
 }

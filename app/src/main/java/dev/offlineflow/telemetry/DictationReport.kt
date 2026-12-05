@@ -61,6 +61,8 @@ data class DictationFacts(
     /** The final speech run's split, and the warm-up run at mic press (null when none ran or the engine can't say). */
     val speechSplit: dev.offlineflow.asr.SpeechSplit? = null,
     val speechWarm: dev.offlineflow.asr.SpeechWarm? = null,
+    /** Sentence-by-sentence live cleanup's numbers; null when it didn't run. */
+    val cleanLive: Map<String, Any>? = null,
 )
 
 /** A Sentry event's fields, independent of the SDK. */
@@ -158,6 +160,7 @@ object DictationReport {
         speech(f)?.let { contexts["speech"] = it }
         f.run?.let { contexts["cleanup"] = run(it) + listOfNotNull(f.cleanupLine?.let { l -> "line" to l }) }
         f.pieceRun?.takeIf { it !== f.run }?.let { contexts["cleanup_last_piece"] = run(it) }
+        f.cleanLive?.let { contexts["live_cleanup"] = it }
 
         val extras = linkedMapOf<String, Any>(
             "raw_transcript" to f.raw.take(TEXT_MAX),
@@ -203,6 +206,7 @@ object DictationReport {
             "copying_off" to s.copyingOff,
             "retried" to s.retried,
             "copy_ms" to s.copyMs,
+            "answer_start_words" to s.answerStartWords,
             "decode_ms" to s.decodeMs,
             "outside_ms" to s.aroundMs,
             "first_read_tokens" to s.firstReadTokens,

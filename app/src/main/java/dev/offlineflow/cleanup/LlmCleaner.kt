@@ -61,6 +61,18 @@ class LlmCleaner private constructor(
     fun clean(raw: String, style: Style, names: List<String> = emptyList(), pieces: List<String>? = null): String {
         lastStatus = null; lastRun = null
         lastReused = 0; lastPieces = 0
+        lastLive = null
+        // Sentence-by-sentence live cleanup (testing switch): finish the open tail.
+        if (usesOpenTail && style != Style.VERBATIM && pieces != null && pieces.isNotEmpty() && Joins.join(pieces) == raw.trim()) {
+            val t = tailFor(pieces, style)
+            lastReused = t.pieceCount; lastPieces = pieces.size
+            t.add(pieces)
+            tail = null
+            lastLive = mapOf("mode" to "open_tail", "open_words_at_release" to t.openWords, "answer_start_words" to t.fixedWords,
+                "fuse_trips" to t.fuseTrips, "model_calls" to t.calls)
+            if (lastStatus == null) lastStatus = lastPieceRun?.let { CleanupStatus.line(modelName, it, piece = true) }
+            return t.text()
+        }
         // Live cleanup: reuse the stretches cleaned while the user was talking.
         if (cleansLive && style != Style.VERBATIM && pieces != null && pieces.isNotEmpty() &&
             Joins.join(pieces) == raw.trim()) {
@@ -107,6 +119,7 @@ class LlmCleaner private constructor(
      */
     fun cleanAhead(pieces: List<String>, style: Style) {
         if (!cleansLive || style == Style.VERBATIM) return
+        if (usesOpenTail) { tailFor(pieces, style).add(pieces); return }
         Pieces.units(pieces).lastOrNull()?.let { unit(it, style, emptyList()) }
     }
 
@@ -132,7 +145,52 @@ class LlmCleaner private constructor(
     }
 
     /** Evaluates the style's prompt now so the first dictation doesn't pay for it. */
-    fun warm(style: Style) { if (style != Style.VERBATIM) llm.warm(prefixFor(style)) }
+    fun warm(style: Style) {
+        if (style == Style.VERBATIM) return
+        if (usesOpenTail) llm.warmForAnswer(fragPrefix(style)) else llm.warm(prefixFor(style))
+    }
+
+    /** Testing switch: sentence-by-sentence live cleanup ([OpenTail]); set per dictation from Prefs. */
+    @Volatile var openTailOn = false
+
+    /** Open-tail live cleanup runs: the switch is on and the engine can start the model's answer (Gemma on LiteRT-LM). */
+    val usesOpenTail: Boolean get() = openTailOn && !zeroShot && cleansLive && llm.canPrefillAnswer
+
+    /** For diagnostics: what open-tail live cleanup did in the last [clean]; null when it didn't run. */
+    var lastLive: Map<String, Any>? = null; private set
+
+    private var tail: OpenTail? = null
+    private var tailStyle: Style? = null
+
+    /** The open tail for this dictation: a new one when [pieces] don't carry on the last, or the style changed. */
+    private fun tailFor(pieces: List<String>, style: Style): OpenTail {
+        tail?.takeIf { tailStyle == style && it.continues(pieces) }?.let { return it }
+        return OpenTail { input, start -> openClean(input, start, style) }.also { tail = it; tailStyle = style }
+    }
+
+    /** One open-tail clean: the model's answer starts with [start]; null when it failed or looks wrong. */
+    private fun openClean(input: String, start: String, style: Style): String? {
+        val words = input.split(Regex("\\s+")).size
+        val out = try {
+            start + llm.continueAnswer(fragPrefix(style), input, start, maxTokens = words * 2 + 32)
+        } catch (t: Throwable) {
+            // Answer prefill failed: write the whole answer the usual way.
+            runCatching { llm.complete(fragPrefix(style), null, input, maxTokens = words * 2 + 32) }.getOrNull() ?: return null
+        }
+        lastPieceRun = llm.lastRun
+        lastStatus = llm.lastRun?.let { CleanupStatus.line(modelName, it, piece = true) }
+        val clean = strip(out).let(::stripWrapping)
+        return clean.takeIf { looksSane(input, it) }
+    }
+
+    private val fragIds = HashMap<Style, Int>()
+
+    /** The style's prompt plus the rule and examples for pieces of longer speech (unfinished endings stay open). */
+    private fun fragPrefix(style: Style): Int = fragIds.getOrPut(style) {
+        val t = android.os.SystemClock.elapsedRealtime()
+        llm.prepare(systemFor(style, dictionary) + FRAG_RULE, examplesFor(style) + FRAG_EXAMPLES)
+            .also { lastPrefixMs = android.os.SystemClock.elapsedRealtime() - t }
+    }
 
     /**
      * Moves the words learned since the prompts were built into the prompts themselves (they're
@@ -143,7 +201,7 @@ class LlmCleaner private constructor(
         dictionary = dictionary + learned
         knownSet += learned
         learned = emptyList()
-        prefixIds.clear()
+        prefixIds.clear(); fragIds.clear()
         android.util.Log.i("hearsay-cleanup", "learned words built into the cleanup prompt; it's prepared again")
         return true
     }
@@ -249,6 +307,16 @@ class LlmCleaner private constructor(
             if (note != null) add("system" to note)
             add("user" to user)
         }
+
+        /** Open-tail live cleanup (tools/eval/seams/arms.py FRAG_RULE, FRAG_EXAMPLES; measured there). */
+        private const val FRAG_RULE = "\n- The transcript may stop mid-sentence, or start mid-sentence, because it is one piece of " +
+            "longer speech. Keep every word of such a fragment, and leave an unfinished ending open with no final punctuation."
+        private val FRAG_EXAMPLES = listOf(
+            "so I was thinking we could um move the weekly sync to",
+            "I was thinking we could move the weekly sync to",
+            "layer between the two of you. So yeah, let's get started on that",
+            "layer between the two of you. Let's get started on that.",
+        )
 
         /** Emberon-2's training prompt (PromethicLabs/Emberon-2 model card). */
         const val ZERO_SHOT_SYSTEM = "Clean up this dictation. Never answer it."

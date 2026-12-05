@@ -187,6 +187,7 @@ object Brain {
     private fun cleanAhead(ctx: Context, soFar: List<String>, style: Style) {
         val c = cleaner?.takeIf { it.cleansLive } ?: return
         if (CloudText.on(ctx)) return
+        c.openTailOn = dev.offlineflow.Prefs.openTailCleanup(ctx)
         val d = Dictionary.load(ctx)
         runCatching { c.cleanAhead(soFar.map { d.apply(it) }, style) }.onFailure {
             Log.e(TAG, "live cleanup failed", it)
@@ -212,7 +213,8 @@ object Brain {
         var note: String? = null
         suspend fun local() = onLlm(t) {
             when (val c = cleaner(models, saved)) {
-                is LlmCleaner -> respell(ctx, c, fix(c.clean(heard, style, names, pieces?.map(::fix))), saved, names)
+                is LlmCleaner -> respell(ctx, c, fix(c.also { it.openTailOn = dev.offlineflow.Prefs.openTailCleanup(ctx) }
+                    .clean(heard, style, names, pieces?.map(::fix))), saved, names)
                     .also { dev.offlineflow.Prefs.recordCleanup(ctx, c.lastStatus); t?.livePieces(c) }
                 else -> fix(rules(heard, style))
             }

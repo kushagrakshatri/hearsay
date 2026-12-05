@@ -24,6 +24,16 @@ object RulesCleaner : Cleaner {
         return t
     }
 
+    /**
+     * The same pre-pass for a piece of longer speech (live cleanup's open tail): no capital forced
+     * at the start and no period at the end, so an unfinished sentence reaches the model open.
+     */
+    fun open(raw: String): String {
+        val t = raw.replace(bracketed, " ").replace(fillers, "")
+            .replace(spaces, " ").replace(spaceBeforePunct, "$1").replace(doubleComma, ",").trim().trim(',').trim()
+        return Regex("""\bi\b""").replace(t, "I")
+    }
+
     /** For code, URLs and search: the transcript as heard, minus noise tags and one trailing period. */
     fun verbatim(raw: String): String {
         var t = raw.replace(bracketed, " ").replace(spaces, " ").trim()

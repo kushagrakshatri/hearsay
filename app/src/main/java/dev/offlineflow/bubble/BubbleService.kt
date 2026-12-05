@@ -396,7 +396,7 @@ class BubbleService : AccessibilityService() {
             runCatching { Brain.engine(models) }.onFailure { Log.e(TAG, "speech warm-up failed", it) }
         }
         if (!CloudText.on(this) && style != Style.VERBATIM) scope.launch(Brain.llm) {
-            runCatching { (Brain.cleaner(models, dev.offlineflow.cleanup.Dictionary.load(this@BubbleService)) as? LlmCleaner)?.warm(style) }
+            runCatching { (Brain.cleaner(models, dev.offlineflow.cleanup.Dictionary.load(this@BubbleService)) as? LlmCleaner)?.apply { openTailOn = dev.offlineflow.Prefs.openTailCleanup(this@BubbleService) }?.warm(style) }
                 .onFailure { Log.e(TAG, "cleanup warm-up failed", it) }
         }
     }

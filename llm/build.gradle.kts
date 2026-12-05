@@ -36,6 +36,7 @@ kotlin {
 }
 
 dependencies {
-    // Google LiteRT-LM: GPU (OpenCL) / CPU inference for .litertlm models. Prebuilt arm64 + x86_64 JNI.
-    implementation("com.google.ai.edge.litertlm:litertlm-android:0.19.0")
+    // Google LiteRT-LM: GPU (OpenCL) / CPU inference for .litertlm models. Built from pinned upstream
+    // main (see :litertlm) until a Maven release has SessionConfig.applyPromptTemplate.
+    api(project(":litertlm"))
 }

@@ -9,9 +9,12 @@ import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.ExperimentalApi
 import com.google.ai.edge.litertlm.ExperimentalFlags
+import com.google.ai.edge.litertlm.InputData
 import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.ModelInfo
 import com.google.ai.edge.litertlm.SamplerConfig
+import com.google.ai.edge.litertlm.Session
+import com.google.ai.edge.litertlm.SessionConfig
 import com.google.ai.edge.litertlm.SpeculativeDecodingConfig
 import com.google.ai.edge.litertlm.SpeculativeDecodingMode
 import com.google.ai.edge.litertlm.ThinkingConfig
@@ -35,6 +38,8 @@ class LiteRtEngine private constructor(
     val mtp: Boolean,
     /** MTP state in plain words: "MTP on", "MTP off (PowerVR GPU)", … */
     val mtpStatus: String,
+    /** The model is Gemma 4, whose chat format [continueAnswer] writes out by hand. */
+    private val gemma: Boolean,
 ) : TextEngine {
     private var last: RunStats? = null
     override val lastRun: RunStats? get() = last
@@ -57,11 +62,22 @@ class LiteRtEngine private constructor(
     override fun prepare(system: String, examples: List<String>): Int {
         prompts += Prompt(system, examples)
         val handle = prompts.size - 1
-        baseFor(handle) // prefill now, so the first call doesn't pay for it
+        warm(handle) // prefill now, so the first call doesn't pay for it
         return handle
     }
 
-    override fun warm(handle: Int) { baseFor(handle) }
+    /** Warms the kind of prefilled prompt the last call used (conversation, or session for answer prefill). */
+    override fun warm(handle: Int) {
+        if (lastUsedSession && canPrefillAnswer) runCatching { sessionFor(handle) }.onFailure { Log.w(TAG, "warming the answer-prefill session failed", it) }
+        else baseFor(handle)
+    }
+    private var lastUsedSession = false
+
+    override fun warmForAnswer(handle: Int) {
+        if (!canPrefillAnswer) return warm(handle)
+        lastUsedSession = true
+        runCatching { sessionFor(handle) }.onFailure { Log.w(TAG, "warming the answer-prefill session failed", it) }
+    }
 
     /**
      * The prefilled conversation for [handle], replacing the one kept for another prompt; null
@@ -70,7 +86,7 @@ class LiteRtEngine private constructor(
     private fun baseFor(handle: Int): Conversation? {
         if (!policy.on) return null
         if (baseHandle == handle) base?.let { return it }
-        closeBase()
+        closeBase(); closeSessionBase()
         val p = prompts[handle]
         return try {
             val t0 = System.nanoTime()
@@ -87,6 +103,7 @@ class LiteRtEngine private constructor(
     }
 
     override fun complete(handle: Int, note: String?, user: String, maxTokens: Int): String {
+        lastUsedSession = false
         val p = prompts[handle]
         // The note changes the system prompt, so it can't reuse the prefilled one. It's rare:
         // only when a name on screen or a newly learned word sounds like something in the transcript.
@@ -123,6 +140,73 @@ class LiteRtEngine private constructor(
         return send(fresh(p, note), user, maxTokens, why ?: FullPromptWhy.NO_BASE, retried = false)
     }
 
+    /**
+     * Answer prefill (Session API, prompt template off): one session per prepared prompt holds the
+     * system prompt and examples, written out in Gemma 4's chat format; each call copies it, reads
+     * the user's turn plus the start of the answer, and writes only the rest. Only one prefilled
+     * prompt is kept at a time, conversation or session, to keep memory as before.
+     */
+    private var sessionBase: Session? = null
+    private var sessionHandle = -1
+    private var answerFailures = 0
+
+    override val canPrefillAnswer: Boolean get() = gemma && answerFailures < 3
+
+    private fun sessionFor(handle: Int): Session {
+        if (sessionHandle == handle) sessionBase?.let { return it }
+        closeSessionBase(); closeBase()
+        val p = prompts[handle]
+        val s = engine.createSession(SessionConfig(
+            samplerConfig = SamplerConfig(topK = 1, topP = 1.0, temperature = 0.0),
+            maxOutputTokens = 512,
+            applyPromptTemplate = false,
+        ))
+        try {
+            // BOS is added by the session on its first read.
+            s.runPrefill(listOf(InputData.Text(gemmaPrefix(p.system, p.examples))))
+        } catch (t: Throwable) {
+            runCatching { s.close() }; throw t
+        }
+        sessionBase = s; sessionHandle = handle
+        return s
+    }
+
+    @OptIn(ExperimentalApi::class)
+    override fun continueAnswer(handle: Int, user: String, answerStart: String, maxTokens: Int): String {
+        check(canPrefillAnswer) { "answer prefill off" }
+        val t0 = System.nanoTime()
+        try {
+            val base = sessionFor(handle)
+            val c0 = System.nanoTime()
+            val copy = base.clone()
+            val copyMs = (System.nanoTime() - c0) / 1_000_000
+            try {
+                copy.runPrefill(listOf(InputData.Text("<|turn>user\n$user<turn|>\n<|turn>model\n$answerStart")))
+                val out = copy.runDecode().substringBefore("<turn|>").substringBefore("<|turn>")
+                val ms = (System.nanoTime() - t0) / 1_000_000
+                val s = stats({ copy.getBenchmarkInfo() }, out, ms, why = null, retried = false, copyMs = copyMs)
+                last = s.copy(answerStartWords = answerStart.split(' ').count { it.isNotBlank() })
+                answerFailures = 0; lastUsedSession = true
+                Log.i(TAG, "continueAnswer: ${answerStart.length} chars given, wrote ${s.tokens} tokens in ${s.decodeMs ?: "?"} ms, " +
+                    "read ${s.promptTokens ?: "?"} tokens in ${s.promptMs ?: "?"} ms, $ms ms total")
+                return out
+            } finally {
+                runCatching { copy.close() }
+            }
+        } catch (t: Throwable) {
+            answerFailures++
+            Log.w(TAG, "answer prefill failed ($answerFailures in a row)", t)
+            Diagnostics.problem("litert: answer prefill failed", t, mapOf("backend" to backend, "failures" to "$answerFailures"))
+            closeSessionBase()
+            throw t
+        }
+    }
+
+    private fun closeSessionBase() {
+        sessionBase?.let { runCatching { it.close() } }
+        sessionBase = null; sessionHandle = -1
+    }
+
     /** A new conversation that reads the whole prompt (plus [note]) on its first message. */
     private fun fresh(p: Prompt, note: String?): Conversation {
         val system = if (note == null) p.system else p.system + "\n" + note
@@ -140,12 +224,13 @@ class LiteRtEngine private constructor(
     }
 
     /** Sends [user] on [conv] (closing it after), recording what the call did. */
+    @OptIn(ExperimentalApi::class)
     private fun send(conv: Conversation, user: String, maxTokens: Int, why: FullPromptWhy?, retried: Boolean, copyMs: Long? = null): String {
         try {
             val t0 = System.nanoTime()
             val out = conv.sendMessage(Message.user(user), maxOutputToken = maxTokens).toString()
             val ms = (System.nanoTime() - t0) / 1_000_000
-            val s = stats(conv, out, ms, why, retried, copyMs)
+            val s = stats({ conv.getBenchmarkInfo() }, out, ms, why, retried, copyMs)
             last = s
             Log.i(TAG, "complete: ${out.length} chars in $ms ms ($backend, MTP ${if (mtp) "on" else "off"}); " +
                 (if (why == null) "copied prompt in ${copyMs ?: "?"} ms" else "whole prompt (${why.words}" + (if (!policy.on) ", copying off" else "") + ")") +
@@ -165,10 +250,10 @@ class LiteRtEngine private constructor(
      * estimate from the text (~4 characters a token) over the whole call, marked approximate.
      */
     @OptIn(ExperimentalApi::class)
-    private fun stats(conv: Conversation, out: String, ms: Long, why: FullPromptWhy?, retried: Boolean, copyMs: Long?): RunStats {
+    private fun stats(benchInfo: () -> com.google.ai.edge.litertlm.BenchmarkInfo, out: String, ms: Long, why: FullPromptWhy?, retried: Boolean, copyMs: Long?): RunStats {
         val engineName = if (gpu) "LiteRT-LM graphics chip" else "LiteRT-LM processor"
         // Benchmark info is off unless the runtime collects it: after one failure, don't ask again.
-        val bench = if (!benchmark) null else runCatching { conv.getBenchmarkInfo() }
+        val bench = if (!benchmark) null else runCatching { benchInfo() }
             .onFailure { benchmark = false; Log.w(TAG, "no benchmark info from LiteRT-LM; speeds are estimates", it) }.getOrNull()
         val promptTokens = bench?.lastPrefillTokenCount?.takeIf { it > 0 }
         val prefillTps = bench?.lastPrefillTokensPerSecond ?: 0.0
@@ -241,7 +326,7 @@ class LiteRtEngine private constructor(
     }
 
     override fun close() {
-        closeBase()
+        closeBase(); closeSessionBase()
         runCatching { engine.close() }
     }
 
@@ -267,7 +352,16 @@ class LiteRtEngine private constructor(
         }
 
         /** Bumped with the LiteRT-LM version so a newer runtime gets to try the GPU again. */
-        private const val RUNTIME = "0.19.0"
+        private const val RUNTIME = "main-54d04ba"
+
+        /** Gemma 4's chat format (as LiteRT-LM renders it, thinking off): system prompt, then example turns. */
+        fun gemmaPrefix(system: String, examples: List<String>): String = buildString {
+            append("<|turn>system\n").append(system).append("<turn|>\n")
+            examples.chunked(2).forEach { (u, a) ->
+                append("<|turn>user\n").append(u).append("<turn|>\n")
+                append("<|turn>model\n").append(a).append("<turn|>\n")
+            }
+        }
 
         /**
          * Loads [model] on the GPU, falling back to the CPU. [cacheDir] lets LiteRT-LM keep
@@ -330,7 +424,7 @@ class LiteRtEngine private constructor(
                             wantMtp -> "MTP off (didn't start)"
                             else -> "MTP off"
                         }
-                        return LiteRtEngine(engine, "LiteRT-LM $name", mtp, status)
+                        return LiteRtEngine(engine, "LiteRT-LM $name", mtp, status, gemma = model.name.startsWith("gemma-4", ignoreCase = true))
                     } catch (t: Throwable) {
                         runCatching { engine?.close() }
                         if (mtp) {

@@ -29,10 +29,12 @@ class Timing {
     var cleanModel: String? = null
     var cleanBackend: String? = null
     var cleanLine: String? = null
+    /** Sentence-by-sentence live cleanup's numbers (open words at release, …); null when it didn't run. */
+    var cleanLive: Map<String, Any>? = null
     fun livePieces(c: dev.offlineflow.cleanup.LlmCleaner) {
         cleanRun = c.lastRun; cleanPieceRun = c.lastPieceRun?.takeIf { c.lastPieces > 0 }
         cleanModel = c.modelName; cleanBackend = c.backend; cleanLine = c.lastStatus
-        cleanReused = c.lastReused; cleanPieces = c.lastPieces
+        cleanReused = c.lastReused; cleanPieces = c.lastPieces; cleanLive = c.lastLive
         piecePrompt = c.lastPieceRun?.takeIf { cleanPieces > 0 }?.let(dev.offlineflow.cleanup.CleanupStatus::prompt)
     }
     /** Which runtime ran speech ("own engine", "sherpa (…)"), from the engine; null for Whisper or cloud speech. */
