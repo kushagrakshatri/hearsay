@@ -71,7 +71,7 @@ class LlmCleaner private constructor(
             lastLive = mapOf("mode" to "open_tail", "open_words_at_release" to t.openWords, "answer_start_words" to t.fixedWords,
                 "fuse_trips" to t.fuseTrips, "model_calls" to t.calls)
             if (lastStatus == null) lastStatus = lastPieceRun?.let { CleanupStatus.line(modelName, it, piece = true) }
-            return t.text()
+            return t.text(finalPeriod = style != Style.CASUAL)
         }
         // Live cleanup: reuse the stretches cleaned while the user was talking.
         if (cleansLive && style != Style.VERBATIM && pieces != null && pieces.isNotEmpty() &&

@@ -51,8 +51,14 @@ class OpenTail(private val clean: (input: String, answerStart: String) -> String
         for (p in pieces.drop(seen.size)) { seen += p; step(p.trim()) }
     }
 
-    /** The text so far, with the open tail closed as a finished sentence. */
-    fun text(): String = Joins.join(committed + listOfNotNull(out.takeIf { it.isNotBlank() }), period = true)
+    /**
+     * The text so far. The open tail was cleaned as a fragment, so it may end with no punctuation:
+     * with [finalPeriod], a tail ending in a letter or digit gets a period (the speaker is done).
+     */
+    fun text(finalPeriod: Boolean = true): String {
+        val t = Joins.join(committed + listOfNotNull(out.takeIf { it.isNotBlank() }), period = true)
+        return if (finalPeriod && t.isNotEmpty() && t.last().isLetterOrDigit()) "$t." else t
+    }
 
     private fun step(piece: String) {
         if (piece.isEmpty()) return
