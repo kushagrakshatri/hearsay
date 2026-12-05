@@ -1,0 +1,29 @@
+name: litertlm-publish
+
+# Strips the LiteRT-LM JNI libraries built by litertlm-main (run below) and attaches them to the
+# pre-release the :litertlm module downloads from. Runs when this file changes.
+on:
+  push:
+    paths: ['.github/workflows/litertlm-publish.yml']
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN: '47471124416'
+      TAG: litertlm-54d04ba
+    steps:
+      - run: |
+          set -e
+          for abi in arm64-v8a x86_64; do
+            gh run download $RUN --repo ${{ github.repository }} --name litertlm-main-$abi --dir in-$abi
+            $ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip --strip-unneeded \
+              -o liblitertlm_jni-$abi.so in-$abi/jni/$abi/liblitertlm_jni.so
+          done
+          ls -l *.so; sha256sum *.so
+          gh release upload $TAG liblitertlm_jni-arm64-v8a.so liblitertlm_jni-x86_64.so --repo ${{ github.repository }} --clobber
