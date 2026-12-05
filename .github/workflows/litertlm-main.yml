@@ -34,7 +34,7 @@ jobs:
       - name: Rust
         run: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && echo "$HOME/.cargo/bin" >> $GITHUB_PATH
       - name: Bazelisk
-        run: npm install -g @bazel/bazelisk
+        run: sudo curl -fsSL -o /usr/local/bin/bazelisk https://github.com/bazelbuild/bazelisk/releases/download/v1.25.0/bazelisk-linux-amd64 && sudo chmod +x /usr/local/bin/bazelisk && bazelisk version | head -3
       - name: NDK
         id: ndk
         uses: nttld/setup-ndk@v1
