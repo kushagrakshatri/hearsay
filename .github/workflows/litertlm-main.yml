@@ -17,6 +17,9 @@ permissions:
   contents: read
 jobs:
   build:
+    strategy:
+      matrix:
+        abi: [arm64-v8a, x86_64]
     runs-on: ubuntu-latest
     timeout-minutes: 340
     steps:
@@ -45,21 +48,24 @@ jobs:
         run: |
           echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> $GITHUB_ENV
           echo "ANDROID_NDK_HOME=${{ steps.ndk.outputs.ndk-path }}" >> $GITHUB_ENV
-      - name: Build JNI (arm64)
+      - name: Build JNI
         working-directory: lrt
         run: |
-          bazelisk build --config=android_arm64 --deleted_packages=swift \
+          cfg=$([ "${{ matrix.abi }}" = arm64-v8a ] && echo android_arm64 || echo android_x86_64)
+          # -c opt: optimized like the Maven release (Bazel's default fastbuild is unoptimized).
+          bazelisk build --config=$cfg -c opt --strip=always --deleted_packages=swift \
             //kotlin/java/com/google/ai/edge/litertlm/jni:litertlm_jni 2>&1 | tail -200
           ls -la bazel-bin/kotlin/java/com/google/ai/edge/litertlm/jni/
       - name: Package
         run: |
-          mkdir -p out/jni/arm64-v8a out/kotlin
-          cp lrt/bazel-bin/kotlin/java/com/google/ai/edge/litertlm/jni/liblitertlm_jni.so out/jni/arm64-v8a/
+          mkdir -p out/jni/${{ matrix.abi }} out/kotlin
+          cp lrt/bazel-bin/kotlin/java/com/google/ai/edge/litertlm/jni/liblitertlm_jni.so out/jni/${{ matrix.abi }}/
+          sha256sum out/jni/${{ matrix.abi }}/liblitertlm_jni.so
           cp lrt/kotlin/java/com/google/ai/edge/litertlm/*.kt out/kotlin/
           cp lrt/LICENSE out/
           echo "${{ inputs.ref || '54d04ba334708ce2a6671636d716d8fd9a276622' }}" > out/REF
           ls -laR out
       - uses: actions/upload-artifact@v4
         with:
-          name: litertlm-main
+          name: litertlm-main-${{ matrix.abi }}
           path: out
