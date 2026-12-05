@@ -217,10 +217,13 @@ object Brain {
                 // pass matches them in that form; on-screen names are fixed on the output. Applying the
                 // names first changed word counts ("on device" -> "On-Device"), broke the match and
                 // replayed every piece at release (Dec 5: 31 s for 9 pieces).
-                is LlmCleaner -> respell(ctx, c, fix(c.also { it.openTailOn = dev.offlineflow.Prefs.openTailCleanup(ctx) }
-                    .let { if (pieces != null) it.clean(saved.apply(raw), style, names, pieces.map(saved::apply))
-                           else it.clean(heard, style, names) })), saved, names)
-                    .also { dev.offlineflow.Prefs.recordCleanup(ctx, c.lastStatus); t?.livePieces(c) }
+                is LlmCleaner -> {
+                    c.openTailOn = dev.offlineflow.Prefs.openTailCleanup(ctx)
+                    val got = if (pieces != null) c.clean(saved.apply(raw), style, names, pieces.map { saved.apply(it) })
+                              else c.clean(heard, style, names)
+                    respell(ctx, c, fix(got), saved, names)
+                        .also { dev.offlineflow.Prefs.recordCleanup(ctx, c.lastStatus); t?.livePieces(c) }
+                }
                 else -> fix(rules(heard, style))
             }
         }
