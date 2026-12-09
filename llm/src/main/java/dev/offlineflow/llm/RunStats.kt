@@ -50,4 +50,11 @@ data class RunStats(
     /** The prefilled prompt's own first read: tokens and time (no copy then). Null when unknown. */
     val firstReadTokens: Int? = null,
     val firstReadMs: Long? = null,
+    /** Answer prefill: wall time of the read (runPrefill) and the write (runDecode) calls, in ms; null when not measured. */
+    val prefillWallMs: Long? = null,
+    val decodeWallMs: Long? = null,
+    /** Answer prefill: the call used a copy made ahead of time (null when no copies are made ahead). */
+    val spareUsed: Boolean? = null,
+    /** Time the copy made ahead took to make (clone + reading the turn header), off the critical path. */
+    val spareMakeMs: Long? = null,
 )

@@ -44,6 +44,13 @@ interface TextEngine : AutoCloseable {
     /** Like [warm], for prompts used with [continueAnswer]. */
     fun warmForAnswer(handle: Int) = warm(handle)
 
+    /**
+     * Gets the next [continueAnswer] on [handle] ready ahead of time (a copy of the prefilled
+     * prompt with its first reads already done), so the call that someone waits on skips that work.
+     * A no-op where not supported. Blocking; call off the main thread, between calls.
+     */
+    fun prepareAnswer(handle: Int) {}
+
     /** What the last [complete] did (chip, speed-up, timing); null before the first call. */
     val lastRun: RunStats? get() = null
 }

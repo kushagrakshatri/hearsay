@@ -77,6 +77,48 @@ class LiteRtEngine private constructor(
         if (!canPrefillAnswer) return warm(handle)
         lastUsedSession = true
         runCatching { sessionFor(handle) }.onFailure { Log.w(TAG, "warming the answer-prefill session failed", it) }
+        prepareAnswer(handle)
+    }
+
+    /**
+     * A copy of the session prompt made ahead of time with the user-turn header already read.
+     * Phone logs (Dec 4-9) show a call on a fresh copy pays ~1.5 s outside reading and writing
+     * whenever the copy itself returned at once (copy_ms 0), and ~0 when copying took real time:
+     * the copy's work seems to land later. Making the copy between calls moves that off the wait.
+     */
+    private var spare: Session? = null
+    private var spareHandle = -1
+    private var spareMakeMs: Long? = null
+    private var spareFailures = 0
+    private val userHeader = "<|turn>user\n"
+
+    override fun prepareAnswer(handle: Int) {
+        if (!canPrefillAnswer || spareFailures >= 3) return
+        if (spareHandle == handle && spare != null) return
+        closeSpare()
+        try {
+            val t0 = System.nanoTime()
+            val copy = sessionFor(handle).clone()
+            try { copy.runPrefill(listOf(InputData.Text(userHeader))) } catch (t: Throwable) { runCatching { copy.close() }; throw t }
+            spare = copy; spareHandle = handle
+            spareMakeMs = (System.nanoTime() - t0) / 1_000_000
+            Log.i(TAG, "spare copy ready in $spareMakeMs ms")
+        } catch (t: Throwable) {
+            spareFailures++
+            Log.w(TAG, "making a spare copy failed ($spareFailures in a row)", t)
+            Diagnostics.problem("litert: spare copy failed", t, mapOf("backend" to backend, "failures" to "$spareFailures"))
+        }
+    }
+
+    private fun takeSpare(handle: Int): Session? {
+        val s = spare?.takeIf { spareHandle == handle } ?: return null
+        spare = null; spareHandle = -1
+        return s
+    }
+
+    private fun closeSpare() {
+        spare?.let { runCatching { it.close() } }
+        spare = null; spareHandle = -1
     }
 
     /**
@@ -183,16 +225,24 @@ class LiteRtEngine private constructor(
         check(canPrefillAnswer) { "answer prefill off" }
         val t0 = System.nanoTime()
         try {
-            val base = sessionFor(handle)
+            val made = takeSpare(handle)
+            val madeMs = spareMakeMs.takeIf { made != null }
             val c0 = System.nanoTime()
-            val copy = base.clone()
+            val copy = made ?: sessionFor(handle).clone()
             val copyMs = (System.nanoTime() - c0) / 1_000_000
             try {
-                copy.runPrefill(listOf(InputData.Text("<|turn>user\n$user<turn|>\n<|turn>model\n$answerStart")))
+                val rest = "$user<turn|>\n<|turn>model\n$answerStart"
+                val p0 = System.nanoTime()
+                copy.runPrefill(listOf(InputData.Text(if (made != null) rest else userHeader + rest)))
+                val d0 = System.nanoTime()
                 val out = copy.runDecode().substringBefore("<turn|>").substringBefore("<|turn>")
-                val ms = (System.nanoTime() - t0) / 1_000_000
+                val d1 = System.nanoTime()
+                val ms = (d1 - t0) / 1_000_000
                 val s = stats({ copy.getBenchmarkInfo() }, out, ms, why = null, retried = false, copyMs = copyMs)
-                last = s.copy(answerStartWords = answerStart.split(' ').count { it.isNotBlank() })
+                last = s.copy(answerStartWords = answerStart.split(' ').count { it.isNotBlank() },
+                    prefillWallMs = (d0 - p0) / 1_000_000, decodeWallMs = (d1 - d0) / 1_000_000,
+                    spareUsed = made != null, spareMakeMs = madeMs)
+                if (made != null) spareFailures = 0
                 answerFailures = 0; lastUsedSession = true
                 Log.i(TAG, "continueAnswer: ${answerStart.length} chars given, wrote ${s.tokens} tokens in ${s.decodeMs ?: "?"} ms, " +
                     "read ${s.promptTokens ?: "?"} tokens in ${s.promptMs ?: "?"} ms, $ms ms total")
@@ -210,6 +260,7 @@ class LiteRtEngine private constructor(
     }
 
     private fun closeSessionBase() {
+        closeSpare()
         sessionBase?.let { runCatching { it.close() } }
         sessionBase = null; sessionHandle = -1
     }

@@ -211,6 +211,10 @@ object DictationReport {
             "outside_ms" to s.aroundMs,
             "first_read_tokens" to s.firstReadTokens,
             "first_read_ms" to s.firstReadMs,
+            "prefill_wall_ms" to s.prefillWallMs,
+            "decode_wall_ms" to s.decodeWallMs,
+            "spare_used" to s.spareUsed,
+            "spare_make_ms" to s.spareMakeMs,
         )
         @Suppress("UNCHECKED_CAST")
         return m.filterValues { it != null } as Map<String, Any>

@@ -131,7 +131,12 @@ class LlmCleaner private constructor(
      */
     fun cleanAhead(pieces: List<String>, style: Style) {
         if (!cleansLive || style == Style.VERBATIM) return
-        if (usesOpenTail) { tailFor(pieces, style).add(pieces); return }
+        if (usesOpenTail) {
+            tailFor(pieces, style).add(pieces)
+            // Between pieces: get the next call's copy ready while the user keeps talking.
+            runCatching { llm.prepareAnswer(fragPrefix(style)) }
+            return
+        }
         Pieces.units(pieces).lastOrNull()?.let { unit(it, style, emptyList()) }
     }
 
