@@ -113,7 +113,6 @@ class BubbleService : AccessibilityService() {
     private var snap: android.animation.ValueAnimator? = null
     private var lastWhy: String? = null
     private val watch = CorrectionWatch()
-    private var watchedText: String? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -129,7 +128,9 @@ class BubbleService : AccessibilityService() {
             val w = watch.watching ?: return
             val src = runCatching { event.source }.getOrNull() ?: return
             if (src != w || src.isPassword) return
-            watchedText = current(src).first
+            // Every change is looked at as it happens, so a fix made right before sending is kept
+            // even though the box is empty by the time the user pauses.
+            watch.observe(w, current(src).first, SystemClock.elapsedRealtime())
             main.removeCallbacks(learnRunnable)
             main.postDelayed(learnRunnable, LEARN_AFTER_MS)
             return
@@ -152,14 +153,14 @@ class BubbleService : AccessibilityService() {
     private fun learnNow() {
         main.removeCallbacks(learnRunnable)
         val w = watch.watching ?: return
-        val text = watchedText ?: run { watch.clear(); return }
-        val change = watch.edited(w, text, SystemClock.elapsedRealtime())
-        watch.clear(); watchedText = null
-        if (change == null) return
-        watchedId?.let { dev.offlineflow.telemetry.Telemetry.followUp(it, "edited", change.first, change.second) }
+        val change = watch.edited(w, null, SystemClock.elapsedRealtime())
+        watch.clear()
+        val id = watchedId
         watchedId = null
+        if (change == null) return
+        id?.let { dev.offlineflow.telemetry.Telemetry.edited(it, change) }
         scope.launch {
-            val added = withContext(Dispatchers.IO) { runCatching { Learning.learn(this@BubbleService, change.first, change.second) }.getOrDefault(emptyList()) }
+            val added = withContext(Dispatchers.IO) { runCatching { Learning.learn(this@BubbleService, change.typed, change.now) }.getOrDefault(emptyList()) }
             if (added.isEmpty()) return@launch
             val msg = Learning.message(added)
             if (root?.visibility == View.VISIBLE) say(msg)
@@ -621,7 +622,6 @@ class BubbleService : AccessibilityService() {
         lastInserted = piece
         watchedId = null
         watch.begin(node, updated, before.length, piece, SystemClock.elapsedRealtime())
-        watchedText = null
     }
 
     private fun paste(node: AccessibilityNodeInfo, piece: String) {

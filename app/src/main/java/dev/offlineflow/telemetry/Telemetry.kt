@@ -85,14 +85,26 @@ object Telemetry {
     }
 
     /**
-     * What happened to a dictation after it went in: [kind] "undo to raw" (the undo key / pill) or
-     * "edited" (the user changed the inserted words; [inserted] → [now]). Same dictation_id tag.
+     * What happened to a dictation after it went in: [kind] "undo to raw" (the undo key / pill;
+     * [inserted] → [now]). Same dictation_id tag. Edits go through [edited].
      */
     fun followUp(id: String?, kind: String, inserted: String, now: String) = post {
         Backend.event("dictation $kind", Level.INFO, null,
             mapOf("dictation_id" to (id ?: "unknown"), "follow_up" to kind), emptyMap(),
             mapOf("inserted_text" to inserted.take(DictationReport.TEXT_MAX), "text_now" to now.take(DictationReport.TEXT_MAX)),
             listOf("dictation", kind))
+    }
+
+    /**
+     * The user fixed the words Hearsay typed (see CorrectionWatch: an emptied or sent box, or
+     * unrelated new text, never counts). [c] is a training label: typed → text_now.
+     */
+    fun edited(id: String?, c: dev.offlineflow.cleanup.Correction) = post {
+        Backend.event("dictation edited", Level.INFO, null,
+            mapOf("dictation_id" to (id ?: "unknown"), "follow_up" to "edited", "edit_distance" to "${c.distance}"), emptyMap(),
+            mapOf("typed" to c.typed.take(DictationReport.TEXT_MAX), "text_now" to c.now.take(DictationReport.TEXT_MAX),
+                "edit_distance" to "${c.distance}", "similarity" to "%.3f".format(java.util.Locale.US, c.similarity)),
+            listOf("dictation", "edited"))
     }
 
     /** Device facts for the dictation tags: "Google Pixel 9", SoC, and the GPU name once Hearsay has read it. */

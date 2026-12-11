@@ -251,6 +251,7 @@ class OfflineFlowIME : InputMethodService() {
     }
 
     private fun enter() {
+        snapshotField() // the send key may empty the box
         val info = currentInputEditorInfo
         val action = (info?.imeOptions ?: 0) and EditorInfo.IME_MASK_ACTION
         val multiLine = ((info?.inputType ?: 0) and android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0
@@ -301,6 +302,7 @@ class OfflineFlowIME : InputMethodService() {
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
+        snapshotField()
         super.onFinishInputView(finishingInput)
         recorder?.stop(); recorder = null
         handsFree = false
@@ -583,16 +585,26 @@ class OfflineFlowIME : InputMethodService() {
         watch.begin(key, text, cursor - piece.length, piece, SystemClock.elapsedRealtime())
     }
 
+    /** Looks at the watched field as it is now, so a fix is seen before the message is sent and the box empties. */
+    private fun snapshotField() {
+        val w = watch.watching ?: return
+        if (fieldKey == null || fieldKey != w) return
+        val now = fieldText()?.first ?: return
+        watch.observe(w, now, SystemClock.elapsedRealtime())
+    }
+
     private fun learnFrom(key: String?) {
         val w = watch.watching ?: return
-        if (key == null || key != w) { watch.clear(); return }
-        val now = fieldText()?.first ?: return
-        val change = watch.edited(key, now, SystemClock.elapsedRealtime()) ?: return
+        // Another field: whatever was seen in the watched one before leaving it still counts.
+        val change = if (key == null || key != w) watch.edited(w, null, SystemClock.elapsedRealtime())
+            else watch.edited(key, fieldText()?.first, SystemClock.elapsedRealtime())
         watch.clear()
-        watchedId?.let { dev.offlineflow.telemetry.Telemetry.followUp(it, "edited", change.first, change.second) }
+        val id = watchedId
         watchedId = null
+        if (change == null) return
+        id?.let { dev.offlineflow.telemetry.Telemetry.edited(it, change) }
         scope.launch {
-            val added = withContext(Dispatchers.IO) { runCatching { Learning.learn(this@OfflineFlowIME, change.first, change.second) }.getOrDefault(emptyList()) }
+            val added = withContext(Dispatchers.IO) { runCatching { Learning.learn(this@OfflineFlowIME, change.typed, change.now) }.getOrDefault(emptyList()) }
             if (added.isNotEmpty()) say(Learning.message(added), R.drawable.ic_book)
         }
     }
@@ -622,6 +634,7 @@ class OfflineFlowIME : InputMethodService() {
 
     override fun onUpdateSelection(oldSelStart: Int, oldSelEnd: Int, newSelStart: Int, newSelEnd: Int, candidatesStart: Int, candidatesEnd: Int) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        if (recorder == null && watch.watching != null) snapshotField()
         val sel = newSelStart != newSelEnd
         if (sel == hasSelection) return
         hasSelection = sel
