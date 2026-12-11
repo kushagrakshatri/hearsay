@@ -29,6 +29,10 @@ class LiveSpeech(
         private set
     @Volatile private var audioMs = 0L
 
+    /** The mic was released: [finish] has started. Work that only pays off while talking should stop. */
+    @Volatile var finishing = false
+        private set
+
     val started: Boolean get() = synchronized(parts) { parts.isNotEmpty() }
 
     /** Mic thread. Starts transcribing [chunk] on the speech thread. */
@@ -52,6 +56,7 @@ class LiveSpeech(
      * last pause. Null when a stretch failed, so the caller transcribes the recording in one go.
      */
     suspend fun finish(tail: FloatArray, t: Timing?): String? {
+        finishing = true
         val waitFrom = Timing.now()
         val (ds, cs) = synchronized(parts) { parts.toList() to chunks.toList() }
         var redone = 0

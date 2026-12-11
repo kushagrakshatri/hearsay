@@ -178,18 +178,19 @@ object Brain {
     fun liveSpeech(ctx: Context, models: ModelManager, scope: kotlinx.coroutines.CoroutineScope, style: Style = Style.POLISHED): LiveSpeech? {
         if (CloudClient.speechOn(ctx) || !models.isReady(models.selected)) return null
         scope.launch(asr) { runCatching { engine(models).warmUp() }.onFailure { Log.w(TAG, "speech warm-up failed", it) } }
+        var self: LiveSpeech? = null
         return LiveSpeech(scope, { engine(models).transcribe(it) }) { soFar ->
-            scope.launch(llm) { cleanAhead(ctx, soFar, style) }
-        }
+            scope.launch(llm) { cleanAhead(ctx, soFar, style) { self?.finishing != true } }
+        }.also { self = it }
     }
 
     /** Live cleanup: cleans the newest piece while the user keeps talking, if the model is already loaded. [llm] thread. */
-    private fun cleanAhead(ctx: Context, soFar: List<String>, style: Style) {
+    private fun cleanAhead(ctx: Context, soFar: List<String>, style: Style, stillTalking: () -> Boolean = { true }) {
         val c = cleaner?.takeIf { it.cleansLive } ?: return
         if (CloudText.on(ctx)) return
         c.openTailOn = dev.offlineflow.Prefs.openTailCleanup(ctx)
         val d = Dictionary.load(ctx)
-        runCatching { c.cleanAhead(soFar.map { d.apply(it) }, style) }.onFailure {
+        runCatching { c.cleanAhead(soFar.map { d.apply(it) }, style, stillTalking) }.onFailure {
             Log.e(TAG, "live cleanup failed", it)
             Telemetry.problem("live cleanup piece failed", it, mapOf("backend" to c.backend))
         }

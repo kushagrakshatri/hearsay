@@ -62,6 +62,12 @@ class LlmCleaner private constructor(
         lastStatus = null; lastRun = null
         lastReused = 0; lastPieces = 0
         lastLive = null
+        // No pause was caught (a short clip): clean it as one open-tail piece, so it uses the warm
+        // session prompt rather than reading the conversation prompt for the first time (test-95,
+        // Dec 11: 2 s of speech took 5.4 s, 2.5 s of it first-use prompt setup).
+        @Suppress("NAME_SHADOWING")
+        val pieces = if (usesOpenTail && style != Style.VERBATIM && pieces.isNullOrEmpty() &&
+            raw.trim().split(Regex("\\s+")).size >= 3) listOf(raw.trim()) else pieces
         // Sentence-by-sentence live cleanup (testing switch): finish the open tail.
         if (usesOpenTail && style != Style.VERBATIM && pieces != null && pieces.isNotEmpty() && Joins.join(pieces) == raw.trim()) {
             val t = tailFor(pieces, style)
@@ -129,12 +135,13 @@ class LlmCleaner private constructor(
      * Live cleanup: cleans the newest stretch of [pieces] (the transcript so far, one entry per
      * pause) in [style] so [clean] can reuse it. Model thread only.
      */
-    fun cleanAhead(pieces: List<String>, style: Style) {
+    fun cleanAhead(pieces: List<String>, style: Style, stillTalking: () -> Boolean = { true }) {
         if (!cleansLive || style == Style.VERBATIM) return
         if (usesOpenTail) {
             tailFor(pieces, style).add(pieces)
-            // Between pieces: get the next call's copy ready while the user keeps talking.
-            runCatching { llm.prepareAnswer(fragPrefix(style)) }
+            // Between pieces: get the next call's copy ready while the user keeps talking. Not once
+            // the mic is released: the final call would wait behind it (test-95, Dec 11: up to 2.3 s).
+            if (stillTalking()) runCatching { llm.prepareAnswer(fragPrefix(style)) }
             return
         }
         Pieces.units(pieces).lastOrNull()?.let { unit(it, style, emptyList()) }
