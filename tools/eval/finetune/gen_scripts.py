@@ -200,6 +200,46 @@ LENGTHS.update({k: ["8-20 words", "15-40 words", "35-80 words"] for k in ("negat
                                                                            "pausefix", "perfect")})
 
 
+# Run 4 (long-ramble hard negatives): a fourth invented bank, written fresh for this file (none from Kush's dictations or eval45),
+# aimed at run 3's one new meaning-losing deletion: in a long ramble a frame is started, the speaker breaks into a full aside with
+# real content, then resumes the same frame; the aside was read as an abandoned restart and deleted. Paired against true restarts.
+BANK4 = {
+    "aside_resume": [
+        "the point is, and I'm not blaming anyone because we all missed it, the point is the alerts never fired",
+        "what I really want is, and it isn't that the old plan was bad, it just costs too much, what I really want is a cheaper one",
+        "so my take is, and honestly I could be wrong since I only skimmed the doc, so my take is we wait a week",
+        "the reason I'm asking, partly because my sister brought it up last night, the reason I'm asking is the lease ends soon",
+        "my worry is, and this happened with the last vendor too, they promised a refund and never sent it, my worry is the same thing",
+        "the main thing is, I don't need it to be perfect, I need it before Friday, the main thing is the deadline",
+    ],
+    "stall_continue": [
+        "and then we, and then we drove out to the lake after lunch", "I was like, okay, I was like maybe we just push it to Monday",
+        "so the plan, so the plan for tomorrow is groceries first and then the gym", "it's kind of, it's kind of a long story but the car is fine",
+    ],
+    "true_restart": [
+        "what matters most is the, the thing that matters is the timeline", "the problem is that we, the problem is nobody owns the budget",
+        "I was thinking we could, I think we should just cancel it", "my plan is to, okay my plan now is to leave at six",
+        "the reason is the, the reason is the build keeps timing out",
+    ],
+}
+
+KIND_SPECS.update({
+    "ramble_aside": """LONG RAMBLE HARD NEGATIVES: the speaker thinks out loud across several sentences. One or two times the speaker starts a frame,
+breaks off into a COMPLETE aside with real content (a reason, a negation, a "not X but Y", an opinion, a story detail), then RESUMES
+the same frame and finishes it (pattern like: {aside_resume}). Also reuse an opener later with new content, or stall on an opener
+and continue (pattern like: {stall_continue}). Add a few fillers (um, like, you know, I mean). Vary where the aside sits (start,
+middle, end of the ramble) and keep the aside a full clause of 6-20 words that matters to the message.
+"intended" keeps every aside word for word (it is never a restart); at most the first unfinished copy of a resumed frame may be
+dropped when it adds nothing. A stalled opener said twice in a row with nothing in between keeps one copy.""",
+    "ramble_pair": """LONG RAMBLE MINIMAL PAIRS: write the scripts in pairs about the same thing, both several sentences long. In the FIRST of each pair the
+speaker repeats a frame or opener but the words between the two copies are a complete, meaningful aside or a new point that must be
+kept (pattern like: {aside_resume}). In the SECOND the speaker makes a TRUE restart instead: the frame is cut off after a few words
+with no complete thought, then said again properly (pattern like: {true_restart}), so only those few abandoned words go.
+Alternate the two. Add a few fillers. "intended" keeps every complete aside and applies only true restarts.""",
+})
+LENGTHS.update({"ramble_aside": ["50-90 words", "80-130 words", "110-155 words"], "ramble_pair": ["45-80 words", "70-120 words", "100-150 words"]})
+
+
 def jobs(n_total, mix, seed):
     rnd = random.Random(seed)
     regs, w = zip(*REGISTERS)
@@ -235,7 +275,7 @@ def main():
     sp = SamplingParams(temperature=0.95, top_p=0.95, max_tokens=2600, seed=a.seed)
     rnd = random.Random(a.seed + 1)
     def spec(kind):
-        return KIND_SPECS[kind].format(**{k: "; ".join(f'"{x}"' for x in rnd.sample(v, 2)) for k, v in {**BANK, **BANK2, **BANK3}.items()})
+        return KIND_SPECS[kind].format(**{k: "; ".join(f'"{x}"' for x in rnd.sample(v, 2)) for k, v in {**BANK, **BANK2, **BANK3, **BANK4}.items()})
     msgs = [[{"role": "user", "content": PROMPT.format(spec=spec(j["kind"]), **j)}] for j in js]
     res = llm.chat(msgs, sp)
     k = 0

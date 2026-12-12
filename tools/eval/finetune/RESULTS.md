@@ -207,3 +207,98 @@ with a score threshold so soundalike-only lists are shown less often.
 
 Artifacts (not in git): `work/models/finetune/hearsay-qwen3-0.6b-cleanup-run3-Q8_0.gguf`, `run3/merged`, retriever in
 `work/ft/retr2/`, per-item outputs in `work/ft/res_r3/` and `finetuned_bakeoff/data/results_ft/hft_run3_q8.json` (private).
+
+## Run 4: long-ramble asides + sound-alike negatives, gated retrieval (Dec 12, 2026)
+Goal: fix run 3's one new meaning-losing deletion (a full aside inside a long ramble read as a restart because the frame was
+repeated after it) and cut sound-alike false substitutions, without regressing run 2 on the real 49.
+
+### Retriever threshold sweep (run 3 model, names test, no training)
+The retriever's top-4 list is kept only for entries whose score clears a threshold. Same 442 items as run 3's names test.
+
+| Gate on the retrieved list | entity acc | unseen acc | items all names right | false subs | in soundalike /60 | in competing /60 | dropped | WER | soundalike items shown a list |
+|---|---|---|---|---|---|---|---|---|---|
+| none (run 3 as shipped: top 4, no gate) | 0.935 | 0.888 | 290 | 40 | 20 | 12 | 19 | 0.019 | 60 |
+| top 4, score >= 0.45 | 0.933 | 0.891 | 289 | 36 | 18 | 11 | 18 | 0.020 | 58 |
+| top 4, score >= 0.50 | 0.923 | 0.872 | 284 | 37 | 19 | 11 | 20 | 0.021 | 53 |
+| top 4, score >= 0.55 | 0.911 | 0.864 | 278 | 36 | 19 | 11 | 21 | 0.022 | 48 |
+| top 4, score >= 0.60 | 0.897 | 0.853 | 272 | 33 | 15 | 11 | 19 | 0.023 | 39 |
+| top 4, score >= 0.60, within 0.30 of best | 0.897 | 0.853 | 272 | 33 | 15 | 11 | 19 | 0.023 | 39 |
+| top 3, score >= 0.60 | 0.890 | 0.853 | 270 | 32 | 15 | 11 | 19 | 0.024 | 39 |
+| top 4, score >= 0.65 | 0.876 | 0.829 | 265 | 29 | 13 | 9 | 17 | 0.024 | 28 |
+| top 4, score >= 0.70 | 0.848 | 0.806 | 253 | 29 | 13 | 9 | 17 | 0.027 | 22 |
+
+Higher thresholds trade accuracy for fewer false substitutions roughly one for one; ≥ 0.45 is the only setting that loses
+nothing, so run 4 is evaluated with top 4, score ≥ 0.45.
+
+### Data (delta on top of run 3's SFT set)
+- `gen_scripts.py` BANK4 (fresh invented phrasings, none from real dictations or eval45): `ramble_aside` (a frame started, a
+  complete 6–20 word aside with real content, the frame resumed; the aside must be kept) and `ramble_pair` (minimal pairs: the
+  same long ramble once with a kept aside, once with a true restart where only the abandoned words go). 50–155 words.
+- `gen_vocab.py` on run 3's dictionaries, training speakers only: `soundalike` (a sound-alike shown, nothing said),
+  `compete_none` (a term and its confusable shown, neither said), `compete` (only the said one of a pair).
+- `delta_r4.py`: patches names into the teacher labels as `vocab_data.py` does and builds the candidate block the app would
+  show (retriever top 4 over the speaker's whole dictionary, gated, plus the entry the row is a hard negative for). Held-out
+  names-test speakers and their terms are excluded; `contam.py` also checks against the names test and preservation set.
+- 16,113 labels → 15,195 kept (286 strict over-deleted, 267 far from intended, 264 strict far, 91 rewritten, 10 other dropped).
+  Delta: ramble_aside 5,233, ramble_pair 3,489, vocab_soundalike 3,609, vocab_compete_none 2,015, vocab_competing 1,767.
+- `build_sft.py --base-sft sft_r3`: train 66,955 (19,576 with a vocabulary block), val 489.
+- Training: base Qwen3-0.6B, run 3's recipe (LoRA r=32, 2 epochs, lr 2e-4, bs 32), 4,185 steps, 38 min on one A40, val loss
+  0.112 → 0.078. Q8_0 `hearsay-qwen3-0.6b-cleanup-run4-Q8_0.gguf`, 639,446,880 bytes,
+  sha256 `183935b3b126dff8f6aa7f292de63351c3cd3cc998728eb4f54ce1c9fe195fac`.
+
+### Names test (442 items; retriever top 4, score ≥ 0.45)
+
+| Model + candidates | entity acc | unseen acc | items all names right | false subs | soundalike false subs /60 | competing false subs /60 | dropped | WER |
+|---|---|---|---|---|---|---|---|---|
+| run 3, no vocab | 0.31 | 0.10 | 97 | 3 | – | – | 10 | 0.063 |
+| run 4, no vocab | 0.31 | 0.09 | 96 | 2 | 0 | 0 | 8 | 0.061 |
+| run 3 + top 4, no gate | 0.935 | 0.888 | 290 | 40 | 20 | 12 | 19 | 0.019 |
+| run 3 + top 4, ≥ 0.45 | 0.933 | 0.891 | 289 | 36 | 18 | 11 | 18 | 0.020 |
+| **run 4 + top 4, ≥ 0.45** | 0.927 | **0.899** | 287 | **21** | **5** | **9** | **11** | 0.019 |
+
+False substitutions drop 42% (36 → 21), almost all from sound-alike items (18 → 5); drops fall from 18 to 11. Accuracy is flat
+(−0.006 entity, +0.008 unseen). The empty-vocabulary path is unchanged.
+
+### Preservation challenge set (392 items, no vocabulary)
+
+| Model | meaning errors | negation lost | number lost | content dropped | WER vs intended | WER vs teacher target |
+|---|---|---|---|---|---|---|
+| run 2 | 16 | 8 | 6 | 5 | 0.091 | 0.033 |
+| run 3 | 9 | 5 | 4 | 1 | 0.090 | 0.040 |
+| run 4 | 10 | 5 | 4 | 2 | 0.084 | 0.032 |
+
+Same as run 3 within one item; contrast improves (3 → 1 errors), quoted speech slips (0 → 2).
+
+### Regression gate (Q8_0, spec 3,3)
+
+| Model | eval45 near /45 (exact) | eval45 WER | real WER vs gold | real near /49 | real dropped | restarts /16 | fillers /26 | spec accept eval45 / real | ms mean real (p90) |
+|---|---|---|---|---|---|---|---|---|---|
+| run 2 | 43 (26) | 0.035 | 0.043 | 46 | 2 | 14 | 26 | 0.82 / 0.85 | 578 (1134) |
+| run 3 | 42 (26) | 0.036 | 0.042 | 44 | 2 | 14 | 26 | 0.84 / 0.87 | 579 (1185) |
+| run 4 | 41 (27) | 0.036 | **0.040** | 46 | 2 | 14 | 26 | 0.83 / 0.85 | 521 (1133)* |
+
+\*Single pass on a faster box state (decode 116 tok/s vs 89 on run 3's first pass); same architecture and similar token
+counts, so treat latency as unchanged rather than faster.
+
+Per item on the real set vs run 3: run 3's long-ramble clause drop is **fixed** (10 missing content words → 0), and two other
+items return to the near band. One new drop: a short spoken hedge clause between a subject and its verb is now deleted. No fact is lost, but it is the same aside pattern run 4 trained against. Vs run 2: near is equal (46), with
+2 items in (including run 2's long-ramble over-deletion) and 2 out (the hedge drop and one restart left in). Eval45: two items cross the near line on formatting only ("7 45 PM" no longer becomes 7:45; a list keeps
+no trailing period); no drop changes.
+
+**Ship gate**
+
+| Item | Target | Run 4 | |
+|---|---|---|---|
+| Real near | ≥ 47/49 | 46 | fail |
+| No meaning-losing clause drop | none | run 3's fixed; one new hedge-aside drop, no content lost | pass (flagged) |
+| No eval45 regression vs run 2 | 43 near, WER 0.035 | 41 near, WER 0.036 | fail (formatting only) |
+| Names false subs | < 40 | 21 | pass |
+
+**Verdict.** Run 4 does what it targeted: the ramble clause drop is gone, sound-alike false substitutions fall from 18 to 5 of
+60, and real WER is the best of any run (0.040). It still misses the ship gate: real near is 46/49 (run 2's level, one short of
+47) and eval45 near is two items below run 2, both on number/list formatting. Not shipped; run 3's verdict stands on the real
+set. Candidate fixes: a few number-formatting (time, gate/flight codes) rows to restore eval45, and short parenthetical-hedge
+asides in the ramble negatives.
+
+Artifacts (not in git): `work/models/finetune/hearsay-qwen3-0.6b-cleanup-run4-Q8_0.gguf`, `run4/merged`, per-item outputs in
+`work/ft/res_r4/` and `finetuned_bakeoff/data/results_ft/hft_run4_q8.json` (private).

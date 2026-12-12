@@ -10,7 +10,7 @@ entry -> windows of its own transcript (the heard window vs every non-overlappin
 
   retriever.py train --pairs v3/pairs_train.jsonl --dicts dicts.jsonl --out retr [--epochs 12]
   retriever.py eval  --model retr/retriever.pt --test v3/test_names.jsonl [--pairs-test v3/pairs_test.jsonl] [--big 100]
-  retriever.py lists --model retr/retriever.pt --test v3/test_names.jsonl --k 6 --out retr_lists.json
+  retriever.py lists --model retr/retriever.pt --test v3/test_names.jsonl --k 6 [--min-score 0.45] [--margin 0.3] --out retr_lists.json
   retriever.py export --model retr/retriever.pt --out retr   (ONNX: encode_text(chars) -> per-char features; see README in RESULTS)
 """
 import argparse, json, math, os, random, re, sys, time
@@ -174,9 +174,18 @@ def load(torch, path):
     m = build_model(torch); m.load_state_dict(torch.load(path, map_location="cpu")); m.eval(); return m
 
 
-def retrieve(torch, model, transcript, entries, k=8):
+def gate(ranked, k=8, min_score=0.0, margin=None):
+    """ranked: [(entry, score)] best first -> the entries to show: top k, each scoring >= min_score and (if margin) within
+    margin of the best. Run 4 setting: k=4, min_score=0.45 (RESULTS.md, run 4 threshold sweep)."""
+    if not ranked: return []
+    top = ranked[0][1]
+    return [e for e, x in ranked[:k] if x >= min_score and (margin is None or x >= top - margin)]
+
+
+def retrieve(torch, model, transcript, entries, k=8, min_score=0.0, margin=None):
     s = scores(torch, model, norm_tokens(transcript), entries)
-    return [entries[i] for i in sorted(range(len(entries)), key=lambda i: -s[i])[:k]]
+    ranked = sorted(zip(entries, s), key=lambda x: -x[1])
+    return gate(ranked, k, min_score, margin)
 
 
 def evaluate(a):
@@ -227,7 +236,7 @@ def lists(a):
     import torch
     model = load(torch, a.model); out = {}
     with torch.no_grad():
-        for t in map(json.loads, open(a.test)): out[t["id"]] = retrieve(torch, model, t["input"], t["dictionary"], a.k)
+        for t in map(json.loads, open(a.test)): out[t["id"]] = retrieve(torch, model, t["input"], t["dictionary"], a.k, a.min_score, a.margin)
     json.dump(out, open(a.out, "w"), indent=0, ensure_ascii=False); print("lists", len(out))
 
 
@@ -252,7 +261,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd"); ap.add_argument("--pairs"); ap.add_argument("--dicts"); ap.add_argument("--out")
     ap.add_argument("--epochs", type=int, default=12); ap.add_argument("--model"); ap.add_argument("--test"); ap.add_argument("--big", type=int, default=100)
-    ap.add_argument("--k", type=int, default=6)
+    ap.add_argument("--k", type=int, default=6); ap.add_argument("--min-score", type=float, default=0.0)
+    ap.add_argument("--margin", type=float, default=None)
     a = ap.parse_args()
     {"train": train, "eval": evaluate, "export": export, "lists": lists}[a.cmd](a)
 

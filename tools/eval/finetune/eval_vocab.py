@@ -68,6 +68,8 @@ def main():
     ap.add_argument("--model", required=True); ap.add_argument("--mode", default="none"); ap.add_argument("--retr")
     ap.add_argument("--spec", default="3,3"); ap.add_argument("--threads", type=int, default=2); ap.add_argument("--out", required=True)
     ap.add_argument("--limit", type=int, default=0); ap.add_argument("--tag", default="")
+    ap.add_argument("--reuse", nargs="*", default=[], help="earlier result files of the SAME model: an item whose shown list is "
+                    "identical reuses that output (greedy decoding is deterministic), so threshold sweeps only decode changed items")
     a = ap.parse_args()
     name, path = a.model.split("=", 1)
     data = a.data or os.path.join(HERE, "v3", "test_names.jsonl" if a.set == "names" else "pc_test.jsonl")
@@ -75,6 +77,10 @@ def main():
     if a.limit: items = items[: a.limit]
     retr = json.load(open(a.retr)) if a.retr else {}
     if a.mode == "sa": from soundalike import fix
+    cache = {}
+    for f in a.reuse:
+        for r in json.load(open(f))["rows"]: cache[(r["id"], tuple(r["shown"]))] = r
+    reused = 0
     eng = R.Engine(os.path.join(BAKEOFF, "hearsay_llm"), path, a.threads, 1.0, None, a.spec or None)
     pid, _, _ = eng.prefix(f"<|im_start|>system\n{SYSTEM}<|im_end|>\n")
     rows = []; t0 = time.time()
@@ -82,6 +88,8 @@ def main():
         inp = t["input"]; words = len(inp.split())
         shown = t["vocab"] if a.mode == "oracle" else retr.get(t["id"], []) if a.mode == "retr" else []
         if words < 3: out = inp; gt = dms = pms = 0
+        elif a.mode != "sa" and (t["id"], tuple(shown)) in cache:
+            c = cache[(t["id"], tuple(shown))]; out = c["out"]; gt = c["gen_tokens"]; pms, dms = c["ms"], 0; reused += 1
         else:
             cap = words * 2 + 32
             o, pt, pms, gt, dms = eng.complete(pid, cap, f"<|im_start|>user\n{user_text(inp, shown)}<|im_end|>\n<|im_start|>assistant\n{THINK_OFF}")
@@ -94,7 +102,7 @@ def main():
     st = eng.spec_stats() if a.spec else {}
     eng.close()
     summ = summarize(rows, a.set)
-    summ.update(model=name, mode=a.mode + a.tag, spec=a.spec, wall_s=round(time.time() - t0), **({"spec_accept": round(st["accepted"] / max(1, st["drafted"]), 3)} if st else {}))
+    summ.update(model=name, mode=a.mode + a.tag, spec=a.spec, wall_s=round(time.time() - t0), reused=reused, **({"spec_accept": round(st["accepted"] / max(1, st["drafted"]), 3)} if st else {}))
     os.makedirs(a.out, exist_ok=True)
     json.dump(dict(summary=summ, rows=rows), open(os.path.join(a.out, f"{a.set}_{name}_{a.mode}{a.tag}.json"), "w"), indent=1, ensure_ascii=False)
     print(json.dumps(summ))

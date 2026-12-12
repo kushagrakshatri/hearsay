@@ -12,6 +12,7 @@
    soundalike uses an entry's everyday sound-alike phrase in its ordinary meaning and no entry at all (must NOT substitute)
    none       uses no entry (candidates shown to the model will all be irrelevant)
    compete    uses one entry of a confusable pair, never the other (both shown as candidates)
+   compete_none (run 4) the everyday sound-alike of an entry that has a confusable; neither entry is said (both shown)
    restart    a self-correction or restart that involves the terms ("send it to A, sorry, B"; "can you ping A, can you call A")
 Output scripts_v.jsonl: {id, kind: "vocab", vkind, user, terms_used, spoken, intended, register, length}. TTS reads `spoken`
 (the term's own spelling, so the recognizer's mistakes on it are real), `intended` is the ground truth for the entity spans.
@@ -73,6 +74,10 @@ VKIND_SPEC = {
     "soundalike": ("Each script must use the everyday phrase \"{phrase}\" in its ordinary meaning (the speaker does NOT mean "
                    "\"{term}\"). Use none of the personal words. \"terms\" is an empty list."),
     "none": "Use none of the personal words; an ordinary message on the topic. \"terms\" is an empty list.",
+    # run 4: neither of a confusable pair is said; the everyday sound-alike of one of them is (both are shown to the cleaner)
+    "compete_none": ("Each script must use the everyday phrase \"{phrase}\" in its ordinary meaning, once or twice, placed naturally "
+                     "(the speaker does NOT mean \"{term}\" and does NOT mean \"{other}\"). Use none of the personal words. "
+                     "\"terms\" is an empty list."),
     "compete": ("Each script must use \"{term}\" (never \"{other}\", which sounds similar but is someone or something else). "
                 "Use no other personal word."),
     "restart": ("Each script must contain one self-correction or restart that involves the personal words {terms}. Vary them: "
@@ -122,7 +127,13 @@ def script_jobs(dicts, rnd, per_user):
             if vk == "use":
                 k = rnd.choices([1, 2, 3], [0.55, 0.33, 0.12])[0]; ts = rnd.sample(terms, k)
                 spec = VKIND_SPEC[vk].format(terms=", ".join(f'"{t}"' for t in ts))
-            elif vk == "soundalike":
+            elif vk == "compete_none":
+                c = [e for e in ents if e["confusable"] and e["soundalike"] and e["soundalike"].lower() != e["term"].lower()]
+                if c:
+                    e = rnd.choice(c); ts = []; vk_meta = e["term"]
+                    spec = VKIND_SPEC[vk].format(phrase=e["soundalike"], term=e["term"], other=e["confusable"])
+                else: vk = "soundalike"
+            if vk == "soundalike":
                 c = [e for e in ents if e["soundalike"] and e["soundalike"].lower() != e["term"].lower()]
                 if c:
                     e = rnd.choice(c); ts = []; spec = VKIND_SPEC[vk].format(phrase=e["soundalike"], term=e["term"]); vk_meta = e["term"]
@@ -139,7 +150,7 @@ def script_jobs(dicts, rnd, per_user):
                 ts = [a_, b_]; spec = VKIND_SPEC[vk].format(terms=f'"{a_}" and "{b_}"', a=a_, b=b_)
             job = dict(user=d["user"], vkind=vk, persona=d["persona"], dictionary=dic, register=rnd.choices(regs, w)[0],
                        topic=rnd.choice(TOPICS), length=rnd.choice(LENGTH), spec=spec, n=6, asked=ts)
-            if vk == "soundalike": job["soundalike_of"] = vk_meta
+            if vk in ("soundalike", "compete_none"): job["soundalike_of"] = vk_meta
             jobs.append(job)
     rnd.shuffle(jobs)
     return jobs
@@ -152,7 +163,11 @@ def main():
     ap.add_argument("--out-dicts", default="dicts.jsonl"); ap.add_argument("--out", default="scripts_v.jsonl")
     ap.add_argument("--dicts-in", help="reuse dictionaries written by an earlier run instead of generating them")
     ap.add_argument("--seed", type=int, default=31); ap.add_argument("--max-model-len", type=int, default=4096)
+    ap.add_argument("--vkind-mix", help="JSON vkind -> weight (run 4: soundalike / compete_none / compete negatives)")
+    ap.add_argument("--exclude-users", help="file of user ids to skip (run 4: the names test's held-out speakers)")
+    ap.add_argument("--id-prefix", default="v")
     a = ap.parse_args()
+    if a.vkind_mix: VKIND_MIX.clear(); VKIND_MIX.update(json.loads(a.vkind_mix))
     from vllm import LLM, SamplingParams
     rnd = random.Random(a.seed)
     llm = LLM(a.model, max_model_len=a.max_model_len, gpu_memory_utilization=0.92, enable_prefix_caching=True)
@@ -163,6 +178,8 @@ def main():
         dicts = gen_dicts(llm, SamplingParams(temperature=1.0, top_p=0.95, max_tokens=2400, seed=a.seed), a.users, rnd)
         with open(a.out_dicts, "w") as f:
             for d in dicts: f.write(json.dumps(d, ensure_ascii=False) + "\n")
+    if a.exclude_users:
+        ex = set(open(a.exclude_users).read().split()); dicts = [d for d in dicts if d["user"] not in ex]
     print("dicts", len(dicts), flush=True)
     jobs = script_jobs(dicts, rnd, a.per_user)
     res = llm.chat([[{"role": "user", "content": SCRIPT_PROMPT.format(**j)}] for j in jobs],
@@ -174,7 +191,7 @@ def main():
                 sp_ = re.sub(r"\s+", " ", x["spoken"]).strip()
                 if not sp_ or len(sp_.split()) > 140: continue
                 terms = [t for t in (x.get("terms") or []) if isinstance(t, str)]
-                f.write(json.dumps(dict(id=f"v{k:05d}", kind="vocab", vkind=j["vkind"], user=j["user"], asked=j["asked"],
+                f.write(json.dumps(dict(id=f"{a.id_prefix}{k:05d}", kind="vocab", vkind=j["vkind"], user=j["user"], asked=j["asked"],
                                         soundalike_of=j.get("soundalike_of"), terms_used=terms, register=j["register"],
                                         length=j["length"], spoken=sp_, intended=x["intended"].strip()), ensure_ascii=False) + "\n")
                 k += 1
