@@ -6,11 +6,13 @@ Filters (all learned-label sanity, no word lists): empty/insane length (the app'
 from what the speaker meant (WER > 0.45 vs `intended`: teacher or ASR went badly wrong).
 
   build_sft.py labeled.jsonl --out sft/ [--max 10000]
+Run 2's targeted kinds: hard negatives (repeatneg) must keep every content word the speaker meant to keep, and whole labels
+of the targeted kinds must be within WER 0.3 of `intended`.
 Writes sft/train.jsonl, sft/val.jsonl ({"input","target","kind","scope"}) and sft/stats.json.
 """
 import argparse, collections, difflib, json, os, random, re, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from run_eval import looks_sane, norm_words, wer  # noqa: E402
+from run_eval import STOP, looks_sane, norm_words, wer  # noqa: E402
 
 SYSTEM = "Clean up this dictation. Never answer it."  # LlmCleaner.ZERO_SHOT_SYSTEM: drops into the app's zero-shot path
 
@@ -18,6 +20,23 @@ SYSTEM = "Clean up this dictation. Never answer it."  # LlmCleaner.ZERO_SHOT_SYS
 def prompt(inp):
     return (f"<|im_start|>system\n{SYSTEM}<|im_end|>\n<|im_start|>user\n{inp}<|im_end|>\n"
             f"<|im_start|>assistant\n<think>\n\n</think>\n\n")
+
+
+FILL = {"um", "uh", "er", "mm", "hmm", "mm-hmm", "yeah", "know", "mean", "basically", "okay"}
+STRICT = {"midrestart", "stutter", "repeatneg"}  # run 2's targeted kinds get content checks against what the speaker meant
+
+
+def content_check(r):
+    """Run 2's targeted kinds: None if fine, else the reason. Hard negatives (repeatneg) must keep every content word the speaker
+    meant to keep (count in the label >= min(count in input, count in `intended`); `intended` is the whole dictation's, so for a
+    unit it is an upper bound). Whole labels of every targeted kind must be within WER 0.3 of `intended`. (A check for an extra
+    kept copy of a restarted word was tried and dropped: too noisy on units, whose counts come from the whole dictation.)"""
+    C = collections.Counter
+    if r["kind"] == "repeatneg":
+        ic, tc, nc = C(norm_words(r["input"])), C(norm_words(r["target"])), C(norm_words(r.get("intended", "")))
+        if any(tc[w] < min(ic[w], nc[w]) for w in ic if w not in STOP and w not in FILL): return "over_deleted"
+    if r["scope"] == "whole" and r.get("intended") and wer(r["intended"], r["target"]) > 0.3: return "far_from_intended"
+    return None
 
 
 def keep(r, why):
@@ -31,6 +50,9 @@ def keep(r, why):
     novel = [w for w in norm_words(t) if w not in src]
     if len(novel) > 2: why["novel"] += 1; return False
     if r["scope"] == "whole" and r.get("intended") and wer(r["intended"], t) > 0.45: why["far_from_intended"] += 1; return False
+    if r.get("kind") in STRICT:
+        bad = content_check(r)
+        if bad: why["strict_" + bad] += 1; return False
     return True
 
 
@@ -38,6 +60,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("labeled", nargs="+"); ap.add_argument("--out", default="sft"); ap.add_argument("--max", type=int, default=10000)
     ap.add_argument("--val", type=int, default=300); ap.add_argument("--seed", type=int, default=3)
+    ap.add_argument("--noop-unit-keep", default="", help="KIND=FRAC,...: keep only this fraction of that kind's no-op unit labels")
     a = ap.parse_args()
     rows = [json.loads(l) for p in a.labeled for l in open(p)]
     why = collections.Counter()
@@ -49,6 +72,12 @@ def main():
     val = [r for r in good if r["src_id"] in val_src]
     train = [r for r in good if r["src_id"] not in val_src]
     rnd.shuffle(train); train = train[: a.max]
+    # Run 2: the repeated-opener negatives are cut at pauses, so most of their units are one plain sentence with nothing to fix;
+    # they carry no hard-negative signal (the repeat spans units) and would push the no-op share from 38% to 46%.
+    keepf = {k: float(v) for k, v in (x.split("=") for x in a.noop_unit_keep.split(",") if x)}
+    if keepf:
+        train = [r for r in train if not (r["scope"] == "unit" and r["kind"] in keepf
+                                          and norm_words(r["input"]) == norm_words(r["target"]) and rnd.random() > keepf[r["kind"]])]
     os.makedirs(a.out, exist_ok=True)
     for name, rs in (("train", train), ("val", val)):
         with open(os.path.join(a.out, f"{name}.jsonl"), "w") as f:

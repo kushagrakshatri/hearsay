@@ -67,5 +67,47 @@ without spec are not byte-identical (batched verification numerics) but score wi
 - Next iteration if wanted: more restart-heavy units with mid-sentence cut-offs and repeated-opener (not a restart)
   negatives, then retrain; ship Q8_0, not Q4_K_M.
 
-Artifacts (not in git): GGUFs and the merged model in `work/models/finetune/`, per-item outputs in
-`finetuned_bakeoff/data/results_ft/` (private), labels in `work/ft/labeled.jsonl` (synthetic).
+## Run 2: targeted restart round (Dec 11, 2026)
+Goal: fix run 1's missed mid-sentence restarts and its over-deletion on long rambles, without new drops.
+
+Data (added to run 1's labels; everything else unchanged):
+- `gen_scripts.py` with a second invented pattern bank (`BANK2`, written fresh; `contam.py --bank` confirms no phrase shares
+  a 4-gram with eval45 or the real set) and three new kinds: `midrestart` (a phrase cut off mid-sentence and restarted, a question
+  abandoned and re-asked, a word cut off halfway), `stutter` (one-word repeats, half-words) and `repeatneg` (hard negatives: a
+  repeated opener or sentence frame with different content each time, which must be kept; a third also hold one real restart).
+  Teacher Gemma-4-31B wrote 2,796 scripts; `contam.py` dropped 118 that shared any 5-gram with either eval set, leaving 2,678
+  (924 midrestart / 538 stutter / 1,216 repeatneg). Kush's dictations are eval only, never training.
+- Same TTS → Parakeet (pause cuts) pipeline, all on the fp32 export on CUDA this time (`pod/setup_r2.sh`), then the same
+  deletion-only teacher prompt: 12,886 labels (2,676 whole + units).
+- `build_sft.py`: the targeted kinds get two extra checks: hard-negative labels must keep every content word the speaker meant to
+  keep (the teacher itself over-deleted on 554, dropped), and their whole labels must be within WER 0.3 of `intended` (29 dropped).
+  Most `repeatneg` units are one plain sentence with nothing to fix (the repeat spans units), so only 40% of their no-op units are
+  kept (`--noop-unit-keep repeatneg=0.4`); otherwise the no-op share would have gone from 38% to 46%.
+  Train 36,144 (run 1's 27k + midrestart 2,839 / stutter 2,225 / repeatneg 3,730), 42% no-ops; val 585.
+- Training from base Qwen3-0.6B with run 1's exact hparams (LoRA r=32, 2 epochs, lr 2e-4, bs 32): 2,259 steps, 20 min on one A40,
+  val loss 0.118 → 0.087 (val set differs from run 1's, so not comparable). Q8_0 only.
+
+Cost: about $0.88 of RunPod (one A40, 88 min: scripts, TTS/ASR, labels, training). Pod terminated.
+
+| Model | eval45 near /45 (exact) | eval45 WER | real WER vs gold | real near /49 | real WER vs typed | real dropped | restarts /16 | fillers /26 | ms/item mean, eval45 / real (p90 real) |
+|---|---|---|---|---|---|---|---|---|---|
+| run 1 Q8_0 + spec | 43 (27) | 0.035 | 0.047 | 44 | 0.081 | 3 | 13 | 26 | 271 / 525 (1032) |
+| **run 2 Q8_0 + spec** | 43 (26) | 0.035 | **0.043** | **46** | 0.083 | **2** | **14** | 26 | 323 / 570 (1245) |
+| run 1 Q8_0 | 43 (27) | 0.035 | 0.050 | 43 | 0.084 | 4 | 13 | 26 | 450 / 858 (1843) |
+| run 2 Q8_0 | 43 (26) | 0.035 | 0.043 | 46 | 0.083 | 2 | 14 | 26 | – / 901 (1885) |
+
+Same harness, `--spec 3,3`, same 2-thread sandbox CPU. Run 2 scores the same with and without spec. Output length is the same
+(1,860 vs 1,866 generated tokens on the real set) and speculation acceptance is the same (0.82), so the latency gap is the box's
+usual 10–20% drift, not the model.
+
+Per item on the real set (spec): restarts +2 (a mid-sentence restart and a re-asked question now cleaned) and −1 (a short
+restart now kept); one of run 1's two long-ramble over-deletions is fixed (that item no longer drops content), the other is
+unchanged; small new slips on 4 items (an aside or an opener "And" deleted, one word swapped), each 0.02–0.05 WER. Eval45: no item
+changed near-match or drop status; one exact match became near.
+
+**Verdict: passes the gate, with low confidence.** Restarts went up (13 → 14), dropped content down (3 → 2) and WER down
+(0.047 → 0.043), in both decode modes. But the real set has only 16 restart items and 49 dictations, so a 1-item restart gain and a
+1-item drop gain are within noise; the evidence is "not worse, probably slightly better", not a clear win.
+
+Artifacts (not in git): GGUFs and the merged models in `work/models/finetune/` (run 2: `hearsay-qwen3-0.6b-cleanup-run2-Q8_0.gguf`, `run2/merged`), per-item outputs in
+`finetuned_bakeoff/data/results_ft/` (private), labels in `work/ft/labeled.jsonl` and `labeled_r2.jsonl` (synthetic).
