@@ -13,12 +13,19 @@ import java.security.MessageDigest
  * Every file is pinned by size and SHA-256; a mismatch is deleted, never loaded.
  */
 class ModelManager(context: Context) {
+    private val prefs = context.getSharedPreferences("hearsay", Context.MODE_PRIVATE)
     private val root = File(context.filesDir, "models").apply {
         mkdirs()
         // Retired picks (untuned LFM2.5 1.2B and MiniCPM5 1B, Nov 2026): free their space.
         for (n in RETIRED) { File(this, "llm/$n").delete(); File(this, "llm/$n.part").delete() }
+        // Superseded versions of a model still offered: delete the old file, and if it was fully
+        // downloaded, mark the new version to fetch in the background (see [downloadUpgrades]).
+        for ((n, m) in SUPERSEDED) {
+            val old = File(this, "llm/$n")
+            if (old.exists()) prefs.edit().putBoolean(KEY_UPGRADE + m.name, true).apply()
+            old.delete(); File(old.path + ".part").delete()
+        }
     }
-    private val prefs = context.getSharedPreferences("hearsay", Context.MODE_PRIVATE)
     /** Evaluated LLM prompt prefixes, kept so a restarted process doesn't decode them again. */
     val prefixCacheDir = File(context.cacheDir, "llm-prefix")
     /** LiteRT-LM's own load cache (compiled GPU kernels, weight layouts). */
@@ -113,10 +120,11 @@ class ModelManager(context: Context) {
         HEARSAY_CLEAN(
             "Hearsay Clean beta (Hearsay fine-tune of Qwen3 0.6B, Apache 2.0) · CPU", Kind.CLEANUP, Engine.LLAMA, "llm",
             listOf(
+                // v2 (run 2, Dec 2026). v1's file is in SUPERSEDED: deleted on start and replaced by this one.
                 Asset(
-                    "hearsay-qwen3-0.6b-cleanup-Q8_0.gguf",
-                    "https://github.com/kushagrakshatri/hearsay/releases/download/model-hearsay-qwen3-0.6b-cleanup-v1/hearsay-qwen3-0.6b-cleanup-Q8_0.gguf",
-                    639_446_880, "cd83e66c75f353e5243d833b2de4c9a57d71505a4cbffaa2913ec90b9e1b0bbb",
+                    "hearsay-qwen3-0.6b-cleanup-v2-Q8_0.gguf",
+                    "https://github.com/kushagrakshatri/hearsay/releases/download/model-hearsay-qwen3-0.6b-cleanup-v2/hearsay-qwen3-0.6b-cleanup-v2-Q8_0.gguf",
+                    639_446_880, "ef621c815d49b0a73b0f0a6efc2054276d750a5d5de14da2a8e0f197ba3ef159",
                 ),
             ),
         ),
@@ -234,8 +242,22 @@ class ModelManager(context: Context) {
         }
     }
 
+    /**
+     * Fetches the new version of each model whose older file was deleted at start (it had been
+     * downloaded), so a phone that had it keeps it without tapping download again. Blocking; call
+     * off the main thread. The mark stays until it succeeds, so a failed try runs again next start.
+     */
+    fun downloadUpgrades() {
+        for (m in Model.entries) {
+            if (!prefs.getBoolean(KEY_UPGRADE + m.name, false)) continue
+            runCatching { download(m) {} }
+                .onSuccess { prefs.edit().remove(KEY_UPGRADE + m.name).apply() }
+                .onFailure { dev.offlineflow.telemetry.Telemetry.problem("model upgrade download failed", it, mapOf("model" to m.name)) }
+        }
+    }
+
     /** Blocking; call off the main thread. Resumes partial downloads; verifies each file. */
-    fun download(m: Model, onProgress: (Int) -> Unit) {
+    fun download(m: Model, onProgress: (Int) -> Unit) = synchronized(lockFor(m)) {
         dir(m).mkdirs()
         val total = m.assets.sumOf { it.bytes }
         var before = 0L
@@ -284,6 +306,12 @@ class ModelManager(context: Context) {
     companion object {
         /** Retired picks (untuned LFM2.5 1.2B and MiniCPM5 1B, Nov 2026), deleted on start. */
         private val RETIRED = listOf("LFM2.5-1.2B-Instruct-Q4_K_M.gguf", "MiniCPM5-1B-Q4_K_M.gguf")
+        /** Old files of models still offered (old file name to model), replaced by the model's current asset. */
+        private val SUPERSEDED = mapOf("hearsay-qwen3-0.6b-cleanup-Q8_0.gguf" to Model.HEARSAY_CLEAN)
+        private const val KEY_UPGRADE = "upgrade_"
+        /** One download per model at a time across the app (background upgrade and the download buttons). */
+        private val locks = java.util.concurrent.ConcurrentHashMap<Model, Any>()
+        private fun lockFor(m: Model): Any = locks.getOrPut(m) { Any() }
         private const val KEY_MODEL = "model"
         private const val KEY_CLEANUP = "cleanup"
         private const val KEY_SHERPA = "speech_sherpa"
