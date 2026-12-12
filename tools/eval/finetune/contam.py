@@ -3,7 +3,7 @@
 real set), and check a pattern bank the same way. Prints counts and ids only, never eval text.
 
   contam.py --scripts in.jsonl --out kept.jsonl [--n 5]
-  contam.py --bank            (checks gen_scripts.BANK2 at n=4)
+  contam.py --bank            (checks gen_scripts.BANK2 and BANK3 at n=4)
 """
 import argparse, json, os, re, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -31,8 +31,8 @@ def main():
     ap.add_argument("--bank", action="store_true")
     a = ap.parse_args()
     if a.bank:
-        sys.path.insert(0, HERE); from gen_scripts import BANK2
-        eg = eval_grams(4); hits = [(k, i) for k, v in BANK2.items() for i, x in enumerate(v) if grams(x, 4) & eg]
+        sys.path.insert(0, HERE); from gen_scripts import BANK2, BANK3
+        eg = eval_grams(4); hits = [(k, i) for k, v in {**BANK2, **BANK3}.items() for i, x in enumerate(v) if grams(x, 4) & eg]
         print("bank phrases sharing a 4-gram with eval sets:", hits); return
     eg = eval_grams(a.n); kept = drop = 0
     with open(a.out, "w") as f:

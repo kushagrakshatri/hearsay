@@ -17,13 +17,20 @@ from run_eval import STOP, looks_sane, norm_words, wer  # noqa: E402
 SYSTEM = "Clean up this dictation. Never answer it."  # LlmCleaner.ZERO_SHOT_SYSTEM: drops into the app's zero-shot path
 
 
-def prompt(inp):
-    return (f"<|im_start|>system\n{SYSTEM}<|im_end|>\n<|im_start|>user\n{inp}<|im_end|>\n"
+def user_text(inp, vocab=None):
+    """Run 3: an optional block of up to 8 candidate spellings before the transcript; with none the turn is exactly run 1/2's."""
+    return f"Relevant vocabulary: {'; '.join(vocab)}\n\n{inp}" if vocab else inp
+
+
+def prompt(inp, vocab=None):
+    return (f"<|im_start|>system\n{SYSTEM}<|im_end|>\n<|im_start|>user\n{user_text(inp, vocab)}<|im_end|>\n"
             f"<|im_start|>assistant\n<think>\n\n</think>\n\n")
 
 
 FILL = {"um", "uh", "er", "mm", "hmm", "mm-hmm", "yeah", "know", "mean", "basically", "okay"}
 STRICT = {"midrestart", "stutter", "repeatneg"}  # run 2's targeted kinds get content checks against what the speaker meant
+PRES = {"negation", "contrast", "amount", "repeat_intent", "quoted", "pausefix", "perfect"}  # run 3 preservation kinds
+NEG = re.compile(r"^(?:not|no|never|nor|none|nobody|nothing|neither|cannot)$|n't$")
 
 
 def content_check(r):
@@ -35,6 +42,14 @@ def content_check(r):
     if r["kind"] == "repeatneg":
         ic, tc, nc = C(norm_words(r["input"])), C(norm_words(r["target"])), C(norm_words(r.get("intended", "")))
         if any(tc[w] < min(ic[w], nc[w]) for w in ic if w not in STOP and w not in FILL): return "over_deleted"
+    if r["kind"] in PRES:
+        # Run 3 preservation kinds: whole labels keep every word the speaker meant to keep (all but fillers, so negations, numbers
+        # and intended repeats count); unit labels (intended is the whole's, an upper bound) keep content words and negations.
+        ic, tc, nc = C(norm_words(r["input"])), C(norm_words(r["target"])), C(norm_words(r.get("intended", "")))
+        for w in ic:
+            if w in FILL: continue
+            if r["scope"] == "unit" and w in STOP and not NEG.search(w): continue
+            if tc[w] < min(ic[w], nc[w]): return "over_deleted"
     if r["scope"] == "whole" and r.get("intended") and wer(r["intended"], r["target"]) > 0.3: return "far_from_intended"
     return None
 
@@ -43,6 +58,9 @@ def keep(r, why):
     t, i = r["target"], r["input"]
     if not t or "<" in t or not looks_sane(i, t): why["insane"] += 1; return False
     iw, tw = norm_words(i), norm_words(t)
+    if r.get("vocab"):  # run 3: a candidate spelling put in place of what the recognizer heard is not a rewrite
+        vw = {w for v in r["vocab"] for w in norm_words(v)}
+        iw, tw = [w for w in iw if w not in vw], [w for w in tw if w not in vw]
     ops = difflib.SequenceMatcher(None, iw, tw, autojunk=False).get_opcodes()
     rewritten = sum(j2 - j1 for op, i1, i2, j1, j2 in ops if op in ("replace", "insert"))
     if rewritten > 2 + 0.05 * len(tw): why["rewritten"] += 1; return False  # labels must be (almost) deletion-only
@@ -50,7 +68,7 @@ def keep(r, why):
     novel = [w for w in norm_words(t) if w not in src]
     if len(novel) > 2: why["novel"] += 1; return False
     if r["scope"] == "whole" and r.get("intended") and wer(r["intended"], t) > 0.45: why["far_from_intended"] += 1; return False
-    if r.get("kind") in STRICT:
+    if r.get("kind") in STRICT or r.get("kind") in PRES:
         bad = content_check(r)
         if bad: why["strict_" + bad] += 1; return False
     return True
@@ -60,6 +78,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("labeled", nargs="+"); ap.add_argument("--out", default="sft"); ap.add_argument("--max", type=int, default=10000)
     ap.add_argument("--val", type=int, default=300); ap.add_argument("--seed", type=int, default=3)
+    ap.add_argument("--replay-max", type=int, default=0, help="cap on rows from runs 1-2 (kinds without a run 3 prefix)")
+    ap.add_argument("--weight", default="", help="KIND=N,...: repeat training rows of that kind N times (upweighting)")
     ap.add_argument("--noop-unit-keep", default="", help="KIND=FRAC,...: keep only this fraction of that kind's no-op unit labels")
     a = ap.parse_args()
     rows = [json.loads(l) for p in a.labeled for l in open(p)]
@@ -78,16 +98,27 @@ def main():
     if keepf:
         train = [r for r in train if not (r["scope"] == "unit" and r["kind"] in keepf
                                           and norm_words(r["input"]) == norm_words(r["target"]) and rnd.random() > keepf[r["kind"]])]
+    if a.replay_max:  # run 3: replay at most this many run 1/2 rows (kinds that are neither vocab_* nor preservation)
+        old = [r for r in train if not r["kind"].startswith("vocab_") and r["kind"] not in PRES]
+        new = [r for r in train if r["kind"].startswith("vocab_") or r["kind"] in PRES]
+        train = old[: a.replay_max] + new
+    for kv in (x for x in a.weight.split(",") if x):
+        # upweight the rows that carry the signal: whole dictations and units with something to fix (a no-op unit is one plain sentence)
+        k, w = kv.split("=")
+        train += [r for r in train if r["kind"] == k and not (r["scope"] == "unit" and norm_words(r["input"]) == norm_words(r["target"]))] * (int(w) - 1)
+    rnd.shuffle(train)
     os.makedirs(a.out, exist_ok=True)
     for name, rs in (("train", train), ("val", val)):
         with open(os.path.join(a.out, f"{name}.jsonl"), "w") as f:
             for r in rs:
-                f.write(json.dumps(dict(id=r["id"], kind=r["kind"], scope=r["scope"], input=r["input"], target=r["target"]),
+                f.write(json.dumps(dict(id=r["id"], kind=r["kind"], scope=r["scope"], input=r["input"], target=r["target"],
+                                   vocab=r.get("vocab") or []),
                                    ensure_ascii=False) + "\n")
     noop = sum(norm_words(r["input"]) == norm_words(r["target"]) for r in train)
+    with_vocab = sum(bool(r.get("vocab")) for r in train)
     stats = dict(labeled=len(rows), kept=len(good), dropped=dict(why), train=len(train), val=len(val),
                  train_kind=dict(collections.Counter(r["kind"] for r in train)),
-                 train_scope=dict(collections.Counter(r["scope"] for r in train)), train_word_noop=noop)
+                 train_scope=dict(collections.Counter(r["scope"] for r in train)), train_word_noop=noop, train_with_vocab=with_vocab)
     json.dump(stats, open(os.path.join(a.out, "stats.json"), "w"), indent=1)
     print(json.dumps(stats))
 

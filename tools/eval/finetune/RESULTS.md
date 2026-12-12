@@ -111,3 +111,99 @@ changed near-match or drop status; one exact match became near.
 
 Artifacts (not in git): GGUFs and the merged models in `work/models/finetune/` (run 2: `hearsay-qwen3-0.6b-cleanup-run2-Q8_0.gguf`, `run2/merged`), per-item outputs in
 `finetuned_bakeoff/data/results_ft/` (private), labels in `work/ft/labeled.jsonl` and `labeled_r2.jsonl` (synthetic).
+
+## Run 3: contextual vocabulary + content preservation (Dec 11–12, 2026)
+Goal: let the model use the speaker's own names and terms (personal Dictionary, on-screen names, contacts) instead of respelling
+after the fact, and stop meaning-changing deletions, without regressing run 2 on the empty-vocabulary path.
+
+### New input format (the only prompt change)
+Same system prompt, same empty think block. When the app has candidates, the user turn starts with one line, then a blank line,
+then the transcript:
+
+    Relevant vocabulary: Kushagra; Mugdha; RunPod
+
+    <transcript>
+
+0–8 entries, separated by "; ", in any order. With no candidates the user turn is exactly run 1/2's (just the transcript), so the
+cached 15-token system prefix and the empty-vocabulary path are unchanged.
+
+### Data
+- `gen_vocab.py`: Gemma-4-31B invents 409 fictional speakers, each with a personal dictionary (names, products, jargon a recognizer
+  gets wrong), then dictation scripts that use those terms. Same TTS → Parakeet (fp32, pause cuts) → deletion-only teacher pipeline.
+- `vocab_data.py`: name ground truth comes from what the TTS actually read, aligned into the teacher label (the teacher never
+  guesses names); ambiguous alignments are dropped (1,570), as are labels whose term count disagrees with `intended` (233). Six
+  categories: fix (term misheard, shown, must be corrected), keep, irrelevant / soundalike (candidates shown, nothing said, nothing
+  may change), competing (a term and a sound-alike shown, only the said one), restart (self-corrections involving names), plus
+  empty (no candidates, label not patched, model must not guess). 15% of speakers (61) are held out whole; every training script
+  mentioning one of their terms is dropped, so the names test reports accuracy on entities never seen in training (`unseen`).
+- Preservation: a third invented bank (`gen_scripts.py` BANK3: negation, contrast, amounts, repeated intent, quoted speech,
+  pause fixes, already-perfect), 8,013 training rows, plus a separately seeded 392-item held-out challenge set. `contam.py` as before.
+- `build_sft.py`: runs 1+2 replayed plus run 3. Train 51,279 (12,241 with a vocabulary block, 2,674 vocab-empty), val 427;
+  1,078 labels dropped as over-deleted under the stricter preservation check.
+- Retriever (`retriever.py`): a char-CNN (178k params, ~0.6 MB) trained contrastively on 11,106 heard↔said pairs; scores each
+  dictionary entry by its best match to any 1–4 word window. On held-out speakers, recall of misheard terms: 0.99 @4 / 1.00 @8 with a
+  24-entry dictionary, 0.97 / 0.99 with 100 entries (SoundAlike's matcher: 0.90). ~5 ms per dictation on one CPU thread.
+- Training: base Qwen3-0.6B, run 1/2 hparams (LoRA r=32, 2 epochs, lr 2e-4, bs 32), 3,205 steps, 20 min on one A40, val loss
+  0.125 → 0.082. Q8_0 only (`hearsay-qwen3-0.6b-cleanup-run3-Q8_0.gguf`, 639,446,880 bytes,
+  sha256 `3734f2eebc105478cf0eb0b417b4fc5a5b659f785460b243e7bacc81d2eebab6`), converted in the sandbox with the vendored llama.cpp.
+
+Cost: about $2.78 of RunPod (generation, TTS/ASR, labels, training, retriever). Pods terminated. Evals all in the sandbox.
+
+Skipped: Glimpse-C1-2B as a teacher or comparison. Its weights are a 2-bit MLX build of a custom architecture that does not load
+here, and its license forbids training on its outputs.
+
+### Names test (442 held-out-speaker items, 322 with names, 258 name mentions unseen in training)
+Sandbox CPU, 2 threads, greedy, spec 3,3. "False subs" = items where a shown term replaced a word the speaker did not mean as it.
+
+| Model + candidates | entity acc | unseen acc | items all names right | false subs | dropped | WER |
+|---|---|---|---|---|---|---|
+| run 2, no vocab | 0.31 | 0.10 | 95 | 8 | 12 | 0.066 |
+| run 2 + SoundAlike (app today) | 0.82 | 0.80 | 236 | 59 | 30 | 0.039 |
+| run 3, no vocab | 0.31 | 0.10 | 97 | 3 | 10 | 0.063 |
+| run 3 + oracle list | 0.94 | 0.90 | 290 | 42 | 19 | 0.020 |
+| **run 3 + retriever top 4** | **0.94** | 0.89 | 290 | 40 | 19 | **0.019** |
+| run 3 + retriever top 8 | 0.93 | 0.90 | 290 | 39 | 18 | 0.020 |
+
+- Retrieved lists score the same as the oracle list, so the retriever is not the bottleneck.
+- Most remaining false substitutions are in the `soundalike` category (18–20 of 60 items: a sound-alike candidate shown, nothing
+  said; SoundAlike had 21) and `competing` (11–13 of 60, same as SoundAlike). Fix / keep / restart are nearly clean (≤ 7 false subs
+  combined vs SoundAlike's 25), and the empty-vocabulary path is unchanged or slightly better than run 2.
+- Latency on this set was 0.37–0.69 s mean depending on box drift.
+
+### Preservation challenge set (392 held-out items, no vocabulary)
+
+| Model | meaning errors | negation lost | number lost | content dropped | WER vs intended | WER vs teacher target |
+|---|---|---|---|---|---|---|
+| run 2 | 16 | 8 | 6 | 5 | 0.091 | 0.033 |
+| **run 3** | **9** | **5** | **4** | **1** | 0.090 | 0.040 |
+
+Biggest gains on repeated intent (6 → 2) and negation (4 → 2); contrast is slightly worse (2 → 3 errors, all lost negations).
+
+### Regression gate (same harness as runs 1–2, Q8_0, spec 3,3)
+
+| Model | eval45 near /45 (exact) | eval45 WER | real WER vs gold | real near /49 | real dropped | restarts /16 | fillers /26 | spec accept eval45 / real | ms mean real (p90) |
+|---|---|---|---|---|---|---|---|---|---|
+| run 2 | 43 (26) | 0.035 | 0.043 | 46 | 2 | 14 | 26 | 0.82 / 0.85 | 578 (1134) |
+| run 3 | 42 (26) | 0.036 | 0.042 | 44 | 2 | 14 | 26 | 0.84 / 0.87 | 579 (1185) |
+
+Latency is from back-to-back reruns of both models on the same box (run 3's first pass read 637 ms during drift); outputs are
+deterministic and identical across reruns. Eval45 9/11 fillers and 5/5 corrections for both.
+
+Per item on the real set: 3 items left the near band (a long ramble where a repeated opener was read as a restart and one
+clause of meaning was deleted, a stray trailing word on a 7-word dictation, and one short restart now kept) and 1 entered it
+(run 2's other long-ramble over-deletion, now fixed). Dropped stays at 2, but one of the two is a new item. Eval45: one item crossed
+the near threshold (0.15 → 0.20 WER); no drop changes.
+
+**Verdict.** Run 3 is a clear win on what it targeted: names go from SoundAlike's 0.82 to 0.94 with a third fewer false
+substitutions (59 → 40) and fewer drops (30 → 19), WER halved, and unseen-name accuracy at 0.89, so it generalizes rather than
+memorizes. Meaning errors on the preservation set nearly halve (16 → 9). On the real 49 it does **not** beat run 2: WER is
+equal, near-match is 2 items lower, restarts / fillers / drop count are equal and latency is the same. That is within noise on
+49 dictations, but the swap includes a new meaning-losing deletion on a long ramble, the exact failure the repeated-opener
+negatives were meant to stop. Sound-alike false substitutions (~1 in 3 items where only a sound-alike is shown) are the main gap
+left in vocabulary use.
+
+Next if wanted: more soundalike / competing negatives and long-ramble repeated-opener negatives; gate retrieved candidates
+with a score threshold so soundalike-only lists are shown less often.
+
+Artifacts (not in git): `work/models/finetune/hearsay-qwen3-0.6b-cleanup-run3-Q8_0.gguf`, `run3/merged`, retriever in
+`work/ft/retr2/`, per-item outputs in `work/ft/res_r3/` and `finetuned_bakeoff/data/results_ft/hft_run3_q8.json` (private).

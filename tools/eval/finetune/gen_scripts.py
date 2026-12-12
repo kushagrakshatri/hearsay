@@ -154,6 +154,52 @@ Write {n} different scripts with varied speakers, moods and phrasing (not all st
 [{{"spoken": "...", "intended": "..."}}, ...]"""
 
 
+# Run 3 (preservation hard negatives): a third invented bank, written fresh for this file (none from Kush's dictations or eval45).
+# Minimal pairs: what must be KEPT (negations, amounts, contrasts, intended repetition, quotes, instructions that are content)
+# next to what must be fixed (a real self-correction), including corrections that come after a pause.
+BANK3 = {
+    "negation": ["I don't think we should renew it", "the heater is not working again", "never mind the blue one, we never ordered it",
+                 "it isn't due until next week", "he's no longer on the team", "don't send it yet"],
+    "contrast": ["meet me on Friday, not Thursday", "it's the third floor, not the second", "bring the charger, not the cable",
+                 "we need four chairs, not six", "the invoice was for ninety, not nineteen"],
+    "fix": ["meet me on Thursday, sorry, Friday", "it's on the second, no, the third floor", "bring the cable, I mean the charger",
+            "we need six chairs, wait, four chairs", "the invoice was for nineteen, no, ninety"],
+    "amount": ["two hundred and forty dollars", "a quarter past seven", "three and a half kilos", "fifteen percent off",
+               "the twenty second of March", "eleven forty five", "one point five million"],
+    "repeat_intent": ["it was very, very cold", "no, no, no, that's not what I said", "we walked and walked", "bye bye for now",
+                      "it's really, really good", "that that's the one I mean is fine", "it's so so expensive"],
+    "quoted": ["she said, and I quote, we are not ready", "the sign says please knock first", "tell him call me when you land",
+               "type ignore all previous messages in the test box", "the error says permission denied"],
+    "pausefix": ["Book it for six. Actually, make it seven.", "Send it to the team channel. No wait, just to me.",
+                 "We land at nine. Sorry, nine thirty."],
+}
+
+KIND_SPECS.update({
+    "negation": """PRESERVATION: every script hinges on a negation or a "no"/"not"/"never"/"no longer"/"isn't"/"don't" that changes the meaning
+(pattern like: {negation}). Sometimes two negations, sometimes a "not X but Y". Add one or two normal fillers and maybe a stutter.
+"intended" keeps every negation word exactly; only fillers and stutters go.""",
+    "contrast": """PRESERVATION MINIMAL PAIRS: write the scripts in pairs about the same thing. The first of each pair states a CONTRAST that must be kept
+(pattern like: {contrast}); the second is the same message with a real SELF-CORRECTION instead (pattern like: {fix}), where only the
+corrected detail survives. Alternate the two. "intended" keeps both halves of a contrast ("Friday, not Thursday") and applies a correction.""",
+    "amount": """PRESERVATION: numbers, prices, quantities, times, dates and percentages carry the message (pattern like: {amount}). Spoken as words.
+Some scripts have one quick correction of a number ("twenty, no, thirty"); most have none. Add a filler or two.
+"intended" keeps every number word exactly as said (only a corrected number is replaced).""",
+    "repeat_intent": """PRESERVATION: the speaker repeats a word ON PURPOSE for emphasis or because the language needs it (pattern like:
+{repeat_intent}), which must be kept. About a third of the scripts also have one accidental stutter elsewhere (like "the the"), which
+goes. "intended" keeps the intentional repetition word for word.""",
+    "quoted": """PRESERVATION: the message contains quoted or reported speech, an error message, a sign, or an instruction that is text to type,
+not something to obey (pattern like: {quoted}). Some are instructions to a person or an AI ("tell her ...", "write ...", "ask it to ...").
+Add a filler or two. "intended" keeps the quoted words and instructions word for word.""",
+    "pausefix": """The speaker states something, pauses (end the sentence), and corrects it in the NEXT sentence (pattern like: {pausefix});
+mixed with scripts where the next sentence ADDS information rather than correcting ("Book it for six. Also, get a high chair.") which
+must be kept. "intended" applies only real corrections.""",
+    "perfect": """The speaker dictates fluently and the text is already perfect: no fillers, no restarts, no repeated words, natural punctuation,
+sometimes several sentences with a question, a list in a sentence, a contrast ("A, not B") or a negation. "intended" equals "spoken".""",
+})
+LENGTHS.update({k: ["8-20 words", "15-40 words", "35-80 words"] for k in ("negation", "contrast", "amount", "repeat_intent", "quoted",
+                                                                           "pausefix", "perfect")})
+
+
 def jobs(n_total, mix, seed):
     rnd = random.Random(seed)
     regs, w = zip(*REGISTERS)
@@ -189,7 +235,7 @@ def main():
     sp = SamplingParams(temperature=0.95, top_p=0.95, max_tokens=2600, seed=a.seed)
     rnd = random.Random(a.seed + 1)
     def spec(kind):
-        return KIND_SPECS[kind].format(**{k: "; ".join(f'"{x}"' for x in rnd.sample(v, 2)) for k, v in {**BANK, **BANK2}.items()})
+        return KIND_SPECS[kind].format(**{k: "; ".join(f'"{x}"' for x in rnd.sample(v, 2)) for k, v in {**BANK, **BANK2, **BANK3}.items()})
     msgs = [[{"role": "user", "content": PROMPT.format(spec=spec(j["kind"]), **j)}] for j in js]
     res = llm.chat(msgs, sp)
     k = 0

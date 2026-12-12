@@ -28,7 +28,7 @@ def main():
     model.print_trainable_parameters()
 
     def enc(r):
-        p = tok(prompt(r["input"]), add_special_tokens=False)["input_ids"]
+        p = tok(prompt(r["input"], r.get("vocab")), add_special_tokens=False)["input_ids"]
         c = tok(r["target"] + "<|im_end|>\n", add_special_tokens=False)["input_ids"]
         ids = (p + c)[: a.max_len]
         return ids, ([-100] * len(p) + c)[: a.max_len]
