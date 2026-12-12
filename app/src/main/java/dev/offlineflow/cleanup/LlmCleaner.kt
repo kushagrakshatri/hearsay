@@ -86,6 +86,8 @@ class LlmCleaner private constructor(
         lastStatus = null; lastRun = null
         lastReused = 0; lastPieces = 0
         lastLive = null
+        val runs = aheadRuns; val runMs = aheadMs
+        aheadRuns = 0; aheadMs = 0
         // No pause was caught (a short clip): clean it as one open-tail piece, so it uses the warm
         // session prompt rather than reading the conversation prompt for the first time (test-95,
         // Dec 11: 2 s of speech took 5.4 s, 2.5 s of it first-use prompt setup).
@@ -115,8 +117,20 @@ class LlmCleaner private constructor(
             Joins.join(pieces) == raw.trim()) {
             val units = Pieces.units(pieces)
             lastPieces = units.size
-            lastReused = units.count { val k = unitKey(style, it, names).first; synchronized(ahead) { k in ahead } }
-            val out = Pieces.join(units.map { unit(it, style, names) })
+            val found = units.map { aheadFor(style, it, names) }
+            lastReused = found.count { it != null }
+            val stats = linkedMapOf<String, Any>("mode" to "pieces", "units" to units.size, "reused" to lastReused,
+                "ahead_runs" to runs, "ahead_ms" to runMs)
+            if (retriever != null) stats["reused_other_names"] = found.count { it != null && it.second }
+            // Nothing was cleaned while talking: one whole-text pass is faster than one call per stretch now (one prompt
+            // restore, prompt-lookup over the whole text), as the open-tail path already does.
+            if (lastReused == 0 && units.size > 2) {
+                lastPieces = 0
+                lastLive = stats + ("final" to "whole")
+                return cleanWhole(raw, style, names)
+            }
+            val out = Pieces.join(units.mapIndexed { i, u -> found[i]?.first ?: unit(u, style, names) })
+            lastLive = stats + ("final" to "pieces")
             // Every piece was cleaned while the user talked: show what the last of them did.
             if (lastStatus == null) lastStatus = lastPieceRun?.let { CleanupStatus.line(modelName, it, piece = true) }
             return if (zeroShot) Lists.format(if (style == Style.CASUAL) casualEnding(out) else out) else out
@@ -160,7 +174,7 @@ class LlmCleaner private constructor(
      * Live cleanup: cleans the newest stretch of [pieces] (the transcript so far, one entry per
      * pause) in [style] so [clean] can reuse it. Model thread only.
      */
-    fun cleanAhead(pieces: List<String>, style: Style, stillTalking: () -> Boolean = { true }) {
+    fun cleanAhead(pieces: List<String>, style: Style, stillTalking: () -> Boolean = { true }, names: List<String> = emptyList()) {
         if (!cleansLive || style == Style.VERBATIM) return
         if (usesOpenTail) {
             tailFor(pieces, style).add(pieces)
@@ -170,9 +184,38 @@ class LlmCleaner private constructor(
             return
         }
         val before = vocabNanos
-        Pieces.units(pieces).lastOrNull()?.let { unit(it, style, emptyList()) }
+        val began = System.nanoTime()
+        // Hearsay Clean + names: the on-screen names read at mic press, so each stretch is shown the names the final pass
+        // shows it and is reused there (test-100 passed none here: every stretch a screen name ranked for was cleaned again
+        // at release). Other models: no names while talking, as before.
+        Pieces.units(pieces).lastOrNull()?.let { unit(it, style, if (retriever != null) names else emptyList()) }
+        aheadRuns++; aheadMs += (System.nanoTime() - began) / 1_000_000
         // Retriever time spent while the user talked, reported with the dictation it belongs to.
         if (retriever != null) { vocabLiveNanos += vocabNanos - before; vocabNanos = before }
+    }
+
+    /** Live clean-ahead calls since the last [clean], and their time (model and retriever). */
+    private var aheadRuns = 0
+    private var aheadMs = 0L
+
+    /**
+     * A stretch cleaned while the user talked, for the final pass: (text, cleaned with other names), or null when it has to be
+     * cleaned now. Hearsay Clean + names reuses a stretch cleaned with other names unless the final pass would show it a name
+     * it wasn't shown (one that can change the spelling); every other model keys by text alone.
+     */
+    private fun aheadFor(style: Style, text: String, names: List<String>): Pair<String, Boolean>? {
+        val (k, vocab) = unitKey(style, text, names)
+        synchronized(ahead) { ahead[k] }?.let { shown(vocab); return it to false }
+        if (retriever == null) return null
+        val other = synchronized(aheadVocab) { aheadVocab[key(style, text)] } ?: return null
+        if (!reusable(other.first, vocab)) return null
+        shown(other.first)
+        return other.second to true
+    }
+
+    /** Stretch text (by [key]) → names it was last cleaned with and its output (Hearsay Clean + names). */
+    private val aheadVocab = object : LinkedHashMap<String, Pair<List<String>, String>>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<List<String>, String>>?) = size > 32
     }
 
     // Zero-shot models use one prompt for every style; the final period is applied to the whole text.
@@ -205,6 +248,7 @@ class LlmCleaner private constructor(
                 }
         }
         synchronized(ahead) { ahead[k] = out }
+        if (retriever != null) synchronized(aheadVocab) { aheadVocab[key(style, text)] = vocab to out }
         return out
     }
 
@@ -251,9 +295,9 @@ class LlmCleaner private constructor(
 
     /** The style's prompt plus the rule and examples for pieces of longer speech (unfinished endings stay open). */
     private fun fragPrefix(style: Style): Int = fragIds.getOrPut(style) {
-        val t = android.os.SystemClock.elapsedRealtime()
+        val t = nowMs()
         llm.prepare(systemFor(style, dictionary) + FRAG_RULE, examplesFor(style) + FRAG_EXAMPLES)
-            .also { lastPrefixMs = android.os.SystemClock.elapsedRealtime() - t }
+            .also { lastPrefixMs = nowMs() - t }
     }
 
     /**
@@ -271,10 +315,10 @@ class LlmCleaner private constructor(
     }
 
     private fun prefixFor(style: Style): Int = prefixIds.getOrPut(if (zeroShot) Style.POLISHED else style) {
-        val t = android.os.SystemClock.elapsedRealtime()
+        val t = nowMs()
         (if (zeroShot) llm.prepare(ZERO_SHOT_SYSTEM, emptyList())
         else llm.prepare(systemFor(style, dictionary), examplesFor(style)))
-            .also { lastPrefixMs = android.os.SystemClock.elapsedRealtime() - t }
+            .also { lastPrefixMs = nowMs() - t }
     }
 
     /**
@@ -441,6 +485,18 @@ class LlmCleaner private constructor(
          * The user turn Hearsay Clean + names was trained on (tools/eval/finetune/build_sft.py user_text): with names, one
          * "Relevant vocabulary:" line, a blank line, then the transcript; with none, just the transcript.
          */
+        /**
+         * A stretch cleaned with names [shown] can stand for one the final pass would show [want]: it was shown every name the
+         * final pass would show (a name only the final pass ranks could change a spelling; one it no longer ranks can't).
+         */
+        fun reusable(shown: List<String>, want: List<String>): Boolean = shown.containsAll(want)
+
+        private fun nowMs() = System.nanoTime() / 1_000_000
+
+        /** For JVM tests: a cleaner on any [TextEngine]. */
+        internal fun forTest(engine: TextEngine, known: List<String>, zeroShot: Boolean, retriever: NameRetriever?) =
+            LlmCleaner(engine, known, "test", zeroShot, retriever)
+
         fun userTurn(vocab: List<String>, input: String): String =
             if (vocab.isEmpty()) input else "Relevant vocabulary: ${vocab.joinToString("; ")}\n\n$input"
 

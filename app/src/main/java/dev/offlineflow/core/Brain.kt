@@ -176,22 +176,42 @@ object Brain {
      * Live transcription for a dictation about to start (mic press), or null when speech runs in the cloud.
      * Also queues a speech warm-up ahead of any live piece, so a short clip with no pause doesn't run cold.
      */
-    fun liveSpeech(ctx: Context, models: ModelManager, scope: kotlinx.coroutines.CoroutineScope, style: Style = Style.POLISHED): LiveSpeech? {
+    fun liveSpeech(
+        ctx: Context, models: ModelManager, scope: kotlinx.coroutines.CoroutineScope, style: Style = Style.POLISHED,
+        names: kotlinx.coroutines.Deferred<List<String>>? = null,
+    ): LiveSpeech? {
+        synchronized(aheadSkips) { aheadSkips.clear() }
         if (CloudClient.speechOn(ctx) || !models.isReady(models.selected)) return null
         scope.launch(asr) { runCatching { engine(models).warmUp() }.onFailure { Log.w(TAG, "speech warm-up failed", it) } }
         var self: LiveSpeech? = null
+        // On-screen names read at mic press, for Hearsay Clean + names' live stretches (the final pass reads them again).
+        val screen = java.util.concurrent.atomic.AtomicReference<List<String>>(emptyList())
+        names?.let { d -> scope.launch { screen.set(runCatching { d.await() }.getOrDefault(emptyList())) } }
         return LiveSpeech(scope, { engine(models).transcribe(it) }) { soFar ->
-            scope.launch(llm) { cleanAhead(ctx, soFar, style) { self?.finishing != true } }
+            scope.launch(llm) { cleanAhead(ctx, soFar, style, screen.get()) { self?.finishing != true } }
         }.also { self = it }
     }
 
+    /** Live pieces not cleaned ahead since the last [liveSpeech], by reason (testing telemetry: counts only). */
+    private val aheadSkips = LinkedHashMap<String, Int>()
+
+    private fun skipAhead(reason: String) {
+        synchronized(aheadSkips) { aheadSkips[reason] = (aheadSkips[reason] ?: 0) + 1 }
+    }
+
+    /** The skips since the last [liveSpeech], for the dictation's report; null when none. */
+    fun takeAheadSkips(): Map<String, Int>? = synchronized(aheadSkips) { aheadSkips.toMap().takeIf { it.isNotEmpty() }.also { aheadSkips.clear() } }
+
     /** Live cleanup: cleans the newest piece while the user keeps talking, if the model is already loaded. [llm] thread. */
-    private fun cleanAhead(ctx: Context, soFar: List<String>, style: Style, stillTalking: () -> Boolean = { true }) {
-        val c = cleaner?.takeIf { it.cleansLive } ?: return
-        if (CloudText.on(ctx)) return
+    private fun cleanAhead(ctx: Context, soFar: List<String>, style: Style, names: List<String>, stillTalking: () -> Boolean = { true }) {
+        val c = cleaner ?: return skipAhead("model_not_loaded")
+        if (!c.cleansLive) return skipAhead("model_not_live")
+        if (style == Style.VERBATIM) return skipAhead("verbatim")
+        if (CloudText.on(ctx)) return skipAhead("cloud_text")
         c.openTailOn = dev.offlineflow.Prefs.openTailCleanup(ctx)
         val d = Dictionary.load(ctx)
-        runCatching { c.cleanAhead(soFar.map { d.apply(it) }, style, stillTalking) }.onFailure {
+        runCatching { c.cleanAhead(soFar.map { d.apply(it) }, style, stillTalking, names) }.onFailure {
+            skipAhead("failed")
             Log.e(TAG, "live cleanup failed", it)
             Telemetry.problem("live cleanup piece failed", it, mapOf("backend" to c.backend))
         }

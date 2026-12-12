@@ -390,7 +390,10 @@ class OfflineFlowIME : InputMethodService() {
         val gate = SpeechGate.create(assets)
         buzz()
         wave.clear(); wave.visibility = View.VISIBLE
-        val liveNow = Brain.liveSpeech(this, models, scope, style).also { live = it }
+        // Names already in the field, for the cleanup model's live stretches (Hearsay Clean + names); the text before the
+        // cursor doesn't change while the user talks, so the final pass reads the same names.
+        val liveNames = kotlinx.coroutines.CompletableDeferred(runCatching { namesNearCursor() }.getOrDefault(emptyList()))
+        val liveNow = Brain.liveSpeech(this, models, scope, style, liveNames).also { live = it }
         recorder = Recorder(gate, endSilenceMs = Prefs.pauseMs(this), onSpeechEnd = {
             // Mic thread → main. Only hands-free ends on a pause; holding keeps listening.
             mic.post { if (handsFree) finishDictation() }
@@ -476,8 +479,15 @@ class OfflineFlowIME : InputMethodService() {
             val ctx = this@OfflineFlowIME
             suspend fun local() = Brain.onLlm(timing) {
                 when (val c = cleanerForSelected(saved)) {
-                    is LlmCleaner -> Brain.respell(ctx, c, fixWords(c.clean(heard, s, names, liveNow?.pieces?.map(::fixWords))), saved, names)
-                        .also { Prefs.recordCleanup(ctx, c.lastStatus); timing.livePieces(c) }
+                    // Live pieces were cleaned with the saved dictionary only (Brain.cleanAhead): match them in that form and
+                    // fix on-screen names on the output, as Brain.clean does, so an exact screen-name fix doesn't make every
+                    // piece clean again at release.
+                    is LlmCleaner -> {
+                        val p = liveNow?.pieces
+                        val got = if (p != null) c.clean(saved.apply(raw), s, names, p.map { saved.apply(it) }) else c.clean(heard, s, names)
+                        Brain.respell(ctx, c, fixWords(got), saved, names)
+                            .also { Prefs.recordCleanup(ctx, c.lastStatus); timing.livePieces(c) }
+                    }
                     else -> fixWords(rulesFor(heard, s))
                 }
             }

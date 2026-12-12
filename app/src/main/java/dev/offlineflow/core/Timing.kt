@@ -38,6 +38,8 @@ class Timing {
         cleanRun = c.lastRun; cleanPieceRun = c.lastPieceRun?.takeIf { c.lastPieces > 0 }
         cleanModel = c.modelName; cleanBackend = c.backend; cleanLine = c.lastStatus
         cleanReused = c.lastReused; cleanPieces = c.lastPieces; cleanLive = c.lastLive
+        // Live pieces Brain didn't hand to the model while talking, by reason (model not loaded yet, …).
+        Brain.takeAheadSkips()?.let { skips -> cleanLive = (cleanLive ?: emptyMap()) + skips.mapKeys { "ahead_skipped_${it.key}" } }
         piecePrompt = c.lastPieceRun?.takeIf { cleanPieces > 0 }?.let(dev.offlineflow.cleanup.CleanupStatus::prompt)
     }
     /** Which runtime ran speech ("own engine", "sherpa (…)"), from the engine; null for Whisper or cloud speech. */

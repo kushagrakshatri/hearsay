@@ -463,7 +463,9 @@ class BubbleService : AccessibilityService() {
         val gate = spareGate ?: SpeechGate.create(assets)
         spareGate = null; prepGate()
         val liveStyle = target()?.let { Style.forApp(this, it.packageName?.toString(), it.inputType) } ?: Style.POLISHED
-        val liveNow = Brain.liveSpeech(this, models, scope, liveStyle).also { live = it }
+        // Names on screen for the cleanup model's live stretches (Hearsay Clean + names), read off the main thread.
+        val liveNames = target()?.let { n -> scope.async(Dispatchers.Default) { runCatching { screenNames(n) }.getOrDefault(emptyList()) } }
+        val liveNow = Brain.liveSpeech(this, models, scope, liveStyle, liveNames).also { live = it }
         recorder = Recorder(gate, endSilenceMs = Prefs.pauseMs(this), onSpeechEnd = {
             mic.post { if (handsFree) finish() }
         }, onLevel = { level -> mic.post { mic.push(level) } },
