@@ -70,6 +70,7 @@ object Brain {
         if (want == failedModel) return RulesCleaner
         fun load(m: ModelManager.Model) = LlmCleaner.load(
             m, models.file(m), dictionary, models.prefixCacheDir, models.engineCacheDir, models.engineStateDir,
+            retriever = models.retrieverFor(m),
         )
         val loadStart = Timing.now()
         val loaded = try {
@@ -253,10 +254,11 @@ object Brain {
 
     /**
      * After a model that ignores spelling hints (Emberon-2): respell sound-alikes of the
-     * dictionary and on-screen names ("cash agra" → "Kushagra").
+     * dictionary and on-screen names ("cash agra" → "Kushagra"). Not after Hearsay Clean + names, which was shown the
+     * names its retriever picked and spells them itself.
      */
     fun respell(ctx: Context, c: LlmCleaner, text: String, saved: Dictionary, names: List<String>): String =
-        if (!c.zeroShot) text
+        if (!c.zeroShot || c.usesNames) text
         else runCatching { SoundAlike.fix(text, saved.spellings + names, { w -> Words.isCommon(ctx, w) }) }.getOrDefault(text)
 
     // Voice edits when the cleanup model can't do them (Emberon-2): a downloaded instruction model.

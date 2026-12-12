@@ -118,4 +118,13 @@ class DictationReportTest {
         assertEquals(600_000L, s["idle_before_warmup_ms"])
         assertNull(DictationReport.fields(facts()).contexts["speech"])
     }
+
+    @Test fun namesLineCountsOnlyWhenPresent() {
+        val v = mapOf<String, Any>("retriever_ms" to 3.2, "retriever_live_ms" to 6.5, "candidates_shown" to 2, "stretches" to 3,
+            "stretches_with_list" to 1, "pool" to 41)
+        val c = DictationReport.fields(facts().copy(cleanVocab = v)).contexts["names_vocab"]!!
+        assertEquals(3.2, c["retriever_ms"])
+        assertEquals(2, c["candidates_shown"])
+        assertNull(DictationReport.fields(facts()).contexts["names_vocab"])
+    }
 }

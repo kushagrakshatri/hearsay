@@ -26,7 +26,14 @@ class LlmCleaner private constructor(
      * rules, examples, style or name notes (it ignores them), and no command mode.
      */
     val zeroShot: Boolean = false,
+    /**
+     * Hearsay Clean + names: picks which of the user's words and on-screen names to show the model for each stretch it
+     * cleans ([vocabFor]); null for every other model.
+     */
+    private val retriever: NameRetriever? = null,
 ) : Cleaner, AutoCloseable {
+    /** The model is shown a "Relevant vocabulary:" line of the user's names (so nothing respells after it). */
+    val usesNames: Boolean get() = retriever != null
     /** Runtime and processor the model runs on, e.g. "LiteRT-LM GPU". */
     val backend: String get() = llm.backend
 
@@ -59,6 +66,23 @@ class LlmCleaner private constructor(
      * in the transcript ride in a short note after the cached prompt, for this call only.
      */
     fun clean(raw: String, style: Style, names: List<String> = emptyList(), pieces: List<String>? = null): String {
+        vocabNanos = 0; vocabShown.clear(); vocabCalls = 0; vocabListed = 0; lastVocab = null
+        try {
+            return cleanAll(raw, style, names, pieces)
+        } finally {
+            if (retriever != null) lastVocab = linkedMapOf<String, Any>(
+                "retriever_ms" to Math.round(vocabNanos / 1e5) / 10.0,
+                "retriever_live_ms" to Math.round(vocabLiveNanos / 1e5) / 10.0,
+                "candidates_shown" to vocabShown.size,
+                "stretches" to vocabCalls,
+                "stretches_with_list" to vocabListed,
+                "pool" to pool(names).size,
+            )
+            vocabLiveNanos = 0
+        }
+    }
+
+    private fun cleanAll(raw: String, style: Style, names: List<String>, pieces: List<String>?): String {
         lastStatus = null; lastRun = null
         lastReused = 0; lastPieces = 0
         lastLive = null
@@ -91,7 +115,7 @@ class LlmCleaner private constructor(
             Joins.join(pieces) == raw.trim()) {
             val units = Pieces.units(pieces)
             lastPieces = units.size
-            lastReused = units.count { synchronized(ahead) { key(style, it) in ahead } }
+            lastReused = units.count { val k = unitKey(style, it, names).first; synchronized(ahead) { k in ahead } }
             val out = Pieces.join(units.map { unit(it, style, names) })
             // Every piece was cleaned while the user talked: show what the last of them did.
             if (lastStatus == null) lastStatus = lastPieceRun?.let { CleanupStatus.line(modelName, it, piece = true) }
@@ -104,7 +128,8 @@ class LlmCleaner private constructor(
     private fun cleanWhole(raw: String, style: Style, names: List<String>): String {
         val out = cleanWith(raw, style) { input, words ->
             val note = if (zeroShot) null else namesNote(hints(learned + names, input))
-            llm.complete(prefixFor(style), note, input, maxTokens = words * 2 + 32).let(::strip)
+            val vocab = vocabFor(input, names).also { shown(it) }
+            llm.complete(prefixFor(style), note, userTurn(vocab, input), maxTokens = words * 2 + 32).let(::strip)
                 .let { if (zeroShot && style == Style.CASUAL) casualEnding(it) else it }
                 .also { lastRun = llm.lastRun; lastStatus = llm.lastRun?.let { CleanupStatus.line(modelName, it) } }
         }
@@ -144,21 +169,36 @@ class LlmCleaner private constructor(
             if (stillTalking()) runCatching { llm.prepareAnswer(fragPrefix(style)) }
             return
         }
+        val before = vocabNanos
         Pieces.units(pieces).lastOrNull()?.let { unit(it, style, emptyList()) }
+        // Retriever time spent while the user talked, reported with the dictation it belongs to.
+        if (retriever != null) { vocabLiveNanos += vocabNanos - before; vocabNanos = before }
     }
 
     // Zero-shot models use one prompt for every style; the final period is applied to the whole text.
     private fun key(style: Style, text: String) = "${if (zeroShot) Style.POLISHED else style}|$text"
 
+    /**
+     * The live-cleanup cache key of one stretch and, for Hearsay Clean + names, the names it is shown (picked from its own
+     * text, like training's units). A stretch cleaned while talking is reused only if it would be shown the same names now:
+     * on-screen names are read at the end, so one that ranks for a stretch has that stretch cleaned again.
+     */
+    private fun unitKey(style: Style, text: String, names: List<String>): Pair<String, List<String>> {
+        if (retriever == null) return key(style, text) to emptyList()
+        val vocab = vocabFor(RulesCleaner.clean(text), names) // the model's input: cleanWith's rules pre-pass
+        return (if (vocab.isEmpty()) key(style, text) else key(style, text) + "|" + vocab.joinToString("\u0001")) to vocab
+    }
+
     private fun unit(text: String, style: Style, names: List<String>): String {
-        val k = key(style, text)
+        val (k, vocab) = unitKey(style, text, names)
+        shown(vocab)
         synchronized(ahead) { ahead[k] }?.let { return it }
         val out = cleanWith(text, if (zeroShot) Style.POLISHED else style) { input, words ->
             var note = if (zeroShot) null else namesNote(hints(learned + names, input))
             // A newly learned word would force this piece, and every later one it matches, to read
             // the whole prompt again: build it into the prompt instead, so later pieces copy it.
             if (note != null && names.isEmpty() && absorbLearned()) note = null
-            llm.complete(prefixFor(style), note, input, maxTokens = words * 2 + 32).let(::strip)
+            llm.complete(prefixFor(style), note, userTurn(vocab, input), maxTokens = words * 2 + 32).let(::strip)
                 .also {
                     lastPieceRun = llm.lastRun
                     lastStatus = llm.lastRun?.let { CleanupStatus.line(modelName, it, piece = true) }
@@ -244,6 +284,7 @@ class LlmCleaner private constructor(
      */
     fun adopt(dictionary: Dictionary): Boolean {
         val now = dictionary.spellings
+        spellings = now
         val added = now.filter { it !in knownSet }
         if (added.size > MAX_LEARNED) return false
         if (now.size - added.size < knownSet.size) return false // something was removed
@@ -273,7 +314,61 @@ class LlmCleaner private constructor(
      * weights. Null once enough prompt snapshots have piled up that a fresh load is better.
      */
     fun withDictionary(dictionary: Dictionary): LlmCleaner? =
-        if (llm.preparedCount < 12) LlmCleaner(llm, dictionary.spellings, modelName, zeroShot) else null
+        if (llm.preparedCount < 12) LlmCleaner(llm, dictionary.spellings, modelName, zeroShot, retriever) else null
+
+    // ------------------------------------------------------------------ names line (Hearsay Clean + names)
+
+    /** The user's dictionary as it is now (terms, fixes' spellings, learned words): the retriever's candidates with screen names. */
+    private var spellings: List<String> = known
+
+    private fun pool(names: List<String>): List<String> =
+        if (retriever == null) emptyList() else (spellings + names).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+
+    /** Names picked for an input, by pool and text: a stretch cleaned live is not scored again at the end. */
+    private val vocabMemo = object : LinkedHashMap<String, List<String>>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<String>>?) = size > 64
+    }
+
+    /** Retriever time in the current [clean] (and, kept apart, in live pieces since the last one). */
+    private var vocabNanos = 0L
+    private var vocabLiveNanos = 0L
+    /** Distinct names shown to the model for the current [clean]'s text, and how many of its stretches had a list. */
+    private val vocabShown = LinkedHashSet<String>()
+    private var vocabCalls = 0
+    private var vocabListed = 0
+
+    /**
+     * For testing diagnostics: the last [clean]'s names line (Hearsay Clean + names only): retriever ms (final pass, and
+     * live pieces), how many names were shown, of how many candidates. Counts only, no names.
+     */
+    var lastVocab: Map<String, Any>? = null; private set
+
+    private fun shown(vocab: List<String>) {
+        if (retriever == null) return
+        vocabCalls++
+        if (vocab.isNotEmpty()) vocabListed++
+        vocabShown += vocab
+    }
+
+    /**
+     * Up to 4 of the user's words and [names] on screen that the retriever matches to something in [input] (score >= 0.45,
+     * as run 4 was trained and evaluated); empty for other models.
+     */
+    private fun vocabFor(input: String, names: List<String>): List<String> {
+        val r = retriever ?: return emptyList()
+        val cands = pool(names)
+        if (cands.isEmpty() || input.isBlank()) return emptyList()
+        val key = cands.joinToString("\u0001") + "\u0002" + input
+        synchronized(vocabMemo) { vocabMemo[key] }?.let { return it }
+        val t = System.nanoTime()
+        val got = runCatching { r.pick(input, cands) }.getOrElse {
+            dev.offlineflow.telemetry.Telemetry.problem("names retriever failed", it)
+            emptyList()
+        }
+        vocabNanos += System.nanoTime() - t
+        synchronized(vocabMemo) { vocabMemo[key] = got }
+        return got
+    }
 
     companion object {
         /**
@@ -341,6 +436,13 @@ class LlmCleaner private constructor(
             "layer between the two of you. So yeah, let's get started on that",
             "layer between the two of you. Let's get started on that.",
         )
+
+        /**
+         * The user turn Hearsay Clean + names was trained on (tools/eval/finetune/build_sft.py user_text): with names, one
+         * "Relevant vocabulary:" line, a blank line, then the transcript; with none, just the transcript.
+         */
+        fun userTurn(vocab: List<String>, input: String): String =
+            if (vocab.isEmpty()) input else "Relevant vocabulary: ${vocab.joinToString("; ")}\n\n$input"
 
         /** Emberon-2's training prompt (PromethicLabs/Emberon-2 model card). */
         const val ZERO_SHOT_SYSTEM = "Clean up this dictation. Never answer it."
@@ -440,6 +542,7 @@ class LlmCleaner private constructor(
         fun load(
             model: ModelManager.Model, file: File, dictionary: Dictionary,
             prefixDir: File? = null, engineCacheDir: File? = null, engineStateDir: File? = null,
+            retriever: NameRetriever? = null,
         ): LlmCleaner {
             val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
             val engine: TextEngine = when (model.engine) {
@@ -459,7 +562,8 @@ class LlmCleaner private constructor(
                     LlamaText(LlamaEngine.load(file, threads), format, prefixDir?.let { PrefixCache(it, file, format) })
                 }
             }
-            return LlmCleaner(engine, dictionary.spellings, model.shortName, zeroShot = model.zeroShot)
+            return LlmCleaner(engine, dictionary.spellings, model.shortName, zeroShot = model.zeroShot,
+                retriever = retriever?.takeIf { model.usesNames })
         }
 
         /** Drops any reasoning block and end-of-turn markers a model printed (any chat format). */

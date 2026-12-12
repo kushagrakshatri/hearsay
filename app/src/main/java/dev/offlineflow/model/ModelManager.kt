@@ -13,6 +13,7 @@ import java.security.MessageDigest
  * Every file is pinned by size and SHA-256; a mismatch is deleted, never loaded.
  */
 class ModelManager(context: Context) {
+    private val appContext = context.applicationContext
     private val prefs = context.getSharedPreferences("hearsay", Context.MODE_PRIVATE)
     private val root = File(context.filesDir, "models").apply {
         mkdirs()
@@ -128,6 +129,23 @@ class ModelManager(context: Context) {
                 ),
             ),
         ),
+        /**
+         * Hearsay Clean + names (beta, testing builds): fine-tune run 4 of the same Qwen3-0.6B, trained to use a short
+         * "Relevant vocabulary: A; B" line before the transcript. The app fills it per stretch of speech with up to 4 of the
+         * user's dictionary words, learned words and on-screen names, picked by the bundled names retriever
+         * (cleanup/NameRetriever.kt). Its own file, so Hearsay Clean (v2) stays as it is beside it.
+         */
+        HEARSAY_CLEAN_NAMES(
+            "Hearsay Clean + names beta (Hearsay fine-tune of Qwen3 0.6B, Apache 2.0) · CPU", Kind.CLEANUP, Engine.LLAMA, "llm",
+            listOf(
+                // v3 (run 4, Dec 2026), from the model-hearsay-qwen3-0.6b-cleanup-v3 prerelease.
+                Asset(
+                    "hearsay-qwen3-0.6b-cleanup-v3-Q8_0.gguf",
+                    "https://github.com/kushagrakshatri/hearsay/releases/download/model-hearsay-qwen3-0.6b-cleanup-v3/hearsay-qwen3-0.6b-cleanup-v3-Q8_0.gguf",
+                    639_446_880, "183935b3b126dff8f6aa7f292de63351c3cd3cc998728eb4f54ce1c9fe195fac",
+                ),
+            ),
+        ),
         QWEN35_0_8B(
             "Qwen3.5 0.8B (Alibaba) · CPU", Kind.CLEANUP, Engine.LLAMA, "llm",
             listOf(
@@ -149,6 +167,7 @@ class ModelManager(context: Context) {
             QWEN35_0_8B -> "Light"
             EMBERON2 -> "Fast"
             HEARSAY_CLEAN -> "Hearsay Clean (beta)"
+            HEARSAY_CLEAN_NAMES -> "Hearsay Clean + names (beta)"
             QWEN35_2B -> "Balanced"
             GEMMA4_E2B_GPU -> "Best"
             GEMMA4_E2B -> "Best (no GPU)"
@@ -158,6 +177,7 @@ class ModelManager(context: Context) {
             WHISPER_BASE_EN -> "Small and quick. Works well on any phone."
             QWEN35_0_8B -> "Quick touch-ups on the processor. Easy on battery and space."
             HEARSAY_CLEAN -> "Hearsay's own cleanup model, trained on dictations like yours. Testing. Doesn't do voice edits. Built on Alibaba's Qwen3 0.6B (Apache 2.0)."
+            HEARSAY_CLEAN_NAMES -> "Hearsay Clean, newer and trained to spell your names: words in your dictionary, ones it learned from your fixes, and names on screen. Testing. Doesn't do voice edits. Built on Alibaba's Qwen3 0.6B (Apache 2.0)."
             EMBERON2 -> "Tiny and quick, made only for dictation. Doesn't do voice edits or lists. Emberon-2 by Promethic Labs, built on Liquid AI's LFM2.5 under the LFM Open License v1.0."
             QWEN35_2B -> "Smarter rewrites on the processor. Fine on most newer phones."
             GEMMA4_E2B_GPU -> "The most natural writing, on your phone's graphics chip, so it's quick too. Uses the processor if the graphics chip can't run it."
@@ -167,7 +187,13 @@ class ModelManager(context: Context) {
          * Dictation fine-tunes that run on the one-line prompt they were trained on (LlmCleaner zero-shot
          * path): no notes or examples, no voice edits, cleaned live while the user talks.
          */
-        val zeroShot: Boolean get() = this == EMBERON2 || this == HEARSAY_CLEAN
+        val zeroShot: Boolean get() = this == EMBERON2 || this == HEARSAY_CLEAN || this == HEARSAY_CLEAN_NAMES
+
+        /**
+         * Trained with a "Relevant vocabulary:" line of the user's names picked by the names retriever (Hearsay Clean + names):
+         * the app shows it those instead of respelling sound-alikes after it.
+         */
+        val usesNames: Boolean get() = this == HEARSAY_CLEAN_NAMES
 
         val size: String get() = if (approxMb >= 1000) "%.1f GB".format(approxMb / 1000f) else "$approxMb MB"
     }
@@ -224,6 +250,13 @@ class ModelManager(context: Context) {
     /** A downloaded model that can do voice edits, for when a zero-shot model (Emberon-2, Hearsay Clean) is picked. */
     fun editFallback(): Model? =
         listOf(Model.QWEN35_2B, Model.QWEN35_0_8B, Model.GEMMA4_E2B, Model.GEMMA4_E2B_GPU).firstOrNull { isReady(it) }
+
+    /**
+     * The names retriever for a model trained with it ([Model.usesNames]); null for other models, or when the bundled asset
+     * can't be read (the model then runs with no names line, which it was also trained on).
+     */
+    fun retrieverFor(m: Model): dev.offlineflow.cleanup.NameRetriever? = if (!m.usesNames) null else runCatching { nameRetriever(appContext) }
+        .onFailure { dev.offlineflow.telemetry.Telemetry.problem("names retriever failed to load", it, mapOf("model" to m.name)) }.getOrNull()
 
     fun dir(m: Model): File = if (m.subdir.isEmpty()) root else File(root, m.subdir)
     fun file(m: Model, asset: Asset = m.assets.first()) = File(dir(m), asset.name)
@@ -322,6 +355,14 @@ class ModelManager(context: Context) {
 
         private fun hf(name: String, bytes: Long, sha: String, patchedBytes: Long = -1) =
             Asset(name, "$PARAKEET_REPO/$name", bytes, sha, patchedBytes)
+
+        @Volatile private var retriever: dev.offlineflow.cleanup.NameRetriever? = null
+
+        /** The bundled names retriever (assets/retriever), loaded once per process; throws when the asset can't be read. */
+        fun nameRetriever(context: Context): dev.offlineflow.cleanup.NameRetriever = retriever ?: synchronized(this) {
+            retriever ?: context.applicationContext.assets.open(dev.offlineflow.cleanup.NameRetriever.ASSET)
+                .use { dev.offlineflow.cleanup.NameRetriever.load(it) }.also { retriever = it }
+        }
 
         fun sha256(f: File): String {
             val md = MessageDigest.getInstance("SHA-256")

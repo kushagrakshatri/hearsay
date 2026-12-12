@@ -31,7 +31,7 @@ object Dictations {
                 run = t.cleanRun, pieceRun = t.cleanPieceRun,
                 dictationLine = line, cleanupLine = t.cleanLine,
                 raw = raw, final = final,
-                speechSplit = t.speechSplit, speechWarm = t.speechWarm, cleanLive = t.cleanLive,
+                speechSplit = t.speechSplit, speechWarm = t.speechWarm, cleanLive = t.cleanLive, cleanVocab = t.cleanVocab,
             ))
             id
         }.getOrNull()

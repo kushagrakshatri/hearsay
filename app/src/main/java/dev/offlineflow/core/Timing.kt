@@ -31,7 +31,10 @@ class Timing {
     var cleanLine: String? = null
     /** Sentence-by-sentence live cleanup's numbers (open words at release, …); null when it didn't run. */
     var cleanLive: Map<String, Any>? = null
+    /** Hearsay Clean + names: retriever time and how many names were shown (counts only); null for other models. */
+    var cleanVocab: Map<String, Any>? = null
     fun livePieces(c: dev.offlineflow.cleanup.LlmCleaner) {
+        cleanVocab = c.lastVocab
         cleanRun = c.lastRun; cleanPieceRun = c.lastPieceRun?.takeIf { c.lastPieces > 0 }
         cleanModel = c.modelName; cleanBackend = c.backend; cleanLine = c.lastStatus
         cleanReused = c.lastReused; cleanPieces = c.lastPieces; cleanLive = c.lastLive

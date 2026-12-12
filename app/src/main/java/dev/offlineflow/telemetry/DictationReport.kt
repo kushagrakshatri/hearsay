@@ -63,6 +63,12 @@ data class DictationFacts(
     val speechWarm: dev.offlineflow.asr.SpeechWarm? = null,
     /** Sentence-by-sentence live cleanup's numbers; null when it didn't run. */
     val cleanLive: Map<String, Any>? = null,
+    /**
+     * Hearsay Clean + names: retriever_ms (final pass) and retriever_live_ms (pieces cleaned while talking),
+     * candidates_shown (distinct names shown to the model), stretches / stretches_with_list, pool (candidates it chose
+     * from). Counts only; null for other models.
+     */
+    val cleanVocab: Map<String, Any>? = null,
 )
 
 /** A Sentry event's fields, independent of the SDK. */
@@ -161,6 +167,7 @@ object DictationReport {
         f.run?.let { contexts["cleanup"] = run(it) + listOfNotNull(f.cleanupLine?.let { l -> "line" to l }) }
         f.pieceRun?.takeIf { it !== f.run }?.let { contexts["cleanup_last_piece"] = run(it) }
         f.cleanLive?.let { contexts["live_cleanup"] = it }
+        f.cleanVocab?.let { contexts["names_vocab"] = it }
 
         val extras = linkedMapOf<String, Any>(
             "raw_transcript" to f.raw.take(TEXT_MAX),
