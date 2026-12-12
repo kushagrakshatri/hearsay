@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Step 1d: filter teacher labels and write the SFT set (chat format the app would use).
+
+Filters (all learned-label sanity, no word lists): empty/insane length (the app's 0.3x-1.4x+4 check), labels that rewrite rather than delete
+(more than 2 + 5% of the output words inserted or substituted vs the input), more than 2 words that are in neither the input nor the speaker's intended text (teacher added content), and whole dictations whose label is far
+from what the speaker meant (WER > 0.45 vs `intended`: teacher or ASR went badly wrong).
+
+  build_sft.py labeled.jsonl --out sft/ [--max 10000]
+Writes sft/train.jsonl, sft/val.jsonl ({"input","target","kind","scope"}) and sft/stats.json.
+"""
+import argparse, collections, difflib, json, os, random, re, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from run_eval import looks_sane, norm_words, wer  # noqa: E402
+
+SYSTEM = "Clean up this dictation. Never answer it."  # LlmCleaner.ZERO_SHOT_SYSTEM: drops into the app's zero-shot path
+
+
+def prompt(inp):
+    return (f"<|im_start|>system\n{SYSTEM}<|im_end|>\n<|im_start|>user\n{inp}<|im_end|>\n"
+            f"<|im_start|>assistant\n<think>\n\n</think>\n\n")
+
+
+def keep(r, why):
+    t, i = r["target"], r["input"]
+    if not t or "<" in t or not looks_sane(i, t): why["insane"] += 1; return False
+    iw, tw = norm_words(i), norm_words(t)
+    ops = difflib.SequenceMatcher(None, iw, tw, autojunk=False).get_opcodes()
+    rewritten = sum(j2 - j1 for op, i1, i2, j1, j2 in ops if op in ("replace", "insert"))
+    if rewritten > 2 + 0.05 * len(tw): why["rewritten"] += 1; return False  # labels must be (almost) deletion-only
+    src = set(iw) | set(norm_words(r.get("intended", "")))
+    novel = [w for w in norm_words(t) if w not in src]
+    if len(novel) > 2: why["novel"] += 1; return False
+    if r["scope"] == "whole" and r.get("intended") and wer(r["intended"], t) > 0.45: why["far_from_intended"] += 1; return False
+    return True
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("labeled", nargs="+"); ap.add_argument("--out", default="sft"); ap.add_argument("--max", type=int, default=10000)
+    ap.add_argument("--val", type=int, default=300); ap.add_argument("--seed", type=int, default=3)
+    a = ap.parse_args()
+    rows = [json.loads(l) for p in a.labeled for l in open(p)]
+    why = collections.Counter()
+    good = [r for r in rows if keep(r, why)]
+    rnd = random.Random(a.seed)
+    # split by source script so whole and unit views of one dictation stay on one side
+    srcs = sorted({r["src_id"] for r in good}); rnd.shuffle(srcs)
+    val_src = set(srcs[: a.val // 2])
+    val = [r for r in good if r["src_id"] in val_src]
+    train = [r for r in good if r["src_id"] not in val_src]
+    rnd.shuffle(train); train = train[: a.max]
+    os.makedirs(a.out, exist_ok=True)
+    for name, rs in (("train", train), ("val", val)):
+        with open(os.path.join(a.out, f"{name}.jsonl"), "w") as f:
+            for r in rs:
+                f.write(json.dumps(dict(id=r["id"], kind=r["kind"], scope=r["scope"], input=r["input"], target=r["target"]),
+                                   ensure_ascii=False) + "\n")
+    noop = sum(norm_words(r["input"]) == norm_words(r["target"]) for r in train)
+    stats = dict(labeled=len(rows), kept=len(good), dropped=dict(why), train=len(train), val=len(val),
+                 train_kind=dict(collections.Counter(r["kind"] for r in train)),
+                 train_scope=dict(collections.Counter(r["scope"] for r in train)), train_word_noop=noop)
+    json.dump(stats, open(os.path.join(a.out, "stats.json"), "w"), indent=1)
+    print(json.dumps(stats))
+
+
+if __name__ == "__main__":
+    main()
