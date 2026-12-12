@@ -127,7 +127,7 @@ class SettingsActivity : AppCompatActivity() {
             addView(lastCleanupView)
             addView(ui.space(8))
             addView(switch("Faster cleanup", Prefs.fastDecoding(context)) { Prefs.setFastDecoding(context, it) })
-            addView(ui.hint("Same model, guesses words from what you said to finish sooner. Qwen/Fast models only."))
+            addView(ui.hint("Same model, guesses words from what you said to finish sooner. Qwen, Fast and Hearsay Clean models."))
             addView(switch("Best (Gemma): multi-token prediction on the processor", Prefs.mtpOnCpu(context)) {
                 Prefs.setMtpOnCpu(context, it)
                 // Applies when the model loads: reload it now if Gemma is running on the processor.

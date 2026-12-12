@@ -22,7 +22,7 @@ class LlmCleaner private constructor(
     /** The model's short name, e.g. "Qwen3.5 2B", for the "Last cleanup" readout. */
     val modelName: String = "",
     /**
-     * A dictation fine-tune (Emberon-2) that runs on the one-line prompt it was trained on: no
+     * A dictation fine-tune (Emberon-2, Hearsay Clean) that runs on the one-line prompt it was trained on: no
      * rules, examples, style or name notes (it ignores them), and no command mode.
      */
     val zeroShot: Boolean = false,
@@ -453,12 +453,13 @@ class LlmCleaner private constructor(
                     val format = when (model) {
                         ModelManager.Model.GEMMA4_E2B -> Format.GEMMA4
                         ModelManager.Model.EMBERON2 -> Format.CHATML
+                        // Hearsay Clean (Qwen3 0.6B fine-tune): trained on exactly CHATML_NO_THINK (empty think block).
                         else -> Format.CHATML_NO_THINK
                     }
                     LlamaText(LlamaEngine.load(file, threads), format, prefixDir?.let { PrefixCache(it, file, format) })
                 }
             }
-            return LlmCleaner(engine, dictionary.spellings, model.shortName, zeroShot = model == ModelManager.Model.EMBERON2)
+            return LlmCleaner(engine, dictionary.spellings, model.shortName, zeroShot = model.zeroShot)
         }
 
         /** Drops any reasoning block and end-of-turn markers a model printed (any chat format). */

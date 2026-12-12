@@ -104,6 +104,22 @@ class ModelManager(context: Context) {
                 ),
             ),
         ),
+        /**
+         * Hearsay Clean (beta, testing builds): Hearsay's own cleanup fine-tune of Qwen3-0.6B (Apache 2.0),
+         * LoRA merged, GGUF Q8_0. Trained (tools/eval/finetune on ft/qwen3-cleanup) on the app's Qwen3 chat
+         * format with thinking off and the zero-shot line (LlmCleaner.ZERO_SHOT_SYSTEM), so it runs the
+         * zero-shot path like Emberon-2. Hosted on the repo's model prerelease, pinned below.
+         */
+        HEARSAY_CLEAN(
+            "Hearsay Clean beta (Hearsay fine-tune of Qwen3 0.6B, Apache 2.0) · CPU", Kind.CLEANUP, Engine.LLAMA, "llm",
+            listOf(
+                Asset(
+                    "hearsay-qwen3-0.6b-cleanup-Q8_0.gguf",
+                    "https://github.com/kushagrakshatri/hearsay/releases/download/model-hearsay-qwen3-0.6b-cleanup-v1/hearsay-qwen3-0.6b-cleanup-Q8_0.gguf",
+                    639_446_880, "cd83e66c75f353e5243d833b2de4c9a57d71505a4cbffaa2913ec90b9e1b0bbb",
+                ),
+            ),
+        ),
         QWEN35_0_8B(
             "Qwen3.5 0.8B (Alibaba) · CPU", Kind.CLEANUP, Engine.LLAMA, "llm",
             listOf(
@@ -124,6 +140,7 @@ class ModelManager(context: Context) {
             WHISPER_BASE_EN -> "Light"
             QWEN35_0_8B -> "Light"
             EMBERON2 -> "Fast"
+            HEARSAY_CLEAN -> "Hearsay Clean (beta)"
             QWEN35_2B -> "Balanced"
             GEMMA4_E2B_GPU -> "Best"
             GEMMA4_E2B -> "Best (no GPU)"
@@ -132,11 +149,18 @@ class ModelManager(context: Context) {
             PARAKEET_V2 -> "Catches more words, names and accents. Best on newer phones."
             WHISPER_BASE_EN -> "Small and quick. Works well on any phone."
             QWEN35_0_8B -> "Quick touch-ups on the processor. Easy on battery and space."
+            HEARSAY_CLEAN -> "Hearsay's own cleanup model, trained on dictations like yours. Testing. Doesn't do voice edits. Built on Alibaba's Qwen3 0.6B (Apache 2.0)."
             EMBERON2 -> "Tiny and quick, made only for dictation. Doesn't do voice edits or lists. Emberon-2 by Promethic Labs, built on Liquid AI's LFM2.5 under the LFM Open License v1.0."
             QWEN35_2B -> "Smarter rewrites on the processor. Fine on most newer phones."
             GEMMA4_E2B_GPU -> "The most natural writing, on your phone's graphics chip, so it's quick too. Uses the processor if the graphics chip can't run it."
             GEMMA4_E2B -> "Same Gemma 4 on the processor only. Slower; for phones where Best won't start."
         }
+        /**
+         * Dictation fine-tunes that run on the one-line prompt they were trained on (LlmCleaner zero-shot
+         * path): no notes or examples, no voice edits, cleaned live while the user talks.
+         */
+        val zeroShot: Boolean get() = this == EMBERON2 || this == HEARSAY_CLEAN
+
         val size: String get() = if (approxMb >= 1000) "%.1f GB".format(approxMb / 1000f) else "$approxMb MB"
     }
 
@@ -189,7 +213,7 @@ class ModelManager(context: Context) {
     fun fallbackCleanup(): Model? =
         listOf(Model.GEMMA4_E2B, Model.QWEN35_2B, Model.QWEN35_0_8B).firstOrNull { isReady(it) }
 
-    /** A downloaded model that can do voice edits, for when Fast (Emberon-2) is picked. */
+    /** A downloaded model that can do voice edits, for when a zero-shot model (Emberon-2, Hearsay Clean) is picked. */
     fun editFallback(): Model? =
         listOf(Model.QWEN35_2B, Model.QWEN35_0_8B, Model.GEMMA4_E2B, Model.GEMMA4_E2B_GPU).firstOrNull { isReady(it) }
 

@@ -281,9 +281,9 @@ object Brain {
         editorFor(models, Dictionary.load(ctx))?.edit(target.trim(), instruction)
     }
 
-    /** Fast (Emberon-2) is picked, ChatGPT is off, and no model that can do voice edits is downloaded. */
+    /** A zero-shot model (Fast/Emberon-2, Hearsay Clean) is picked, ChatGPT is off, and no model that can do voice edits is downloaded. */
     fun editsNeedBiggerModel(ctx: Context, models: ModelManager) =
-        models.selectedCleanup?.let { models.isReady(it) && it == ModelManager.Model.EMBERON2 } == true &&
+        models.selectedCleanup?.let { models.isReady(it) && it.zeroShot } == true &&
             models.editFallback() == null && !CloudText.on(ctx)
 
     /** Applies a spoken edit to [target]; null when it couldn't. */
