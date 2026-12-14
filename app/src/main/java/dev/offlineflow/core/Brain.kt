@@ -220,9 +220,9 @@ object Brain {
         // On-screen names read at mic press, for Hearsay Clean + names' live stretches (the final pass reads them again).
         val screen = java.util.concurrent.atomic.AtomicReference<List<String>>(emptyList())
         names?.let { d -> scope.launch { screen.set(runCatching { d.await() }.getOrDefault(emptyList())) } }
-        return LiveSpeech(scope, { engine(models).transcribe(it) }) { soFar ->
+        return LiveSpeech(scope, { engine(models).transcribe(it) }, onText = { soFar ->
             scope.launch(llm) { cleanAhead(ctx, soFar, style, screen.get()) { self?.finishing != true } }
-        }.also { self = it }
+        }).also { self = it }
     }
 
     /** Live pieces not cleaned ahead since the last [liveSpeech], by reason (testing telemetry: counts only). */
