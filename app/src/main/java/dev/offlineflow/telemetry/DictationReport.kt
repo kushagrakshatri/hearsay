@@ -69,6 +69,14 @@ data class DictationFacts(
      * from). Counts only; null for other models.
      */
     val cleanVocab: Map<String, Any>? = null,
+    /** test-102: ms after mic release at which each stage finished (audio_flushed, speech_done, cleanup_done, inserted). */
+    val stages: Map<String, Long>? = null,
+    /** test-102: press/release clipping (first/last 300 ms loudness vs speech; audio.EdgeEnergy); null when too short. */
+    val edges: Map<String, Any>? = null,
+    /** test-102: core split and pinning, and the speech encoder's execution provider. */
+    val cores: Map<String, Any>? = null,
+    /** Keep recordings is on (the audio stays on the phone; nothing of it is sent). */
+    val recordingsOn: Boolean = false,
 )
 
 /** A Sentry event's fields, independent of the SDK. */
@@ -134,6 +142,7 @@ object DictationReport {
             "style" to f.style.lowercase(),
             "app" to (f.app ?: "unknown"),
             "live_speech" to liveSpeech(f),
+            "recordings_on" to f.recordingsOn.toString(),
         ).mapValues { it.value.take(TAG_MAX) }
 
         val other = f.totalMs - (f.liveWaitMs + f.asrWaitMs + f.asrLoadMs + f.asrMs + f.llmWaitMs + f.llmLoadMs + f.promptSetupMs + f.cleanupMs)
@@ -168,12 +177,23 @@ object DictationReport {
         f.pieceRun?.takeIf { it !== f.run }?.let { contexts["cleanup_last_piece"] = run(it) }
         f.cleanLive?.let { contexts["live_cleanup"] = it }
         f.cleanVocab?.let { contexts["names_vocab"] = it }
+        f.stages?.takeIf { it.isNotEmpty() }?.let { st -> contexts["stages"] = st.entries.associate { "up_to_${it.key}_ms" to it.value as Any } }
+        f.edges?.let { contexts["audio_edges"] = it }
+        cores(f)?.let { contexts["cores"] = it }
 
         val extras = linkedMapOf<String, Any>(
             "raw_transcript" to f.raw.take(TEXT_MAX),
             "final_text" to f.final.take(TEXT_MAX),
         )
         return EventFields(tags, contexts, extras)
+    }
+
+    /** Core split, pinning and encoder EP, plus the encoder's ms per second of audio (the GPU/fp16 benchmark's yardstick). */
+    fun cores(f: DictationFacts): Map<String, Any>? {
+        val m = linkedMapOf<String, Any>()
+        f.cores?.let { m.putAll(it) }
+        f.speechSplit?.takeIf { it.audioMs > 0 }?.let { m["encoder_ms_per_audio_s"] = Math.round(it.encoderMs * 10000.0 / it.audioMs) / 10.0 }
+        return m.takeIf { it.isNotEmpty() }
     }
 
     /** The speech engine's own numbers: the final run's features / encoder / decoder ms and idle time, and the warm-up. */

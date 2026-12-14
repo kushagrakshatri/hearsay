@@ -36,6 +36,8 @@ class LlmCleaner private constructor(
     val usesNames: Boolean get() = retriever != null
     /** Runtime and processor the model runs on, e.g. "LiteRT-LM GPU". */
     val backend: String get() = llm.backend
+    /** llama.cpp only: whether its calls run pinned to their own cores (null: not pinned / not tried / other engine). */
+    val pinned: Boolean? get() = (llm as? LlamaText)?.pinned
 
     /**
      * The "Last cleanup" readout for the most recent [clean] that ran the model; null when the
@@ -615,7 +617,10 @@ class LlmCleaner private constructor(
                         // Hearsay Clean (Qwen3 0.6B fine-tune): trained on exactly CHATML_NO_THINK (empty think block).
                         else -> Format.CHATML_NO_THINK
                     }
-                    LlamaText(LlamaEngine.load(file, threads), format, prefixDir?.let { PrefixCache(it, file, format) })
+                    // test-102: on its own big cores, one thread each, apart from speech (CpuCores); else as before.
+                    val cores = dev.offlineflow.llm.CpuCores.current()?.cleanup
+                    val llama = if (cores != null) LlamaEngine.load(file, cores.size, cpus = cores.toIntArray()) else LlamaEngine.load(file, threads)
+                    LlamaText(llama, format, prefixDir?.let { PrefixCache(it, file, format) })
                 }
             }
             return LlmCleaner(engine, dictionary.spellings, model.shortName, zeroShot = model.zeroShot,

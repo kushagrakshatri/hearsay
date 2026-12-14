@@ -23,7 +23,13 @@ interface SpeechEngine : AutoCloseable {
 
     /** Which runtime ran the last transcription, in plain words for Settings ("own engine", "sherpa ..."); null = n/a. */
     val backend: String? get() = null
+
+    /** Threads, pinned cores and encoder execution provider, for testing telemetry; null when the engine can't say. */
+    val setup: SpeechSetup? get() = null
 }
+
+/** How the speech engine was set up: threads, cores it is pinned to (empty: none), whether pinning took, encoder EP. */
+data class SpeechSetup(val threads: Int, val cores: List<Int>, val pinned: Boolean?, val ep: String)
 
 /** Which layer-11 rows to hand back: the last [tailFrames] frames, and/or each word's frames plus 2 after. */
 data class Layer11Request(val tailFrames: Int = 0, val wordSpans: Boolean = false)

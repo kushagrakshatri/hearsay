@@ -15,7 +15,12 @@
 // Generation can use prompt-lookup speculative decoding (ngram_spec.h): drafts copied from the
 // transcript are verified in one batched decode, greedy-exact, rolled back with n_rs_seq
 // snapshots on hybrid models. Any error falls back to plain decoding for that call.
+//
+// The context can be pinned to a set of cores (test-102): the calling thread's affinity is set for each
+// native call and put back after; ggml's per-graph worker threads are created from it and inherit it.
 #include <jni.h>
+#include <sched.h>
+#include <atomic>
 #include <android/log.h>
 #include <algorithm>
 #include <chrono>
@@ -48,7 +53,26 @@ struct Llm {
     // The last completion, for the app's "Last cleanup" readout (LlamaEngine.lastRun).
     // mode: 0 speculation off, 1 on, 2 failed this call (fell back), 3 off since an earlier
     // failure, 4 unavailable for this model.
-    int last[5] = {0, 0, 0, 0, 0};  // mode, tokens, drafted, accepted, generation ms
+    int last[7] = {0, 0, 0, 0, 0, 0, 0};  // mode, tokens, drafted, accepted, generation ms, prompt (new turn) tokens, prompt read ms
+    // Core pinning: cpus to run on (none = the thread's own affinity), and whether the last attempt worked
+    // (-1 not tried, 0 refused by the kernel, 1 applied).
+    bool pin_on = false;
+    cpu_set_t pin;
+    std::atomic<int> pin_ok{-1};
+};
+
+// Pins the calling thread to l.pin for one native call and puts its old affinity back after.
+struct ScopedPin {
+    cpu_set_t old;
+    bool restore = false;
+    explicit ScopedPin(Llm &l) {
+        if (!l.pin_on) return;
+        CPU_ZERO(&old);
+        if (sched_getaffinity(0, sizeof(old), &old) != 0) { l.pin_ok = 0; return; }
+        if (sched_setaffinity(0, sizeof(l.pin), &l.pin) == 0) { restore = true; l.pin_ok = 1; }
+        else { l.pin_ok = 0; LOGE("sched_setaffinity refused; running unpinned"); }
+    }
+    ~ScopedPin() { if (restore) sched_setaffinity(0, sizeof(old), &old); }
 };
 
 std::vector<llama_token> tokenize(const llama_vocab *vocab, const std::string &s, bool add_special) {
@@ -106,12 +130,20 @@ void free_llm(Llm *l) {
 } // namespace
 
 extern "C" JNIEXPORT jlong JNICALL
-Java_dev_offlineflow_llm_LlamaEngine_nativeInit(JNIEnv *env, jclass, jstring jpath, jint threads, jint spec_draft) {
+Java_dev_offlineflow_llm_LlamaEngine_nativeInit(JNIEnv *env, jclass, jstring jpath, jint threads, jint spec_draft, jintArray jcpus) {
     static bool backend = false;
     if (!backend) { llama_backend_init(); backend = true; }
 
     auto *l = new Llm();
     std::string path = jstr(env, jpath);
+    CPU_ZERO(&l->pin);
+    if (jcpus && env->GetArrayLength(jcpus) > 0) {
+        jsize n = env->GetArrayLength(jcpus);
+        std::vector<jint> cpus(n);
+        env->GetIntArrayRegion(jcpus, 0, n, cpus.data());
+        for (jint c : cpus) if (c >= 0 && c < CPU_SETSIZE) { CPU_SET(c, &l->pin); l->pin_on = true; }
+    }
+    ScopedPin pin(*l);
 
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
@@ -155,7 +187,7 @@ Java_dev_offlineflow_llm_LlamaEngine_nativeInit(JNIEnv *env, jclass, jstring jpa
     l->sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
     llama_sampler_chain_add(l->sampler, llama_sampler_init_greedy());
 
-    LOGI("llm loaded: threads=%d spec_draft=%d", threads, l->spec_capacity);
+    LOGI("llm loaded: threads=%d spec_draft=%d pinned=%d", threads, l->spec_capacity, l->pin_on ? (int) l->pin_ok.load() : -1);
     return reinterpret_cast<jlong>(l);
 }
 
@@ -191,6 +223,7 @@ extern "C" JNIEXPORT jint JNICALL
 Java_dev_offlineflow_llm_LlamaEngine_nativeAddPrefix(JNIEnv *env, jobject, jlong handle, jstring jprefix, jstring jcache) {
     auto *l = reinterpret_cast<Llm *>(handle);
     if (!l) return -1;
+    ScopedPin pin(*l);
     llama_memory_seq_rm(llama_get_memory(l->ctx), 0, -1, -1);
     auto toks = tokenize(l->vocab, jstr(env, jprefix), true);
     if (toks.empty() || (int) toks.size() >= l->n_ctx - 256) {
@@ -221,16 +254,19 @@ Java_dev_offlineflow_llm_LlamaEngine_nativeComplete(JNIEnv *env, jobject, jlong 
                                                      jint prefix, jstring jsuffix, jint max_tokens, jboolean jspec) {
     auto *l = reinterpret_cast<Llm *>(handle);
     if (!l || prefix < 0 || prefix >= (jint) l->prefixes.size()) return env->NewStringUTF("");
+    ScopedPin pin(*l);
     const auto &pre = l->prefixes[prefix];
     if (!restore_prefix(*l, pre)) { LOGE("restore failed"); return env->NewStringUTF(""); }
 
     auto toks = tokenize(l->vocab, jstr(env, jsuffix), false);
     int pos = pre.n_tokens + (int) toks.size();
+    auto tp = std::chrono::steady_clock::now();
     if (toks.empty() || pos >= l->n_ctx - 8 || !decode_all(*l, toks)) {
         LOGE("prompt decode failed (pos=%d)", pos);
         return env->NewStringUTF("");
     }
 
+    const int prompt_ms = (int) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tp).count();
     int budget = std::min<int>(max_tokens, l->n_ctx - pos - 1);
     std::string out;
     llama_sampler_reset(l->sampler);
@@ -248,6 +284,7 @@ Java_dev_offlineflow_llm_LlamaEngine_nativeComplete(JNIEnv *env, jobject, jlong 
     auto record = [&](int m, int drafted, int accepted) {
         int ms = (int) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
         l->last[0] = m; l->last[1] = tokens; l->last[2] = drafted; l->last[3] = accepted; l->last[4] = ms;
+        l->last[5] = (int) toks.size(); l->last[6] = prompt_ms;
     };
     if (spec) {
         hearsay_spec::Stats st;
@@ -287,9 +324,16 @@ Java_dev_offlineflow_llm_LlamaEngine_nativeComplete(JNIEnv *env, jobject, jlong 
 extern "C" JNIEXPORT jintArray JNICALL
 Java_dev_offlineflow_llm_LlamaEngine_nativeLastRun(JNIEnv *env, jobject, jlong handle) {
     auto *l = reinterpret_cast<Llm *>(handle);
-    jintArray a = env->NewIntArray(5);
-    if (l && a) env->SetIntArrayRegion(a, 0, 5, l->last);
+    jintArray a = env->NewIntArray(7);
+    if (l && a) env->SetIntArrayRegion(a, 0, 7, l->last);
     return a;
+}
+
+// -1 not pinned (no cores given, or not tried yet), 0 the kernel refused, 1 pinned.
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_offlineflow_llm_LlamaEngine_nativePinned(JNIEnv *, jobject, jlong handle) {
+    auto *l = reinterpret_cast<Llm *>(handle);
+    return l && l->pin_on ? (jint) l->pin_ok.load() : -1;
 }
 
 extern "C" JNIEXPORT void JNICALL

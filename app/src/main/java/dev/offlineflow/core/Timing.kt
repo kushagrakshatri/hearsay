@@ -36,7 +36,7 @@ class Timing {
     fun livePieces(c: dev.offlineflow.cleanup.LlmCleaner) {
         cleanVocab = c.lastVocab
         cleanRun = c.lastRun; cleanPieceRun = c.lastPieceRun?.takeIf { c.lastPieces > 0 }
-        cleanModel = c.modelName; cleanBackend = c.backend; cleanLine = c.lastStatus
+        cleanModel = c.modelName; cleanBackend = c.backend; cleanLine = c.lastStatus; cleanPinned = c.pinned
         cleanReused = c.lastReused; cleanPieces = c.lastPieces; cleanLive = c.lastLive
         // Live pieces Brain didn't hand to the model while talking, by reason (model not loaded yet, …).
         Brain.takeAheadSkips()?.let { skips -> cleanLive = (cleanLive ?: emptyMap()) + skips.mapKeys { "ahead_skipped_${it.key}" } }
@@ -49,6 +49,30 @@ class Timing {
     var speechWarm: dev.offlineflow.asr.SpeechWarm? = null
     var ranLlm = false
     var cloud = false
+
+    // ---- Per-stage times from mic release (testing telemetry, test-102), in ms after [upAt].
+    /** When the mic was let go (elapsed realtime); 0 = unknown, and the stages aren't reported. */
+    var upAt = 0L
+    /** Stage → ms after [upAt]: audio_flushed, speech_done, cleanup_done, inserted. */
+    val stages = LinkedHashMap<String, Long>()
+    fun mark(stage: String) { if (upAt > 0) stages[stage] = now() - upAt }
+
+    /** How speech was set up (threads, pinned cores, encoder EP), and whether cleanup's calls ran pinned. */
+    @Volatile var speechSetup: dev.offlineflow.asr.SpeechSetup? = null
+    var cleanPinned: Boolean? = null
+    /** Press/release clipping: loudness of the recording's first and last 300 ms against its speech (audio.EdgeEnergy). */
+    var edges: dev.offlineflow.audio.EdgeEnergy.Edges? = null
+
+    /** The numbers, for a kept recording's metadata (recordings/Recordings): ms and counts only. */
+    fun toMap(totalMs: Long): Map<String, Any?> = linkedMapOf(
+        "total_ms" to totalMs, "audio_ms" to audioMs,
+        "speech_wait_ms" to asrWait, "speech_load_ms" to asrLoad, "speech_ms" to asr,
+        "live_audio_ms" to liveAudioMs, "live_wait_ms" to liveWait, "live_pieces" to livePauses,
+        "cleanup_wait_ms" to llmWait, "cleanup_load_ms" to llmLoad, "first_use_prompt_ms" to prompt, "cleanup_ms" to llm,
+        "clean_pieces" to cleanPieces, "clean_pieces_done_live" to cleanReused,
+        "stages" to LinkedHashMap(stages),
+        "encoder_ms" to speechSplit?.encoderMs, "encoder_audio_ms" to speechSplit?.audioMs,
+    )
 
     /** e.g. "2.4 s total · speech 0.3 s for 4.2 s of audio · loading cleanup model 1.1 s · cleanup 0.8 s" */
     fun line(totalMs: Long = now() - start): String = buildList {

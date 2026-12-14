@@ -57,6 +57,6 @@ set_target_properties(pk_knf PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 add_library(hearsay_parakeet SHARED parakeet_jni.cpp parakeet_core.cc)
 target_include_directories(hearsay_parakeet PRIVATE ${TP}/onnxruntime-headers/include)
-target_link_libraries(hearsay_parakeet pk_knf onnxruntime ${log-lib})
+target_link_libraries(hearsay_parakeet pk_knf onnxruntime ${log-lib} dl)
 # knf/kissfft stay private to this library (sherpa's own JNI carries its own copy of knf).
 target_link_options(hearsay_parakeet PRIVATE "-Wl,--exclude-libs,ALL")

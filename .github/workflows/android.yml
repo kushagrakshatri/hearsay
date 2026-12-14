@@ -2,13 +2,20 @@ name: Android build
 
 on:
   push:
-    branches: [main, 'litert/**']
+    branches: [main, 'litert/**', 'step1/**']
   pull_request:
   workflow_dispatch:
     inputs:
       scenes:
         description: 'Demo scenes to film, as a JSON list'
         default: '["chat","mail","names","plane"]'
+      test_tag:
+        description: 'Publish this run as a test pre-release with this tag (e.g. test-102); empty = no release'
+        default: ''
+      demo:
+        description: 'Film the demo scenes (dispatch only)'
+        type: boolean
+        default: true
 
 permissions:
   contents: write   # publish each main build as a GitHub Release
@@ -16,6 +23,9 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      # A dispatched test build named test-NNN is versioned NNN, so the app, Sentry's build tag and the release agree.
+      HEARSAY_TEST_TAG: ${{ inputs.test_tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,8 +51,8 @@ jobs:
         with:
           name: hearsay-debug-apk
           path: app/build/outputs/apk/debug/*.apk
-      - name: Build signed release APK + AAB (main, and litert/ test branches)
-        if: github.event_name == 'push'
+      - name: Build signed release APK + AAB (main, and litert/ test branches; a dispatched test build)
+        if: github.event_name == 'push' || inputs.test_tag != ''
         env:
           HEARSAY_SIGNING_PASSWORD: ${{ secrets.HEARSAY_SIGNING_PASSWORD }}
           HEARSAY_SENTRY_DSN: ${{ secrets.HEARSAY_SENTRY_DSN }}
@@ -56,6 +66,16 @@ jobs:
           cp app/build/outputs/apk/release/app-release.apk hearsay.apk
           cp app/build/outputs/bundle/release/app-release.aab hearsay.aab
           ls -l hearsay.apk hearsay.aab
+      - name: Publish test pre-release (dispatch with test_tag; never "latest")
+        if: github.event_name == 'workflow_dispatch' && inputs.test_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk hearsay-debug.apk
+          gh release create "${{ inputs.test_tag }}" hearsay-debug.apk $(ls hearsay.apk 2>/dev/null) \
+            --repo "${{ github.repository }}" --target "${{ github.sha }}" --prerelease --latest=false \
+            --title "Hearsay test build ${{ inputs.test_tag }} (${{ github.ref_name }})" \
+            --notes "Test build of ${{ github.sha }} from ${{ github.ref_name }}. Not a release; main's builds stay the latest."
       - name: Publish test pre-release (litert/ branches; never "latest")
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/litert/')
         env:
@@ -119,7 +139,7 @@ jobs:
   demo:
     # Launch-video footage. Runs on demand, or when a main commit message contains [demo].
     needs: build
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[demo]')
+    if: (github.event_name == 'workflow_dispatch' && inputs.demo && inputs.test_tag == '') || contains(github.event.head_commit.message, '[demo]')
     runs-on: ubuntu-latest
     timeout-minutes: 100
     strategy:

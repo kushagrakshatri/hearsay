@@ -53,7 +53,7 @@ Needs JDK 17, Android SDK 35, NDK 27.2.12479018 and CMake 3.22.1.
 
 ## Privacy
 
-See [PRIVACY.md](PRIVACY.md). In short: audio stays in memory, on your phone, and is gone after each dictation. The only network traffic is model downloads, plus ChatGPT or your own key if you turn that on, plus, in testing builds only, diagnostics (crashes, timings and dictated text) while Settings → Testing → Send test logs is on.
+See [PRIVACY.md](PRIVACY.md). In short: audio stays in memory, on your phone, and is gone after each dictation (unless you turn on Keep recordings, which keeps your last 100 on the phone for labeling; never uploaded). The only network traffic is model downloads, plus ChatGPT or your own key if you turn that on, plus, in testing builds only, diagnostics (crashes, timings and dictated text) while Settings → Testing → Send test logs is on.
 
 ## Layout
 

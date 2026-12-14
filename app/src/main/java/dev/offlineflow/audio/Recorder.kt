@@ -8,7 +8,8 @@ import kotlin.concurrent.thread
 import kotlin.math.sqrt
 
 /**
- * Captures 16 kHz mono float PCM into memory. Nothing is written to disk.
+ * Captures 16 kHz mono float PCM into memory. Nothing is written to disk here (Keep recordings, off by default,
+ * saves a copy afterwards in recordings/Recordings).
  * With a [gate], speech is tracked live: [onSpeechEnd] fires (once, on the mic thread) after
  * [endSilenceMs] of silence following speech (or [noSpeechMs] with no speech at all), and [stop] returns only the speech stretches.
  * Caller must hold RECORD_AUDIO.
@@ -48,6 +49,13 @@ class Recorder(
 
     /** The speech after the last chunk handed to [onChunk] (all of it when none was). Valid after [stop]. */
     var tail = FloatArray(0)
+        private set
+
+    /**
+     * Everything the mic captured from [start] to [stop], before the VAD cut: kept on the phone only when the user turned
+     * on Keep recordings, and measured for press/release clipping. Valid after [stop].
+     */
+    var full = FloatArray(0)
         private set
 
     /** Whether the VAD heard any speech (true when there is no VAD). Valid after [stop]. */
@@ -157,6 +165,7 @@ class Recorder(
         record?.run { stop(); release() }
         record = null
         val out = snapshot()
+        full = out
         synchronized(chunks) { chunks.clear() }
         val g = gate ?: return Silence.trim(out).also { tail = it }
         val speech = runCatching { g.finish() }.getOrNull() ?: return Silence.trim(out).also { tail = it; sent = 0 }

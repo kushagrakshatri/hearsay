@@ -12,6 +12,12 @@ class NativeParakeet private constructor(private var handle: Long, private val t
     /** The encoder outputs layer-11 states (the on-phone patched file). */
     val hasLayer11: Boolean get() = handle != 0L && nativeHasLayer11(handle)
 
+    /** Whether runs are pinned to their cores: true, false (the kernel refused), null (not asked). */
+    val pinned: Boolean? get() = if (handle == 0L) null else when (nativePinned(handle)) { 1 -> true; 0 -> false; else -> null }
+
+    /** The encoder's execution provider as it runs ([EP_CPU] …), or -1 when the one asked for fell back to the CPU. */
+    val appliedEp: Int get() = if (handle == 0L) EP_CPU else nativeEp(handle)
+
     fun run(samples: FloatArray, layer11: Layer11Request? = null): SpeechResult {
         check(handle != 0L) { "NativeParakeet is closed" }
         val want = layer11 != null && (layer11.tailFrames > 0 || layer11.wordSpans)
@@ -51,16 +57,27 @@ class NativeParakeet private constructor(private var handle: Long, private val t
         /** Loads libhearsay_parakeet.so (and with it sherpa's libonnxruntime.so); throws UnsatisfiedLinkError when it can't. */
         private val library: Unit by lazy { System.loadLibrary("hearsay_parakeet") }
 
-        fun load(dir: File, threads: Int): NativeParakeet {
+        /** Encoder execution providers (parakeet_core.h kEp*): the testing benchmark hook. */
+        const val EP_CPU = 0
+        const val EP_XNNPACK = 1
+        const val EP_NNAPI = 2
+        const val EP_NNAPI_FP16 = 3
+
+        fun epName(ep: Int) = when (ep) { EP_CPU -> "cpu"; EP_XNNPACK -> "xnnpack"; EP_NNAPI -> "nnapi"; EP_NNAPI_FP16 -> "nnapi_fp16"; else -> "fell_back_to_cpu" }
+
+        /** [cpus]: cores to pin to (empty = unpinned). [ep]: the encoder's execution provider. */
+        fun load(dir: File, threads: Int, cpus: IntArray = IntArray(0), ep: Int = EP_CPU): NativeParakeet {
             library
             fun path(name: String) = File(dir, name).also { require(it.exists()) { "Model file missing: ${it.name}" } }.absolutePath
             val tokens = ParakeetTokens.load(File(path("tokens.txt")))
-            val h = nativeInit(path("encoder.int8.onnx"), path("decoder.int8.onnx"), path("joiner.int8.onnx"), tokens.size, threads)
+            val h = nativeInit(path("encoder.int8.onnx"), path("decoder.int8.onnx"), path("joiner.int8.onnx"), tokens.size, threads, cpus, ep)
             check(h != 0L) { "native Parakeet didn't load" }
             return NativeParakeet(h, tokens)
         }
 
-        @JvmStatic private external fun nativeInit(encoder: String, decoder: String, joiner: String, vocab: Int, threads: Int): Long
+        @JvmStatic private external fun nativeInit(encoder: String, decoder: String, joiner: String, vocab: Int, threads: Int, cpus: IntArray, ep: Int): Long
+        @JvmStatic private external fun nativePinned(handle: Long): Int
+        @JvmStatic private external fun nativeEp(handle: Long): Int
         @JvmStatic private external fun nativeHasLayer11(handle: Long): Boolean
         @JvmStatic private external fun nativeRun(handle: Long, samples: FloatArray, wantLayer11: Boolean): IntArray?
         @JvmStatic private external fun nativeLayer11Rows(handle: Long, from: Int, to: Int): FloatArray?

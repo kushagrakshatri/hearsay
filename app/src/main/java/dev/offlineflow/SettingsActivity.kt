@@ -65,6 +65,8 @@ class SettingsActivity : AppCompatActivity() {
     private val storageSum by lazy { TextView(this) }
     private val keySum by lazy { TextView(this) }
     private val bubbleSum by lazy { TextView(this) }
+    private val recSum by lazy { TextView(this) }
+    private val recCount by lazy { ui.hint("") }
     private val bubbleBox by lazy { ui.column() }
     /** Settings → Cleanup: what the last on-device cleanup actually ran (model, chip, speed-up, timing). */
     private val lastCleanupView by lazy { ui.hint("").apply { textSize = 13f; setTextIsSelectable(true) } }
@@ -208,6 +210,18 @@ class SettingsActivity : AppCompatActivity() {
             addView(ui.hint("When you stop talking, Hearsay looks at the names shown in the app (a chat, an email thread) " +
                 "so it spells them the same way. It happens on this phone and nothing is saved."))
         }
+        val recSheet = ui.column().apply {
+            addView(switch("Keep recordings", Prefs.keepRecordings(context)) { Prefs.setKeepRecordings(context, it); refresh() })
+            addView(ui.hint("Keep recordings on this phone to improve accuracy. Never uploaded."))
+            addView(ui.hint("Hearsay keeps your last ${dev.offlineflow.recordings.RecordingStore.MAX} dictations (the audio, what " +
+                "it heard and what it typed) in its private storage. Fix what you actually said on any of them, then export " +
+                "the labeled ones and send the zip yourself. Turn this off to stop keeping new ones; delete them any time."))
+            addView(ui.space(8))
+            addView(recCount)
+            addView(ui.tonal("Review and label clips") {
+                startActivity(Intent(this@SettingsActivity, RecordingsActivity::class.java))
+            }.withTopMargin())
+        }
         storageBox = ui.column()
         val storageSheet = ui.column().apply { addView(ui.hint("Models downloaded to this phone.")); addView(ui.space(4)); addView(storageBox) }
 
@@ -258,7 +272,10 @@ class SettingsActivity : AppCompatActivity() {
                 ui.listRow(R.drawable.ic_bolt, "Snippets", snipSum) { sheet("Snippets", snipSheet) },
             ))
             addView(ui.overline("More"))
-            val more = mutableListOf<View>(ui.listRow(R.drawable.ic_storage, "Storage", storageSum) { sheet("Storage", storageSheet) })
+            val more = mutableListOf<View>(
+                ui.listRow(R.drawable.ic_wave, "Recordings", recSum) { sheet("Recordings", recSheet) },
+                ui.listRow(R.drawable.ic_storage, "Storage", storageSum) { sheet("Storage", storageSheet) },
+            )
             if (BuildConfig.CLOUD) more += ui.listRow(R.drawable.ic_key, "Your own API key", keySum) { sheet("Your own API key", advancedCloud()) }
             addView(ui.group(*more.toTypedArray()))
 
@@ -272,6 +289,32 @@ class SettingsActivity : AppCompatActivity() {
                     switch("Sentence-by-sentence live cleanup", Prefs.openTailCleanup(context)) { Prefs.setOpenTailCleanup(context, it) },
                     ui.hint("With Best on the graphics chip: cleans what you've said so far as whole sentences while you " +
                         "talk, instead of each pause on its own, and only writes the words still changing. Off: the old way."),
+                    switch("Split cores between speech and cleanup", Prefs.splitCores(context)) {
+                        Prefs.setSplitCores(context, it)
+                        lifecycleScope.launch { dev.offlineflow.core.Brain.releaseAsr(); dev.offlineflow.core.Brain.releaseLlm() }
+                    },
+                    ui.hint("Speech and cleanup each run on their own fast cores (" +
+                        (dev.offlineflow.llm.CpuCores.detected?.toString() ?: "not available on this phone") +
+                        "). Off: both use 4 threads anywhere, as before. Applies at the next dictation."),
+                    ui.hint("Speech encoder runs on (benchmark, for testing):"),
+                    RadioGroup(context).apply {
+                        val eps = listOf(
+                            dev.offlineflow.asr.NativeParakeet.EP_CPU to "Processor (default)",
+                            dev.offlineflow.asr.NativeParakeet.EP_XNNPACK to "XNNPACK",
+                            dev.offlineflow.asr.NativeParakeet.EP_NNAPI to "NNAPI",
+                            dev.offlineflow.asr.NativeParakeet.EP_NNAPI_FP16 to "NNAPI, fp16 allowed",
+                        )
+                        val current = Prefs.encoderEp(context)
+                        eps.forEach { (ep, label) ->
+                            addView(MaterialRadioButton(context).apply { id = 3000 + ep; text = label; isChecked = ep == current })
+                        }
+                        setOnCheckedChangeListener { _, id ->
+                            Prefs.setEncoderEp(context, id - 3000)
+                            lifecycleScope.launch { dev.offlineflow.core.Brain.releaseAsr() }
+                        }
+                    },
+                    ui.hint("Falls back to the processor if it can't start. The test logs show what really ran and the " +
+                        "encoder's time per second of audio."),
                 ))
             }
 
@@ -345,6 +388,18 @@ class SettingsActivity : AppCompatActivity() {
         refreshPlan()
         refreshSummaries()
         refreshLastCleanup()
+        refreshRecordings()
+    }
+
+    /** Recordings row and sheet: on or off, and how many clips are kept and labeled. */
+    private fun refreshRecordings() {
+        val on = Prefs.keepRecordings(this)
+        lifecycleScope.launch {
+            val clips = withContext(Dispatchers.IO) { runCatching { dev.offlineflow.recordings.Recordings.store(this@SettingsActivity).list() }.getOrDefault(emptyList()) }
+            val labeled = clips.count { it.labeled }
+            recSum.text = (if (on) "On" else "Off") + if (clips.isNotEmpty()) " · ${clips.size} kept · $labeled labeled" else ""
+            recCount.text = "${clips.size} kept · $labeled labeled, ready to export"
+        }
     }
 
     private fun refreshLastCleanup() {

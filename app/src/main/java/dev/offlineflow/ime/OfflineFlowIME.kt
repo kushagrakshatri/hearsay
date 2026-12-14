@@ -410,7 +410,9 @@ class OfflineFlowIME : InputMethodService() {
         buzz()
         wave.visibility = View.INVISIBLE
         status.visibility = View.VISIBLE
+        val upAt = SystemClock.elapsedRealtime()
         val audio = rec.stop()
+        val full = rec.full
         val livePauses = if (live != null) rec.chunksSent else -1
         val liveNow = live?.takeIf { rec.chunksSent > 0 }
         live = null
@@ -425,7 +427,8 @@ class OfflineFlowIME : InputMethodService() {
             else -> "Writing it down\u2026"
         })
         val t0 = SystemClock.elapsedRealtime()
-        val timing = dev.offlineflow.core.Timing().apply { this.livePauses = livePauses; liveCuts = rec.cutCounts; audioMs = audio.size * 1000L / Recorder.SAMPLE_RATE }
+        val timing = dev.offlineflow.core.Timing().apply { this.livePauses = livePauses; liveCuts = rec.cutCounts; audioMs = audio.size * 1000L / Recorder.SAMPLE_RATE
+            this.upAt = upAt; mark("audio_flushed") }
         val cloudAsrModel = Prefs.cloudSpeechModel(this)
         setMic(MicButton.State.BUSY)
         scope.launch {
@@ -451,6 +454,7 @@ class OfflineFlowIME : InputMethodService() {
                 return@launch
             }
             val asrMs = SystemClock.elapsedRealtime() - t0
+            timing.mark("speech_done")
             // Command mode: "scratch that", or an edit instruction for the selection / last insert.
             if (selected == null && Commands.isScratch(raw)) { scratchLast(); return@launch }
             val target = when {
@@ -512,11 +516,13 @@ class OfflineFlowIME : InputMethodService() {
                 fixWords(rulesFor(heard, s))
             }
             val cleanMs = SystemClock.elapsedRealtime() - t1
+            timing.mark("cleanup_done")
             val ms = SystemClock.elapsedRealtime() - t0
             if (cleaned.isNotEmpty()) {
                 val before = currentInputConnection?.getTextBeforeCursor(2, 0)
                 val text = withLeadingSpace(if (s == Style.VERBATIM) cleaned else Continuity.apply(cleaned, before))
                 currentInputConnection?.commitText(text, 1)
+                timing.mark("inserted")
                 lastRaw = withLeadingSpace(raw.trim()); lastInserted = text
                 startWatch(text)
             }
@@ -526,11 +532,14 @@ class OfflineFlowIME : InputMethodService() {
             cloudNote = null
             Log.i(TAG, "latency=${ms}ms asr=${asrMs}ms cleanup=${cleanMs}ms audio=${audio.size}samples")
             if (cleaned.isNotEmpty()) {
+                timing.edges = dev.offlineflow.audio.EdgeEnergy.measure(full)
                 val line = timing.line(ms)
                 Prefs.recordTiming(ctx, line)
                 lastDictationId = dev.offlineflow.telemetry.Dictations.report(ctx, "keyboard", timing, ms, models, s, editorPkg,
                     raw, lastInserted ?: cleaned, cloudSpeech = cloud != null, line = line)
                 watchedId = lastDictationId
+                dev.offlineflow.recordings.Recordings.keep(ctx, "keyboard", full, raw, lastInserted ?: cleaned, timing, ms, models,
+                    s, editorPkg)
             }
           } finally {
             if (recorder == null) setMic(MicButton.State.IDLE)

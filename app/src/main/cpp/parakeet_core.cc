@@ -5,6 +5,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <dlfcn.h>
 #include <limits>
 #include <stdexcept>
 
@@ -88,6 +89,7 @@ struct Parakeet::Impl {
   std::unique_ptr<Ort::Session> enc, dec, joi;
   std::vector<std::string> enc_in, enc_out, dec_in, dec_out, joi_in, joi_out;
   bool has_l11 = false;
+  int32_t ep_applied = 0;
   int32_t vocab = 0, blank = 0;
   std::vector<int64_t> state_shape;  // decoder LSTM states, e.g. [2, 1, 640]
   int32_t dec_dim = 0;
@@ -116,7 +118,7 @@ struct Parakeet::Impl {
 };
 
 Parakeet::Parakeet(const std::string &encoder, const std::string &decoder, const std::string &joiner,
-                   int32_t vocab_size, int32_t threads)
+                   int32_t vocab_size, int32_t threads, int32_t ep)
     : impl_(new Impl) {
   auto &m = *impl_;
   m.opts.SetIntraOpNumThreads(threads);
@@ -124,7 +126,33 @@ Parakeet::Parakeet(const std::string &encoder, const std::string &decoder, const
   Ort::SessionOptions small;             // decoder and joiner: same as sherpa (one options object for all three)
   small.SetIntraOpNumThreads(threads);
   small.SetInterOpNumThreads(threads);
-  m.enc.reset(new Ort::Session(GlobalEnv(), encoder.c_str(), m.opts));
+  // Benchmark hook (testing switch): the encoder on another execution provider. Anything that fails falls back to
+  // the plain CPU session; ep_applied says what really ran (-1 asked for but fell back).
+  if (ep != kEpCpu) {
+    try {
+      Ort::SessionOptions eo;
+      eo.SetIntraOpNumThreads(threads);
+      eo.SetInterOpNumThreads(threads);
+      if (ep == kEpXnnpack) {
+        eo.AppendExecutionProvider("XNNPACK", {{"intra_op_num_threads", std::to_string(threads)}});
+      } else if (ep == kEpNnapi || ep == kEpNnapiFp16) {
+        using AddNnapi = OrtStatus *(*)(OrtSessionOptions *, uint32_t);
+        auto add = reinterpret_cast<AddNnapi>(dlsym(RTLD_DEFAULT, "OrtSessionOptionsAppendExecutionProvider_Nnapi"));
+        if (!add) throw std::runtime_error("this ONNX Runtime has no NNAPI");
+        // 0x001 NNAPI_FLAG_USE_FP16: let NNAPI run fp32 parts at fp16 (relaxed precision).
+        OrtStatus *st = add(eo, ep == kEpNnapiFp16 ? 0x001u : 0u);
+        if (st) { Ort::GetApi().ReleaseStatus(st); throw std::runtime_error("NNAPI provider refused"); }
+      } else {
+        throw std::runtime_error("unknown execution provider");
+      }
+      m.enc.reset(new Ort::Session(GlobalEnv(), encoder.c_str(), eo));
+      m.ep_applied = ep;
+    } catch (const std::exception &) {
+      m.enc.reset();
+      m.ep_applied = -1;
+    }
+  }
+  if (!m.enc) m.enc.reset(new Ort::Session(GlobalEnv(), encoder.c_str(), m.opts));
   m.dec.reset(new Ort::Session(GlobalEnv(), decoder.c_str(), small));
   m.joi.reset(new Ort::Session(GlobalEnv(), joiner.c_str(), small));
   m.enc_in = Names(*m.enc, true);
@@ -151,6 +179,8 @@ Parakeet::Parakeet(const std::string &encoder, const std::string &decoder, const
 Parakeet::~Parakeet() = default;
 
 bool Parakeet::HasLayer11() const { return impl_->has_l11; }
+
+int32_t Parakeet::AppliedEp() const { return impl_->ep_applied; }
 
 ParakeetResult Parakeet::Run(const float *samples, int32_t n, bool want_layer11) const {
   auto &m = *impl_;

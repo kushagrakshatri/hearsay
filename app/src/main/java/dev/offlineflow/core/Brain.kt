@@ -38,6 +38,8 @@ object Brain {
 
     /** Which runtime the loaded speech engine runs on, for the "Last dictation" line (null: none / not applicable). */
     val speechBackend: String? get() = engine?.backend
+    /** The loaded speech engine's threads, cores and encoder EP (testing telemetry); null when none / not known. */
+    val speechSetup: dev.offlineflow.asr.SpeechSetup? get() = engine?.setup
 
     /** The engine for the selected model, (re)loading it if the choice changed. [asr] thread only. */
     fun engine(models: ModelManager): SpeechEngine {
@@ -108,6 +110,7 @@ object Brain {
             try { block() } finally {
                 t?.apply {
                     asrWait = began - asked; asrLoad = asrLoadMs; asr = Timing.now() - began - asrLoadMs; speechEngine = engine?.backend
+                    speechSetup = engine?.setup
                     engine?.lastSplit?.takeIf { it !== before }?.let { speechSplit = it }
                     engine?.takeWarm()?.let { speechWarm = it }
                 }

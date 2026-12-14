@@ -42,6 +42,23 @@
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />
 
+        <!-- Keep recordings: review, label and export the clips kept on this phone (off by default). -->
+        <activity
+            android:name=".RecordingsActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
+        <!-- Shares only the export zip (cache/exports) when the user taps Export labeled clips. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.recordings"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/recordings_paths" />
+        </provider>
+
         <service
             android:name=".ime.OfflineFlowIME"
             android:exported="true"

@@ -127,4 +127,23 @@ class DictationReportTest {
         assertEquals(2, c["candidates_shown"])
         assertNull(DictationReport.fields(facts()).contexts["names_vocab"])
     }
+
+    @Test fun stagesEdgesAndCoresGoInTheirOwnContexts() {
+        val f = facts().copy(
+            stages = linkedMapOf("audio_flushed" to 12L, "speech_done" to 610L, "cleanup_done" to 1400L, "inserted" to 1420L),
+            edges = mapOf("clipped_end" to true),
+            cores = mapOf("speech_cores" to "7,6", "cleanup_pinned" to true),
+            speechSplit = dev.offlineflow.asr.SpeechSplit(10, 200, 30, 5000, 1000),
+            recordingsOn = true,
+        )
+        val e = DictationReport.fields(f)
+        assertEquals(mapOf("up_to_audio_flushed_ms" to 12L, "up_to_speech_done_ms" to 610L, "up_to_cleanup_done_ms" to 1400L,
+            "up_to_inserted_ms" to 1420L), e.contexts["stages"])
+        assertEquals(true, e.contexts["audio_edges"]?.get("clipped_end"))
+        assertEquals("7,6", e.contexts["cores"]?.get("speech_cores"))
+        assertEquals(200.0, e.contexts["cores"]?.get("encoder_ms_per_audio_s"))
+        assertEquals("true", e.tags["recordings_on"])
+        // Never any audio or recording content in the event.
+        assertFalse(e.extras.keys.any { "audio" in it || "wav" in it })
+    }
 }

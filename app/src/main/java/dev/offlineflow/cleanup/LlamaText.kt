@@ -26,5 +26,8 @@ internal class LlamaText(
 
     override val lastRun: RunStats? get() = llm.lastRun
 
+    /** Whether calls run pinned to their cores (null: not asked, or not tried yet). */
+    val pinned: Boolean? get() = llm.pinned
+
     override fun close() = llm.close()
 }

@@ -116,6 +116,31 @@ object Prefs {
         dev.offlineflow.telemetry.Telemetry.setEnabled(on)
     }
 
+    /**
+     * Testing (test-102): speech and cleanup each on their own big cores (llm/CpuCores). On by default; off = the old
+     * 4 threads each, unpinned. Applies when the models load next.
+     */
+    fun splitCores(c: Context): Boolean = p(c).getBoolean("split_cores", true)
+    fun setSplitCores(c: Context, on: Boolean) = p(c).edit().putBoolean("split_cores", on).apply().also { applyEngines(c) }
+
+    /** Testing benchmark hook: the Parakeet encoder's execution provider (NativeParakeet.EP_*); CPU by default. */
+    fun encoderEp(c: Context): Int = p(c).getInt("encoder_ep", dev.offlineflow.asr.NativeParakeet.EP_CPU)
+    fun setEncoderEp(c: Context, ep: Int) = p(c).edit().putInt("encoder_ep", ep).apply().also { applyEngines(c) }
+
+    /** Pushes the engine switches above to the engines (process-wide; they apply at the next model load). */
+    fun applyEngines(c: Context) {
+        dev.offlineflow.llm.CpuCores.enabled = splitCores(c)
+        dev.offlineflow.asr.ParakeetEngine.encoderEp = if (dev.offlineflow.telemetry.Telemetry.available) encoderEp(c)
+            else dev.offlineflow.asr.NativeParakeet.EP_CPU
+    }
+
+    /**
+     * Keep recordings on this phone to improve accuracy (recordings/Recordings): the last 100 dictations' audio and
+     * text in private app storage, for labeling and export. Off by default; never uploaded.
+     */
+    fun keepRecordings(c: Context): Boolean = p(c).getBoolean("keep_recordings", false)
+    fun setKeepRecordings(c: Context, on: Boolean) = p(c).edit().putBoolean("keep_recordings", on).apply()
+
     fun setupDone(c: Context): Boolean = p(c).getBoolean("setup_done", false)
     fun setSetupDone(c: Context) = p(c).edit().putBoolean("setup_done", true).apply()
 

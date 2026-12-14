@@ -11,6 +11,7 @@ class HearsayApp : Application() {
         dev.offlineflow.telemetry.Telemetry.init(this)
         DynamicColors.applyToActivitiesIfAvailable(this)
         Prefs.applySpeculation(this)
+        Prefs.applyEngines(this)
         // A model replaced by a new version (e.g. Hearsay Clean v1 to v2): fetch the new one in the background.
         Thread({ dev.offlineflow.model.ModelManager(this).downloadUpgrades() }, "model-upgrade").start()
         if (BuildConfig.DEBUG) dev.offlineflow.audio.Recorder.demoDir = getExternalFilesDir("demo")

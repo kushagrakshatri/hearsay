@@ -20,6 +20,7 @@ import java.io.File
 class ParakeetEngine private constructor(
     private val dir: File,
     private val threads: Int,
+    private val cores: IntArray,
     private var native: NativeParakeet?,
     private var recognizer: OfflineRecognizer?,
     reason: String,
@@ -27,6 +28,10 @@ class ParakeetEngine private constructor(
 
     @Volatile private var label: String = reason
     override val backend: String get() = label
+
+    /** For testing telemetry: threads, pinned cores and the encoder's execution provider of the own engine. */
+    override val setup: SpeechSetup?
+        get() = native?.let { SpeechSetup(threads, cores.toList(), it.pinned, NativeParakeet.epName(it.appliedEp)) }
 
     override fun transcribe(samples: FloatArray, prompt: String?): String =
         transcribeDetailed(samples)?.text ?: sherpaTranscribe(samples)
@@ -75,7 +80,7 @@ class ParakeetEngine private constructor(
     }
 
     private fun sherpaTranscribe(samples: FloatArray): String {
-        val rec = recognizer ?: sherpa(dir, threads).also { recognizer = it }
+        val rec = recognizer ?: sherpa(dir, dev.offlineflow.llm.CpuCores.defaultThreads()).also { recognizer = it }
         val stream = rec.createStream()
         try {
             stream.acceptWaveform(samples, SAMPLE_RATE)
@@ -97,19 +102,25 @@ class ParakeetEngine private constructor(
         /** A warm-up runs only when the engine has been idle at least this long (a dictation just before is warm enough). */
         private const val WARM_AFTER_IDLE_MS = 20_000L
 
+        /** Testing switch: the encoder's execution provider (NativeParakeet.EP_*); applies at the next load. */
+        @Volatile var encoderEp = NativeParakeet.EP_CPU
+
         /** [useSherpa]: the Settings switch for the old recognizer. */
         fun load(dir: File, useSherpa: Boolean = false): ParakeetEngine {
-            val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+            // test-102: the own engine on the fastest big cores, one thread each, apart from cleanup (CpuCores).
+            val cores = dev.offlineflow.llm.CpuCores.current()?.speech?.toIntArray() ?: IntArray(0)
+            val threads = if (cores.isNotEmpty()) cores.size else dev.offlineflow.llm.CpuCores.defaultThreads()
+            val sherpaThreads = dev.offlineflow.llm.CpuCores.defaultThreads()
             val encoder = File(dir, "encoder.int8.onnx")
             val engine = if (useSherpa) {
-                ParakeetEngine(dir, threads, null, sherpa(dir, threads), "sherpa (picked in Settings)")
+                ParakeetEngine(dir, sherpaThreads, IntArray(0), null, sherpa(dir, sherpaThreads), "sherpa (picked in Settings)")
             } else try {
-                val n = NativeParakeet.load(dir, threads)
-                ParakeetEngine(dir, threads, n, null, if (n.hasLayer11) "own engine" else "own engine, no layer-11 yet")
+                val n = NativeParakeet.load(dir, threads, cores, encoderEp)
+                ParakeetEngine(dir, threads, cores, n, null, if (n.hasLayer11) "own engine" else "own engine, no layer-11 yet")
             } catch (t: Throwable) {
                 Log.e(TAG, "own engine didn't load, using sherpa", t)
                 dev.offlineflow.telemetry.Telemetry.problem("parakeet own engine didn't load, using sherpa", t)
-                ParakeetEngine(dir, threads, null, sherpa(dir, threads), "sherpa (own engine didn't load: ${short(t)})")
+                ParakeetEngine(dir, sherpaThreads, IntArray(0), null, sherpa(dir, sherpaThreads), "sherpa (own engine didn't load: ${short(t)})")
             }
             // One-time, in the background: add the layer-11 output to the pinned encoder (used from the next load).
             EncoderPatch.startIfNeeded(encoder)

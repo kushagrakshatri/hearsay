@@ -46,10 +46,15 @@ class LlamaEngine private constructor(private var handle: Long) : AutoCloseable 
     var lastRun: RunStats? = null
         private set
 
-    /** [a]: mode, tokens, drafted, accepted, generation ms (see llama_jni.cpp). */
+    /** Whether the context runs pinned to its cores: true, false (the kernel refused), null (not asked or not tried yet). */
+    val pinned: Boolean? get() = if (handle == 0L) null else when (nativePinned(handle)) { 1 -> true; 0 -> false; else -> null }
+
+    /** [a]: mode, tokens, drafted, accepted, generation ms, prompt tokens, prompt read ms (see llama_jni.cpp). */
     private fun stats(a: IntArray, ms: Long): RunStats {
         val (mode, tokens, drafted, accepted) = a
         val genMs = a[4]
+        val promptTokens = a.getOrNull(5)
+        val promptMs = a.getOrNull(6)
         val speedup = when (mode) {
             1 -> if (drafted > 0) "Faster cleanup on, ${(100.0 * accepted / drafted).roundToInt()}% guesses accepted"
                  else "Faster cleanup on, no guesses this time"
@@ -63,6 +68,10 @@ class LlamaEngine private constructor(private var handle: Long) : AutoCloseable 
             ms = ms,
             tokens = tokens,
             tokensPerSec = if (tokens > 0 && genMs > 0) tokens * 1000.0 / genMs else null,
+            // Prefill / decode split for telemetry (test-102): the new turn's prompt read, then writing.
+            promptTokens = promptTokens,
+            promptMs = promptMs?.toLong(),
+            decodeMs = genMs.toLong(),
         )
     }
 
@@ -75,18 +84,22 @@ class LlamaEngine private constructor(private var handle: Long) : AutoCloseable 
     private external fun nativeComplete(handle: Long, prefix: Int, suffix: String, maxTokens: Int, speculative: Boolean): String
     private external fun nativeFree(handle: Long)
     private external fun nativeLastRun(handle: Long): IntArray
+    private external fun nativePinned(handle: Long): Int
 
     companion object {
         init { System.loadLibrary("hearsayllm") }
 
-        /** [specDraft]: draft length speculative decoding is set up for (0 = never use it). */
-        fun load(model: File, threads: Int, specDraft: Int = Speculation.LLAMA_DRAFT): LlamaEngine {
+        /**
+         * [specDraft]: draft length speculative decoding is set up for (0 = never use it). [cpus]: cores to pin every call
+         * to ([CpuCores]); empty = unpinned, as before.
+         */
+        fun load(model: File, threads: Int, specDraft: Int = Speculation.LLAMA_DRAFT, cpus: IntArray = IntArray(0)): LlamaEngine {
             require(model.exists()) { "Model not found: ${model.path}" }
-            val h = nativeInit(model.absolutePath, threads, specDraft)
+            val h = nativeInit(model.absolutePath, threads, specDraft, cpus)
             check(h != 0L) { "Failed to load ${model.name}" }
             return LlamaEngine(h)
         }
 
-        @JvmStatic private external fun nativeInit(path: String, threads: Int, specDraft: Int): Long
+        @JvmStatic private external fun nativeInit(path: String, threads: Int, specDraft: Int, cpus: IntArray): Long
     }
 }

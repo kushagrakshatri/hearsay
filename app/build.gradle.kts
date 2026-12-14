@@ -50,7 +50,9 @@ val sentryDsn = if (telemetry) System.getenv("HEARSAY_SENTRY_DSN").orEmpty().tri
 check(sentryDsn.none { it == '"' || it == '\\' }) { "HEARSAY_SENTRY_DSN has a quote or backslash" }
 
 // CI run number makes every published build an in-place upgrade.
-val buildNumber = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
+// A dispatched test build tagged test-NNN (HEARSAY_TEST_TAG) is numbered NNN, so the app, Sentry and the release agree.
+val buildNumber = System.getenv("HEARSAY_TEST_TAG")?.removePrefix("test-")?.toIntOrNull()
+    ?: (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
 
 android {
     namespace = "dev.offlineflow"

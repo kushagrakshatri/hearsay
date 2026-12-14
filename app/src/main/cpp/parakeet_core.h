@@ -27,9 +27,13 @@ class Parakeet {
   static constexpr int32_t kLayer11Dim = 1024;
   static constexpr const char *kLayer11Output = "/layers.11/norm_out/LayerNormalization_output_0";
 
+  // Execution provider for the encoder (testing benchmark hook); decoder and joiner always run on the CPU.
+  static constexpr int32_t kEpCpu = 0, kEpXnnpack = 1, kEpNnapi = 2, kEpNnapiFp16 = 3;
+
   // vocab_size: lines in tokens.txt (1025; blank is the last). threads: intra = inter op threads, as sherpa sets.
+  // ep: kEp*; one that fails to set up falls back to the CPU (see AppliedEp).
   Parakeet(const std::string &encoder, const std::string &decoder, const std::string &joiner,
-           int32_t vocab_size, int32_t threads);
+           int32_t vocab_size, int32_t threads, int32_t ep = kEpCpu);
   ~Parakeet();
 
   // 16 kHz mono float samples in [-1, 1].
@@ -37,6 +41,9 @@ class Parakeet {
 
   // The encoder file has the layer-11 graph output (the on-phone patched encoder).
   bool HasLayer11() const;
+
+  // The encoder's execution provider as it really runs: kEp*, or -1 when the one asked for failed and it fell back to the CPU.
+  int32_t AppliedEp() const;
 
  private:
   struct Impl;

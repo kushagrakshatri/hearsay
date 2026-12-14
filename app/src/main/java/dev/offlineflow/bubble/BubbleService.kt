@@ -504,8 +504,10 @@ class BubbleService : AccessibilityService() {
     private fun finish() {
         val rec = recorder ?: return
         recorder = null; handsFree = false
+        val upAt = SystemClock.elapsedRealtime()
         buzz()
         val audio = rec.stop()
+        val full = rec.full
         val livePauses = if (live != null) rec.chunksSent else -1
         val liveNow = live?.takeIf { rec.chunksSent > 0 }
         live = null
@@ -517,7 +519,7 @@ class BubbleService : AccessibilityService() {
         busy = true; mic.state = MicButton.State.BUSY
         say(if (Brain.engineLoaded(models.selected)) "Writing it down\u2026" else "Warming up\u2026", 0)
         val t0 = SystemClock.elapsedRealtime()
-        val timing = dev.offlineflow.core.Timing().apply { this.livePauses = livePauses; liveCuts = rec.cutCounts }
+        val timing = dev.offlineflow.core.Timing().apply { this.livePauses = livePauses; liveCuts = rec.cutCounts; this.upAt = upAt; mark("audio_flushed") }
         // Read the names on screen while the speech model works.
         val names = target()?.let { n -> scope.async(Dispatchers.Default) { runCatching { screenNames(n) }.getOrDefault(emptyList()) } }
         scope.launch {
@@ -528,6 +530,7 @@ class BubbleService : AccessibilityService() {
                     dev.offlineflow.telemetry.Telemetry.problem("transcription failed", t, mapOf("surface" to "floating mic"), dev.offlineflow.telemetry.Telemetry.Level.ERROR)
                     say("Couldn't write that down"); return@launch
                 }
+                timing.mark("speech_done")
                 val node = target() ?: run { say("Tap a text box first"); return@launch }
                 node.refresh()
                 val (text, sel) = current(node)
@@ -549,11 +552,14 @@ class BubbleService : AccessibilityService() {
                 val style = Style.forApp(this@BubbleService, node.packageName?.toString(), node.inputType)
                 if (style != Style.VERBATIM && Brain.cleanupAvailable(this@BubbleService, models)) say("Polishing\u2026", 0)
                 val cleaned = Brain.clean(this@BubbleService, models, raw, style, names?.await().orEmpty(), timing, liveNow?.pieces)
+                timing.mark("cleanup_done")
                 if (cleaned.text.isBlank()) { say("Didn't catch any words"); return@launch }
                 val before = text.substring(0, sel.first).takeLast(2)
                 val out = if (style == Style.VERBATIM) cleaned.text else Continuity.apply(cleaned.text, before)
                 put(node, text, sel, out, spaced = true)
+                timing.mark("inserted")
                 val ms = SystemClock.elapsedRealtime() - t0
+                timing.edges = dev.offlineflow.audio.EdgeEnergy.measure(full) // after the text is in: off the measured path
                 timing.line(ms).let { line ->
                     Log.i(TAG, "timing $line"); dev.offlineflow.Prefs.recordTiming(this@BubbleService, line)
                     val cloudSpeech = dev.offlineflow.cloud.CloudClient.from(this@BubbleService)
@@ -561,6 +567,8 @@ class BubbleService : AccessibilityService() {
                     lastDictationId = dev.offlineflow.telemetry.Dictations.report(this@BubbleService, "floating mic", timing, ms, models,
                         style, node.packageName?.toString(), raw, out, cloudSpeech = cloudSpeech, line = line)
                     watchedId = lastDictationId
+                    dev.offlineflow.recordings.Recordings.keep(this@BubbleService, "floating mic", full, raw, out, timing, ms, models,
+                        style, node.packageName?.toString())
                 }
                 // Demo footage comes from a slow emulator; the edit marks the trimmed wait, so leave out its timing.
                 val done = if (Recorder.demoDir != null) "Done" else "Done \u00b7 " + if (ms < 1000) "$ms ms" else "%.1f s".format(ms / 1000f)

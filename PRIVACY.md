@@ -1,12 +1,13 @@
 # Hearsay privacy policy
 
-_Last updated: November 16, 2026_
+_Last updated: December 14, 2026_
 
 Hearsay is a voice dictation app built so your words stay on your phone.
 
 ## What stays on your phone
 
-- **Your voice.** Audio is recorded only while you hold or tap the mic. It stays in memory, is turned into text on the phone, and is then thrown away. It is never saved to storage and never sent anywhere.
+- **Your voice.** Audio is recorded only while you hold or tap the mic. It stays in memory, is turned into text on the phone, and is then thrown away. It is never sent anywhere. It is saved to storage only if you turn on **Keep recordings** (below).
+- **Keep recordings (off by default).** If you turn it on in Settings → Recordings, Hearsay keeps your last 100 dictations on this phone, in its private app storage: the audio, the words as heard, the text it typed, and the correction you type in ("what I actually said"), plus which models ran and how long it took. They're used to measure and improve accuracy. They are never uploaded and never included in test logs. They leave the phone only if you tap **Export labeled clips** and choose where to send the zip. You can delete one or all of them at any time, and turning the switch off stops keeping new ones.
 - **Your text.** Transcription and cleanup run on-device. Hearsay keeps no history of what you dictate.
 - **Your dictionary and snippets.** They're stored in Hearsay's private app storage. This includes words Hearsay learns when you fix a name.
 
@@ -32,7 +33,7 @@ Testing builds (the builds published on GitHub while Hearsay is being tested) ca
 - **Engine problems Hearsay recovered from**, such as a model that couldn't start on the graphics chip, a speech engine falling back to another, or a model download that failed its checksum.
 - **For each dictation:** its timings (the "Last dictation" and "Last cleanup" numbers), which models and engines ran, the writing style and the app you dictated into, and **the dictated text: the words as heard and the text Hearsay typed.** If you undo to the words as heard or edit the inserted text soon after, the changed text is sent too.
 
-Audio is never sent. No account, name, email or IP address is attached (Sentry's default personal-data collection is off). Turn the switch off and nothing more is sent.
+Audio is never sent, and neither are kept recordings (only whether Keep recordings is on). No account, name, email or IP address is attached (Sentry's default personal-data collection is off). Turn the switch off and nothing more is sent.
 
 Public builds (Google Play and F-Droid) are built with telemetry compiled out: they contain no Sentry code and send none of this.
 
