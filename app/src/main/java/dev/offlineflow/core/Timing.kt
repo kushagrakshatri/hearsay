@@ -66,6 +66,13 @@ class Timing {
     var speechQueue: Map<String, Long>? = null
     /** Mic release to Recorder.stop() returning: worker join, mic teardown, final VAD work (not in total_ms). */
     var recorderDrainMs = -1L
+    /**
+     * test-104 streaming speech (StreamFeed stats: chunk_ms, per-chunk compute p50/max, rtf, backlog, flush_ms, …);
+     * null when Parakeet's chunk-and-stitch ran.
+     */
+    var streaming: Map<String, Any>? = null
+    /** The streaming model's enum name when it ran (the test logs' asr_model); null otherwise. */
+    var streamModel: String? = null
 
     /** The numbers, for a kept recording's metadata (recordings/Recordings): ms and counts only. */
     fun toMap(totalMs: Long): Map<String, Any?> = linkedMapOf(
@@ -76,6 +83,7 @@ class Timing {
         "clean_pieces" to cleanPieces, "clean_pieces_done_live" to cleanReused,
         "stages" to LinkedHashMap(stages), "recorder_drain_ms" to recorderDrainMs, "speech_queue" to speechQueue,
         "encoder_ms" to speechSplit?.encoderMs, "encoder_audio_ms" to speechSplit?.audioMs,
+        "streaming" to streaming,
     )
 
     /** e.g. "2.4 s total · speech 0.3 s for 4.2 s of audio · loading cleanup model 1.1 s · cleanup 0.8 s" */
@@ -89,11 +97,13 @@ class Timing {
             (speechEngine?.let { " on $it" } ?: ""))
         speechWarm?.takeIf { it.ms >= MIN }?.let { add("speech warm-up at mic press ${secs(it.ms)}") }
         when {
+            streaming != null && liveFailed -> add("streaming failed, redid the whole recording")
+            streaming != null -> add("streamed in ${streaming!!["chunk_ms"]} ms chunks, flush ${secs((streaming!!["flush_ms"] as? Long) ?: 0)}")
             liveFailed -> add("live speech failed, redid the whole recording")
             livePauses == 0 -> add("no pause caught while talking")
             liveRedone > 0 -> add("redid $liveRedone live pieces")
         }
-        if (livePauses > 0 && !liveFailed) dev.offlineflow.audio.PauseCutter.describe(liveCuts).takeIf { it.isNotEmpty() }?.let { add("pieces: $it") }
+        if (streaming == null && livePauses > 0 && !liveFailed) dev.offlineflow.audio.PauseCutter.describe(liveCuts).takeIf { it.isNotEmpty() }?.let { add("pieces: $it") }
         if (llmWait >= MIN) add("waiting for cleanup model ${secs(llmWait)}")
         if (llmLoad >= MIN) add("loading cleanup model ${secs(llmLoad)}")
         if (prompt >= MIN) add("first-use prompt setup ${secs(prompt)}")

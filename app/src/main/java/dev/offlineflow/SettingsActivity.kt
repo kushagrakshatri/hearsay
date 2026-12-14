@@ -47,6 +47,9 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var speechBar: LinearProgressIndicator
     private lateinit var cleanupAction: MaterialButton
     private lateinit var cleanupBar: LinearProgressIndicator
+    // Settings → Testing → Speech engine (test-104): the streaming model's download button and progress.
+    private lateinit var streamAction: MaterialButton
+    private lateinit var streamBar: LinearProgressIndicator
     private lateinit var stylesInfo: TextView
     private lateinit var stylesReset: MaterialButton
     private lateinit var storageBox: LinearLayout
@@ -90,7 +93,8 @@ class SettingsActivity : AppCompatActivity() {
         val speechModels = ModelManager.Model.entries.filter { it.kind == ModelManager.Kind.SPEECH }.sortedBy { it.approxMb }
         val cleanupModels = ModelManager.Model.entries.filter { it.kind == ModelManager.Kind.CLEANUP }.sortedBy { it.approxMb }
         fun bar() = LinearProgressIndicator(this).apply { max = 100; trackCornerRadius = ui.dp(4); visibility = View.GONE }
-        speechBar = bar(); cleanupBar = bar()
+        speechBar = bar(); cleanupBar = bar(); streamBar = bar()
+        streamAction = ui.tonal("") { models.streaming?.let { download(it, streamAction, streamBar) } }.withTopMargin()
         speechAction = ui.tonal("") { download(models.selected, speechAction, speechBar) }.withTopMargin()
         cleanupAction = ui.tonal("") { models.selectedCleanup?.let { download(it, cleanupAction, cleanupBar) } }.withTopMargin()
 
@@ -343,6 +347,32 @@ class SettingsActivity : AppCompatActivity() {
                     },
                     ui.hint("Falls back to the processor if it can't start. The test logs show what really ran and the " +
                         "encoder's time per second of audio."),
+                    ui.hint("Speech engine:"),
+                    RadioGroup(context).apply {
+                        // test-104. Parakeet = the dictation path exactly as before. Streaming transcribes while you talk.
+                        val engines = listOf(
+                            null to "Parakeet (default)",
+                            ModelManager.Model.NEMOTRON_STREAM_560 to "Streaming (Nemotron, beta)",
+                            ModelManager.Model.NEMOTRON_STREAM_160 to "Streaming (Nemotron, beta), 160 ms chunks",
+                        )
+                        val current = models.streaming
+                        engines.forEachIndexed { i, (m, label) ->
+                            addView(MaterialRadioButton(context).apply {
+                                id = 3100 + i; isChecked = m == current
+                                text = if (m == null) label else "$label · ${m.size}"
+                            })
+                        }
+                        setOnCheckedChangeListener { _, id ->
+                            val m = engines.getOrNull(id - 3100)?.first
+                            models.streaming = m
+                            lifecycleScope.launch { dev.offlineflow.core.Brain.releaseAsr() }
+                            refresh()
+                        }
+                    },
+                    streamBar, streamAction,
+                    ui.hint("Streaming runs NVIDIA's Nemotron Speech Streaming 0.6B while you talk (560 ms chunks; 160 ms " +
+                        "shows words sooner, slightly less accurate), so little is left when you let go. Its own download. " +
+                        "Cleanup then does one pass over the whole text. Parakeet still runs if streaming fails. Applies at the next dictation."),
                 ))
             }
 
@@ -408,6 +438,9 @@ class SettingsActivity : AppCompatActivity() {
         val c = models.selectedCleanup
         if (c == null) { cleanupAction.visibility = View.GONE; cleanupBar.visibility = View.GONE }
         else show(c, cleanupAction, cleanupBar)
+        val st = models.streaming
+        if (st == null) { streamAction.visibility = View.GONE; streamBar.visibility = View.GONE }
+        else show(st, streamAction, streamBar)
 
         val n = Prefs.styleOverrides(this)
         stylesInfo.text = if (n == 0) "Every app uses its default style." else "You've picked a style in $n app${if (n == 1) "" else "s"}."
@@ -730,7 +763,7 @@ class SettingsActivity : AppCompatActivity() {
 
     private fun refreshStorage() {
         storageBox.removeAllViews()
-        val inUse = setOfNotNull(models.selected, models.selectedCleanup)
+        val inUse = setOfNotNull(models.selected, models.selectedCleanup, models.streaming)
         val onDisk = ModelManager.Model.entries.filter { it !in downloading && models.bytesOnDisk(it) > 0 }
         if (onDisk.isEmpty()) { storageBox.addView(ui.body("Nothing downloaded yet.")); return }
         for (m in onDisk) {

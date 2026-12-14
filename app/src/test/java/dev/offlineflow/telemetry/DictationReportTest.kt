@@ -150,4 +150,26 @@ class DictationReportTest {
         // Never any audio or recording content in the event.
         assertFalse(e.extras.keys.any { "audio" in it || "wav" in it })
     }
+
+    @Test fun streamingIsTaggedAndItsNumbersGoInTheirOwnContext() {
+        val stats = linkedMapOf<String, Any>("chunk_ms" to 560, "hop_compute_p50_ms" to 120L, "hop_compute_max_ms" to 210L,
+            "rtf" to 0.21, "max_backlog_ms" to 1120L, "backlog_at_release_ms" to 300L, "flush_ms" to 180L, "pnc_in_output" to true)
+        val f = facts(runtime = "nemotron streaming 560 ms", model = "NEMOTRON_STREAM_560", livePauses = 0).copy(streaming = stats)
+        val e = DictationReport.fields(f)
+        assertEquals("nemotron_streaming", e.tags["asr_engine"])
+        assertEquals("NEMOTRON_STREAM_560", e.tags["asr_model"])
+        assertEquals("streaming", e.tags["live_speech"])
+        assertEquals("streaming", e.tags["speech_mode"])
+        assertEquals("560", e.tags["stream_chunk_ms"])
+        assertEquals(stats, e.contexts["streaming"])
+        // Ms and counts only: no new text in the event.
+        assertEquals(setOf("raw_transcript", "final_text"), e.extras.keys)
+        assertTrue(e.contexts["streaming"]!!.values.none { it is String })
+        // Parakeet as before: no streaming context, chunked mode.
+        val p = DictationReport.fields(facts())
+        assertNull(p.contexts["streaming"])
+        assertEquals("chunked", p.tags["speech_mode"])
+        assertEquals("none", p.tags["stream_chunk_ms"])
+        assertEquals("streaming_failed", DictationReport.liveSpeech(f.copy(liveFailed = true)))
+    }
 }

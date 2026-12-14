@@ -37,9 +37,13 @@ class ModelManager(context: Context) {
         context.getSystemService(ActivityManager::class.java).getMemoryInfo(it)
     }.totalMem
 
-    enum class Kind { SPEECH, CLEANUP }
-    /** LLAMA: llama.cpp on the CPU (GGUF). LITERT: Google LiteRT-LM, GPU with CPU fallback (.litertlm). */
-    enum class Engine { WHISPER, PARAKEET, LLAMA, LITERT }
+    /** STREAMING: a cache-aware streaming speech model, picked only in Settings → Testing (never in the speech picker). */
+    enum class Kind { SPEECH, CLEANUP, STREAMING }
+    /**
+     * LLAMA: llama.cpp on the CPU (GGUF). LITERT: Google LiteRT-LM, GPU with CPU fallback (.litertlm).
+     * NEMOTRON: sherpa-onnx's streaming recognizer (asr/NemotronStreaming).
+     */
+    enum class Engine { WHISPER, PARAKEET, LLAMA, LITERT, NEMOTRON }
 
     /** [patchedBytes]: size of the same file after an on-phone patch (see [EncoderPatch]), also accepted as ready. */
     data class Asset(val name: String, val url: String, val bytes: Long, val sha256: String, val patchedBytes: Long = -1) {
@@ -146,6 +150,22 @@ class ModelManager(context: Context) {
                 ),
             ),
         ),
+        /**
+         * Streaming (Nemotron, beta), test-104: NVIDIA nemotron-speech-streaming-en-0.6b (NVIDIA Open Model License),
+         * cache-aware FastConformer RNN-T, sherpa-onnx int8 export with a 560 ms chunk (one ONNX per chunk size). Pinned
+         * to the HF commit; sizes and SHA-256 from that commit's LFS pointers (tokens.txt hashed after download).
+         */
+        NEMOTRON_STREAM_560(
+            "Nemotron Speech Streaming 0.6B, 560 ms (NVIDIA) · streaming", Kind.STREAMING, Engine.NEMOTRON,
+            "nemotron-speech-streaming-en-0.6b-560ms-int8",
+            nemotron(NEMOTRON_560_REPO, "7d932213491ad355c6e5576705dc3494731a52af87d7a1b954559340147909d8"),
+        ),
+        /** The same model exported with a 160 ms chunk (lower look-ahead while talking, ~0.6 WER points worse on the card). */
+        NEMOTRON_STREAM_160(
+            "Nemotron Speech Streaming 0.6B, 160 ms (NVIDIA) · streaming", Kind.STREAMING, Engine.NEMOTRON,
+            "nemotron-speech-streaming-en-0.6b-160ms-int8",
+            nemotron(NEMOTRON_160_REPO, "71111f61b18e1e65e01e369434a5c0434868d2f44892742ae54240600c681209"),
+        ),
         QWEN35_0_8B(
             "Qwen3.5 0.8B (Alibaba) · CPU", Kind.CLEANUP, Engine.LLAMA, "llm",
             listOf(
@@ -171,6 +191,8 @@ class ModelManager(context: Context) {
             QWEN35_2B -> "Balanced"
             GEMMA4_E2B_GPU -> "Best"
             GEMMA4_E2B -> "Best (no GPU)"
+            NEMOTRON_STREAM_560 -> "Streaming (Nemotron, beta) 560 ms"
+            NEMOTRON_STREAM_160 -> "Streaming (Nemotron, beta) 160 ms"
         }
         val blurb: String get() = when (this) {
             PARAKEET_V2 -> "Catches more words, names and accents. Best on newer phones."
@@ -182,6 +204,14 @@ class ModelManager(context: Context) {
             QWEN35_2B -> "Smarter rewrites on the processor. Fine on most newer phones."
             GEMMA4_E2B_GPU -> "The most natural writing, on your phone's graphics chip, so it's quick too. Uses the processor if the graphics chip can't run it."
             GEMMA4_E2B -> "Same Gemma 4 on the processor only. Slower; for phones where Best won't start."
+            NEMOTRON_STREAM_560, NEMOTRON_STREAM_160 -> "Transcribes while you talk, so little is left at release. Testing. " +
+                "NVIDIA Nemotron Speech Streaming 0.6B (NVIDIA Open Model License)."
+        }
+        /** Streaming models: the encoder's chunk (= hop) in ms; 0 for every other model. */
+        val chunkMs: Int get() = when (this) {
+            NEMOTRON_STREAM_560 -> 560
+            NEMOTRON_STREAM_160 -> 160
+            else -> 0
         }
         /**
          * Dictation fine-tunes that run on the one-line prompt they were trained on (LlmCleaner zero-shot
@@ -206,6 +236,19 @@ class ModelManager(context: Context) {
     var speechOnSherpa: Boolean
         get() = prefs.getBoolean(KEY_SHERPA, false)
         set(value) { prefs.edit().putBoolean(KEY_SHERPA, value).apply() }
+
+    /**
+     * Settings → Testing → Speech engine (test-104): the streaming model to dictate with, or null for Parakeet (the
+     * default; the dictation path is then exactly as before). Testing builds only: always null where telemetry is
+     * compiled out. Used only once downloaded ([isReady]); Parakeet stays the fallback.
+     */
+    var streaming: Model?
+        get() = if (!dev.offlineflow.telemetry.Telemetry.available) null
+            else prefs.getString(KEY_STREAMING, null)?.let { n -> Model.entries.firstOrNull { it.name == n && it.kind == Kind.STREAMING } }
+        set(value) {
+            require(value == null || value.kind == Kind.STREAMING)
+            prefs.edit().apply { if (value == null) remove(KEY_STREAMING) else putString(KEY_STREAMING, value.name) }.apply()
+        }
 
     var selected: Model
         get() = prefs.getString(KEY_MODEL, null)
@@ -297,11 +340,30 @@ class ModelManager(context: Context) {
         for (a in m.assets) {
             val dest = file(m, a)
             if (!a.complete(dest)) {
-                fetch(a, dest) { got -> onProgress(((before + got) * 100 / total).toInt()) }
+                withRetry(a) { fetch(a, dest) { got -> onProgress(((before + got) * 100 / total).toInt()) } }
             }
             before += a.bytes
             onProgress((before * 100 / total).toInt())
         }
+    }
+
+    /**
+     * Retries a failed file download (a dropped connection, a Hugging Face 5xx): [DOWNLOAD_TRIES] tries in all, a few
+     * seconds apart; each try resumes the partial file (a failed verification has deleted it, so that try starts over).
+     */
+    private fun withRetry(a: Asset, block: () -> Unit) {
+        var last: Throwable? = null
+        for (attempt in 1..DOWNLOAD_TRIES) {
+            try { block(); return } catch (t: Throwable) {
+                if (t is InterruptedException) throw t
+                last = t
+                if (attempt < DOWNLOAD_TRIES) {
+                    dev.offlineflow.telemetry.Telemetry.step("model", "download retry", mapOf("file" to a.name, "attempt" to "$attempt"))
+                    Thread.sleep(retryDelayMs(attempt))
+                }
+            }
+        }
+        throw last!!
     }
 
     private fun fetch(a: Asset, dest: File, onBytes: (Long) -> Unit) {
@@ -348,6 +410,24 @@ class ModelManager(context: Context) {
         private const val KEY_MODEL = "model"
         private const val KEY_CLEANUP = "cleanup"
         private const val KEY_SHERPA = "speech_sherpa"
+        private const val KEY_STREAMING = "speech_streaming"
+        /** Tries per file before a download fails (see [withRetry]). */
+        const val DOWNLOAD_TRIES = 3
+        /** Wait before try [attempt] + 1: 2 s, then 6 s. */
+        fun retryDelayMs(attempt: Int): Long = if (attempt <= 1) 2_000L else 6_000L
+        /** sherpa-onnx's Nemotron streaming exports (k2-fsa), pinned to their Apr 25, 2026 commits. */
+        private const val NEMOTRON_560_REPO =
+            "https://huggingface.co/csukuangfj2/sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25/resolve/52056fdc070914a48dcd68b31b44d6a6f5b85902"
+        private const val NEMOTRON_160_REPO =
+            "https://huggingface.co/csukuangfj2/sherpa-onnx-nemotron-speech-streaming-en-0.6b-160ms-int8-2026-04-25/resolve/237e551abd7a411ef92d3595454d9f6ab5fe7d6c"
+
+        /** One chunk size's files: its own encoder; decoder, joiner and tokens are the same bytes in every export. */
+        private fun nemotron(repo: String, encoderSha: String) = listOf(
+            Asset("encoder.int8.onnx", "$repo/encoder.int8.onnx", 652_916_849, encoderSha),
+            Asset("decoder.int8.onnx", "$repo/decoder.int8.onnx", 7_257_753, "0be9702c2f427a2b6bb241d298e0d3836a558de1f5b9fd3018f1cce6e2b3fa98"),
+            Asset("joiner.int8.onnx", "$repo/joiner.int8.onnx", 1_735_862, "a35eac38a22ebceb04d230ed7afe0d68f446ba6914a036b97f14fece95967e23"),
+            Asset("tokens.txt", "$repo/tokens.txt", 8_952, "dc0b4584ab2e4ddbf888425c076c61b736e7356a015250db7d307e6f1a8188ff"),
+        )
         private const val OFF = "OFF"
         /** Pinned to a commit: the repo's main was re-uploaded on Nov 6, 2026 with different files, which broke the sizes and hashes below. */
         private const val PARAKEET_REPO =

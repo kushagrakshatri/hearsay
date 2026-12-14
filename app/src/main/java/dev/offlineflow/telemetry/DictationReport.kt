@@ -83,6 +83,8 @@ data class DictationFacts(
     val speechQueue: Map<String, Long>? = null,
     /** test-102: mic release to Recorder.stop() returning (not in total_ms); -1 unknown. */
     val recorderDrainMs: Long = -1,
+    /** test-104: streaming speech numbers (chunk_ms, hop compute p50/max, rtf, backlog, flush_ms); null = not streaming. */
+    val streaming: Map<String, Any>? = null,
 )
 
 /** A Sentry event's fields, independent of the SDK. */
@@ -107,6 +109,7 @@ object DictationReport {
         val r = f.speechRuntime ?: return "unknown" to null
         return when {
             r.startsWith("own engine") -> "own" to (if ("no layer-11" in r) "no layer-11 yet" else null)
+            r.startsWith("nemotron streaming") -> "nemotron_streaming" to null
             r.startsWith("sherpa") -> "sherpa" to (r.substringAfter("(", "").substringBeforeLast(")").ifEmpty { null })
             else -> r to null
         }
@@ -121,6 +124,7 @@ object DictationReport {
     }
 
     fun liveSpeech(f: DictationFacts): String = when {
+        f.streaming != null -> if (f.liveFailed) "streaming_failed" else "streaming"
         f.livePauses < 0 -> "off"
         f.liveFailed -> "failed"
         f.livePauses == 0 -> "no pause"
@@ -149,6 +153,8 @@ object DictationReport {
             "app" to (f.app ?: "unknown"),
             "live_speech" to liveSpeech(f),
             "recordings_on" to f.recordingsOn.toString(),
+            "speech_mode" to if (f.streaming != null) "streaming" else "chunked",
+            "stream_chunk_ms" to (f.streaming?.get("chunk_ms")?.toString() ?: "none"),
         ).mapValues { it.value.take(TAG_MAX) }
 
         val other = f.totalMs - (f.liveWaitMs + f.asrWaitMs + f.asrLoadMs + f.asrMs + f.llmWaitMs + f.llmLoadMs + f.promptSetupMs + f.cleanupMs)
@@ -195,6 +201,7 @@ object DictationReport {
         cores(f)?.let { contexts["cores"] = it }
         f.overlap?.let { contexts["overlap"] = it }
         f.speechQueue?.let { q -> contexts["speech_queue"] = q.mapValues { it.value as Any } }
+        f.streaming?.let { contexts["streaming"] = it }
 
         val extras = linkedMapOf<String, Any>(
             "raw_transcript" to f.raw.take(TEXT_MAX),

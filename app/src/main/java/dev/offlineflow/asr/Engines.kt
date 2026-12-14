@@ -8,5 +8,7 @@ object Engines {
         ModelManager.Engine.WHISPER -> WhisperEngine.load(models.file(model))
         ModelManager.Engine.PARAKEET -> ParakeetEngine.load(models.dir(model), useSherpa = models.speechOnSherpa)
         ModelManager.Engine.LLAMA, ModelManager.Engine.LITERT -> error("${model.name} is a cleanup model, not a speech model")
+        // Streaming models load through NemotronStreaming (Brain.streamEngine), never as the dictation's whole-pass engine.
+        ModelManager.Engine.NEMOTRON -> error("${model.name} is a streaming model; load it with NemotronStreaming")
     }
 }

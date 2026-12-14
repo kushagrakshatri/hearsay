@@ -33,6 +33,11 @@ object Brain {
     private var engineOnSherpa = false
     private var cleaner: LlmCleaner? = null
     private var cleanerModel: ModelManager.Model? = null
+    // test-104: the streaming recognizer (Settings → Testing → Speech engine), loaded only when it is picked.
+    private var streamer: dev.offlineflow.asr.NemotronStreaming? = null
+    private var streamerModel: ModelManager.Model? = null
+    /** The dictation feeding the streaming recognizer now; a new mic press drops one that was never finished. */
+    private var currentFeed: StreamFeed? = null
 
     fun engineLoaded(m: ModelManager.Model) = engine != null && engineModel == m
 
@@ -101,6 +106,17 @@ object Brain {
     @Volatile private var asrLoadMs = 0L
     @Volatile private var llmLoadMs = 0L
 
+    /** The streaming recognizer for [m], (re)loading it if the choice changed. [asr] thread only. */
+    fun streamEngine(models: ModelManager, m: ModelManager.Model): dev.offlineflow.asr.NemotronStreaming {
+        streamer?.let { if (streamerModel == m) return it }
+        streamer?.close(); streamer = null; streamerModel = null
+        val t = Timing.now()
+        return dev.offlineflow.asr.NemotronStreaming.load(models.dir(m), m.chunkMs).also {
+            streamer = it; streamerModel = m
+            Telemetry.step("speech", "streaming model loaded", mapOf("model" to m.name, "ms" to "${Timing.now() - t}"))
+        }
+    }
+
     /** Runs [block] on the speech thread, filling [t]'s wait / load / run times. */
     suspend fun <T> onAsr(t: Timing?, block: () -> T): T {
         val asked = Timing.now()
@@ -149,6 +165,8 @@ object Brain {
 
     suspend fun releaseAsr() = withContext(asr) {
         engine?.close(); engine = null; engineModel = null
+        // Not under a dictation that is still streaming (its stream lives in this recognizer); freed at the next release.
+        if (synchronized(this@Brain) { currentFeed?.busy } != true) { streamer?.close(); streamer = null; streamerModel = null }
     }
 
     // ------------------------------------------------------------------ one-call helpers (floating mic)
@@ -185,7 +203,18 @@ object Brain {
     ): LiveSpeech? {
         synchronized(aheadSkips) { aheadSkips.clear() }
         dev.offlineflow.llm.EngineOverlap.reset()
+        synchronized(this) { currentFeed?.cancel(); currentFeed = null }
         if (CloudClient.speechOn(ctx) || !models.isReady(models.selected)) return null
+        // test-104: streaming picked and downloaded. No pieces and no live cleanup: one text at release, one cleanup pass.
+        // Parakeet stays the fallback for a failed stream (the whole recording, as before).
+        models.streaming?.takeIf { models.isReady(it) }?.let { m ->
+            scope.launch(asr) { runCatching { streamEngine(models, m).warmUp() }.onFailure { Log.w(TAG, "streaming warm-up failed", it) } }
+            val feed = StreamFeed(scope, asr, { streamEngine(models, m).begin() }, m.chunkMs)
+            synchronized(this) { currentFeed = feed }
+            return LiveSpeech(scope, { engine(models).transcribe(it) }, stream = feed, streamInfo = {
+                Triple(streamer?.label, streamer?.setup, m.name)
+            })
+        }
         scope.launch(asr) { runCatching { engine(models).warmUp() }.onFailure { Log.w(TAG, "speech warm-up failed", it) } }
         var self: LiveSpeech? = null
         // On-screen names read at mic press, for Hearsay Clean + names' live stretches (the final pass reads them again).

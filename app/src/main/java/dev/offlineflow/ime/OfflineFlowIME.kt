@@ -398,8 +398,9 @@ class OfflineFlowIME : InputMethodService() {
             // Mic thread → main. Only hands-free ends on a pause; holding keeps listening.
             mic.post { if (handsFree) finishDictation() }
         }, onLevel = { level -> wave.post { wave.push(level); mic.push(level) } },
-            onChunk = liveNow?.let { l -> { chunk: FloatArray -> l.add(chunk) } },
-            endsOnPause = { handsFree }).also { it.start() }
+            onChunk = liveNow?.takeIf { !it.streaming }?.let { l -> { chunk: FloatArray -> l.add(chunk) } },
+            endsOnPause = { handsFree },
+            onAudio = liveNow?.takeIf { it.streaming }?.let { l -> { c: FloatArray -> l.feed(c) } }).also { it.start() }
     }
 
     private fun finishDictation() {
@@ -415,13 +416,14 @@ class OfflineFlowIME : InputMethodService() {
         val drainMs = SystemClock.elapsedRealtime() - upAt
         val full = rec.full
         val livePauses = if (live != null) rec.chunksSent else -1
-        val liveNow = live?.takeIf { rec.chunksSent > 0 }
+        // Streaming (test-104) hands over no pieces: its text comes from the stream itself.
+        val liveNow = live?.takeIf { rec.chunksSent > 0 || it.streaming }
         live = null
         val tail = rec.tail
         // Captured now: the selection decides whether this is a command or a replacement.
         val selected = currentInputConnection?.getSelectedText(0)?.toString()?.takeIf { it.isNotEmpty() }
-        if (!rec.heardSpeech) { say("Didn't catch that. Try again a little closer."); return }
-        if (audio.size < Recorder.SAMPLE_RATE / 4) { say("Too quick. Hold the mic while you talk."); return }
+        if (!rec.heardSpeech) { liveNow?.cancel(); say("Didn't catch that. Try again a little closer."); return }
+        if (audio.size < Recorder.SAMPLE_RATE / 4) { liveNow?.cancel(); say("Too quick. Hold the mic while you talk."); return }
         val cloud = CloudClient.from(this)?.takeIf { CloudClient.speechOn(this) }
         say(when {
             !Brain.engineLoaded(models.selected) -> "Warming up\u2026"

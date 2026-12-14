@@ -40,7 +40,7 @@ object Dictations {
                 id = id, surface = surface,
                 appVersion = BuildConfig.VERSION_NAME, build = BuildConfig.VERSION_CODE,
                 device = Telemetry.device(), soc = Telemetry.soc(), gpu = Telemetry.gpu(c),
-                speechModel = models.selected.name, speechRuntime = t.speechEngine, cloudSpeech = cloudSpeech,
+                speechModel = t.streamModel ?: models.selected.name, speechRuntime = t.speechEngine, cloudSpeech = cloudSpeech,
                 cleanupModel = t.cleanModel ?: models.selectedCleanup?.shortName, cleanupBackend = t.cleanBackend,
                 cloudCleanup = t.cloud, style = style.name, app = app,
                 totalMs = totalMs, audioMs = t.audioMs, asrWaitMs = t.asrWait, asrLoadMs = t.asrLoad, asrMs = t.asr,
@@ -55,7 +55,7 @@ object Dictations {
                 stages = LinkedHashMap(t.stages), recorderDrainMs = t.recorderDrainMs,
                 edges = t.edges?.toMap(), cores = cores(t),
                 overlap = dev.offlineflow.llm.EngineOverlap.take(), speechQueue = t.speechQueue,
-                recordingsOn = dev.offlineflow.Prefs.keepRecordings(c),
+                recordingsOn = dev.offlineflow.Prefs.keepRecordings(c), streaming = t.streaming,
             ))
             id
         }.getOrNull()

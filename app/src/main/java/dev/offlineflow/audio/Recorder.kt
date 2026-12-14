@@ -27,6 +27,11 @@ class Recorder(
     private val onChunk: ((FloatArray) -> Unit)? = null,
     /** Whether [onSpeechEnd] ends this recording (hands-free). Holding the mic keeps handing over pieces after a long pause. */
     private val endsOnPause: () -> Boolean = { true },
+    /**
+     * Every read as it arrives (mic thread, 100 ms each, before any VAD cut), for the streaming recognizer (test-104).
+     * Null (the default): nothing changes.
+     */
+    private val onAudio: ((FloatArray) -> Unit)? = null,
 ) {
     private var record: AudioRecord? = null
     private var worker: Thread? = null
@@ -87,6 +92,7 @@ class Recorder(
     /** Mic thread: keeps [c], updates the level and the VAD, ends hands-free, hands over chunks. */
     private fun afterRead(c: FloatArray) {
         synchronized(chunks) { chunks.add(c) }
+        onAudio?.let { cb -> runCatching { cb(c) } }
         onLevel(rms(c))
         val g = gate ?: return
         runCatching { g.accept(c) }

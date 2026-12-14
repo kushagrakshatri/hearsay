@@ -469,8 +469,9 @@ class BubbleService : AccessibilityService() {
         recorder = Recorder(gate, endSilenceMs = Prefs.pauseMs(this), onSpeechEnd = {
             mic.post { if (handsFree) finish() }
         }, onLevel = { level -> mic.post { mic.push(level) } },
-            onChunk = liveNow?.let { l -> { chunk: FloatArray -> l.add(chunk) } },
-            endsOnPause = { handsFree }).also { it.start() }
+            onChunk = liveNow?.takeIf { !it.streaming }?.let { l -> { chunk: FloatArray -> l.add(chunk) } },
+            endsOnPause = { handsFree },
+            onAudio = liveNow?.takeIf { it.streaming }?.let { l -> { c: FloatArray -> l.feed(c) } }).also { it.start() }
     }
 
     /** Glides to the nearer side of the screen after a drag, then saves the spot. */
@@ -497,6 +498,7 @@ class BubbleService : AccessibilityService() {
     private fun cancelListening() {
         // Stopping waits on the mic thread; do it off the main thread so the drag stays smooth.
         recorder?.let { r -> scope.launch(Dispatchers.Default) { r.stop() } }
+        live?.cancel()
         recorder = null; handsFree = false; live = null
         mic.state = MicButton.State.IDLE; say(null)
     }
@@ -510,10 +512,12 @@ class BubbleService : AccessibilityService() {
         val drainMs = SystemClock.elapsedRealtime() - upAt
         val full = rec.full
         val livePauses = if (live != null) rec.chunksSent else -1
-        val liveNow = live?.takeIf { rec.chunksSent > 0 }
+        // Streaming (test-104) hands over no pieces: its text comes from the stream itself.
+        val liveNow = live?.takeIf { rec.chunksSent > 0 || it.streaming }
         live = null
         val tail = rec.tail
         if (!rec.heardSpeech || audio.size < Recorder.SAMPLE_RATE / 4) {
+            liveNow?.cancel()
             mic.state = MicButton.State.IDLE
             say(if (!rec.heardSpeech) "Didn't catch that" else "Hold the mic while you talk"); return
         }

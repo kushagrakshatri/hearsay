@@ -13,13 +13,28 @@ import kotlinx.coroutines.withContext
  * Speech recognition while the user is still talking. The recorder hands over each finished
  * stretch of speech at a pause ([add]); it is transcribed on the speech thread right away, so
  * when the mic is released only the last stretch is left to do ([finish]).
+ *
+ * With [stream] (test-104, Settings → Testing → Speech engine → Streaming) there are no pieces: the recorder feeds
+ * every read to [feed], the streaming recognizer decodes it in hops while the user talks, and [finish] flushes the tail
+ * and returns the whole transcript as one text ([pieces] null, so cleanup does one whole pass).
  */
 class LiveSpeech(
     private val scope: CoroutineScope,
     private val transcribe: (FloatArray) -> String,
     /** Speech thread: the transcript so far, one entry per piece, after each piece is done. */
     private val onText: (List<String>) -> Unit = {},
+    private val stream: StreamFeed? = null,
+    /** Streaming only: the engine's label and setup and the model's name, for the timing line and test logs. */
+    private val streamInfo: (() -> Triple<String?, dev.offlineflow.asr.SpeechSetup?, String>)? = null,
 ) {
+    /** Streaming recognizer on: the recorder should call [feed] with every read and hand over no pieces. */
+    val streaming: Boolean get() = stream != null
+
+    /** Mic thread, streaming only: every read, in order. */
+    fun feed(samples: FloatArray) { stream?.feed(samples) }
+
+    /** The dictation was dropped (cancelled, too short, a new one started): frees the streaming decoder. */
+    fun cancel() { stream?.cancel() }
     private val parts = ArrayList<Deferred<String?>>()
     private val partMs = ArrayList<Long>()
     // Testing telemetry: how far speech fell behind while the user talked.
@@ -28,8 +43,11 @@ class LiveSpeech(
     private val chunks = ArrayList<FloatArray>()
     private val texts = ArrayList<String>()
 
-    /** The transcript in pieces (one per pause, then the tail), as transcribed; [finish] joins them with [Joins]. */
-    var pieces: List<String> = emptyList()
+    /**
+     * The transcript in pieces (one per pause, then the tail), as transcribed; [finish] joins them with [Joins].
+     * Null when streaming: one text, cleaned in one pass.
+     */
+    var pieces: List<String>? = emptyList()
         private set
     @Volatile private var audioMs = 0L
 
@@ -66,6 +84,7 @@ class LiveSpeech(
      * last pause. Null when a stretch failed, so the caller transcribes the recording in one go.
      */
     suspend fun finish(tail: FloatArray, t: Timing?): String? {
+        stream?.let { return finishStream(it, t) }
         finishing = true
         val waitFrom = Timing.now()
         val backlogAtRelease = synchronized(parts) { parts.indices.filter { !parts[it].isCompleted }.sumOf { partMs[it] } }
@@ -93,9 +112,40 @@ class LiveSpeech(
             t?.speechQueue = (t?.speechQueue ?: emptyMap()) + ("tail_skipped_ms" to tail.size * 1000L / Recorder.SAMPLE_RATE)
             Telemetry.step("speech", "short tail not transcribed", mapOf("ms" to "${tail.size * 1000L / Recorder.SAMPLE_RATE}"))
         }
-        pieces = (done + last).map { it.trim() }.filter { it.isNotEmpty() }
+        val ps = (done + last).map { it.trim() }.filter { it.isNotEmpty() }
+        pieces = ps
         // Each piece was transcribed alone and ends like a sentence; mend the seams that don't end one.
-        return Joins.join(pieces)
+        return Joins.join(ps)
+    }
+
+    /** Streaming: flushes the tail and returns the whole transcript; null (whole-recording fallback) when it failed. */
+    private suspend fun finishStream(feed: StreamFeed, t: Timing?): String? {
+        finishing = true
+        pieces = null
+        val r = feed.finish()
+        val (label, setup, model) = streamInfo?.invoke() ?: Triple(null, null, "")
+        t?.apply {
+            speechEngine = label; speechSetup = setup; streamModel = model
+            if (r == null) {
+                liveFailed = true
+                streaming = linkedMapOf("chunk_ms" to feed.hopMs, "failed" to true, "hops_sent" to feed.hopsSent)
+            } else {
+                streaming = r.stats
+                // The same keys as chunk-and-stitch, so the two read side by side.
+                speechQueue = linkedMapOf(
+                    "max_backlog_ms" to (r.stats["max_backlog_ms"] as Long),
+                    "backlog_at_release_ms" to (r.stats["backlog_at_release_ms"] as Long),
+                )
+                asr = r.stats["flush_ms"] as Long
+                liveAudioMs = (r.stats["audio_ms"] as Long) - (r.stats["backlog_at_release_ms"] as Long)
+            }
+        }
+        if (r == null) {
+            Log.e(TAG, "streaming speech failed", feed.error)
+            Telemetry.problem("streaming speech failed, redoing whole recording", feed.error ?: IllegalStateException("stream failed"),
+                mapOf("engine" to (label ?: "nemotron")))
+        }
+        return r?.text
     }
 
     private companion object { const val TAG = "HearsayLive" }
