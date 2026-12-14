@@ -131,7 +131,7 @@ android {
 
     buildFeatures { buildConfig = true }
 
-    // Telemetry's Sentry backend, or its no-op twin for -PnoTelemetry builds.
+    // Telemetry's Sentry backend and the Drive backup (recordings/DriveBackend), or their no-op twins for -PnoTelemetry builds.
     sourceSets.getByName("main").java.srcDir(if (telemetry) "src/telemetry/java" else "src/notelemetry/java")
 
     compileOptions {
@@ -161,6 +161,10 @@ dependencies {
         // Not the "sentry-android" bundle: that also pulls in session replay, which Hearsay doesn't use.
         implementation("io.sentry:sentry-android-core:8.64.0")
         implementation("io.sentry:sentry-android-ndk:8.64.0")
+        // Back up to my Google Drive (Settings → Recordings): Google Identity Services sign-in for drive.file, and the
+        // background upload job. Testing builds only, like Sentry.
+        implementation("com.google.android.gms:play-services-auth:21.3.0")
+        implementation("androidx.work:work-runtime:2.10.5")
     }
     testImplementation("junit:junit:4.13.2")
 }

@@ -81,3 +81,38 @@ What to read after a day of use: `up_to_speech_done_ms` p50 (test-101 ASR at rel
 - `DictationReportTest.stagesEdgesAndCoresGoInTheirOwnContexts`: the new Sentry contexts; no audio in the event.
 
 These four were run locally on the JVM (kotlinc 2.x + JUnit 4.13, outside Gradle) before pushing; CI runs the full suite.
+
+## test-103: Back up to my Google Drive (opt-in, testing builds only)
+
+Approved by Kush Dec 14, 2026. Settings → More → Recordings → **Back up to my Google Drive**, off by default, usable
+only while Keep recordings is on. Turning it on signs in with Google Identity Services `AuthorizationClient`, scope
+`drive.file` only. Each kept clip goes to the Drive folder **"Hearsay recordings"** as `<id>.wav` plus `<id>.json`
+(raw ASR, typed, label, labeled, timing, models, app build, surface/app/style, edges). Saving a label re-uploads only
+that clip's JSON (in place; a JSON deleted in Drive is put back). Deleting a clip on the phone leaves Drive alone.
+Clips kept before the switch went on are backed up too. Status in the sheet: "N backed up · last sync <when>" (+ "M
+waiting") and the last error in plain words; "Back up now" re-queues at once.
+
+- Code: `recordings/DriveSync.kt` (plain JVM: plan, per-clip JSON, state file `files/drive-backup.json`, run loop; unit
+  tested in `DriveSyncTest`), `src/telemetry/.../recordings/DriveBackend.kt` (sign-in, WorkManager job, Drive v3 REST on
+  HttpURLConnection: resumable upload for WAVs, multipart for JSON, PATCH-override for label updates), no-op twin in
+  `src/notelemetry`. `-PnoTelemetry` drops play-services-auth and work-runtime with Sentry.
+- OAuth: Google Cloud project `hearsay-517722` ("Hearsay"), Drive API enabled, consent screen External / Testing with
+  kushagrakshatri16@gmail.com as the only test user, scope drive.file only. Android clients: `dev.hearsay` + release
+  SHA-1 7C:43:…:FF:D7, `dev.hearsay.debug` + debug SHA-1 87:E8:…:DF:EE. Nothing secret in the app.
+- Sentry gets only a `drive` breadcrumb with the outcome name and counts; never audio, text or file names.
+
+### Latency: nothing new on the dictation path
+
+- The only touch on a dictation is in `Recordings.keep`'s existing background thread, after the WAV/JSON save that
+  already ran there: a pref read and, with backup on, a WorkManager enqueue (a small DB write, async). It happens after
+  the text is in, on a thread the dictation never waits on. With backup off it's one SharedPreferences read.
+- Recorder, speech, cleanup and insert code are unchanged (no new hooks in `audio/`, `core/`, `cleanup/`, `ime/`,
+  `bubble/`). The mic check uses `AudioManager.getActiveRecordingConfigurations()` from the upload job, not a flag on
+  the mic thread.
+- The upload job: WorkManager, unmetered network required, exponential backoff from 30 s, background thread priority.
+  It checks the mic before every request and every 64 KB of a WAV stream (at most every 250 ms); if any recording is
+  active it stops and retries later, so it never competes with a dictation for more than ~250 ms of network writes.
+  Per-step state is saved, so a stop loses at most the WAV in flight.
+- WorkManager's startup initializer is removed from the manifest; WorkManager starts on demand, and at app start only
+  if backup was ever turned on (`HearsayApp` → `DriveBackend.init`, a few ms on cold start for those users only).
+- Not measured on a phone yet (no device here). Watch `stages.up_to_inserted_ms` with backup on vs off; expected equal.

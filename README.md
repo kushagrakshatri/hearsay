@@ -46,14 +46,21 @@ Android may grey out the accessibility switch for apps installed outside a store
 ```bash
 git clone --recursive https://github.com/kushagrakshatri/hearsay.git
 cd hearsay
-./gradlew :app:assembleDebug            # add -PnoCloud to compile out all cloud features, -PnoTelemetry for testing diagnostics (Sentry)
+./gradlew :app:assembleDebug            # add -PnoCloud to compile out all cloud features, -PnoTelemetry for testing diagnostics (Sentry) and the Drive backup
 ```
 
 Needs JDK 17, Android SDK 35, NDK 27.2.12479018 and CMake 3.22.1.
 
+Testing builds' **Back up to my Google Drive** (Settings → Recordings) signs in with Google Identity Services for the
+`drive.file` scope. Google matches the app by package name and signing certificate against the Android OAuth clients in
+the developer's Google Cloud project "Hearsay" (consent screen External, in Testing, so only listed test users can sign
+in): `dev.hearsay` with the release key (SHA-1 `7C:43:E3:F1:08:B0:EA:C3:48:61:F3:59:63:C3:82:AA:95:21:FF:D7`) and
+`dev.hearsay.debug` with the committed debug key (SHA-1 `87:E8:48:8B:62:2F:E3:18:78:65:06:79:44:5D:27:3C:89:66:DF:EE`).
+No client id or secret is in the app. A build signed with any other key gets "This build isn't registered with Google".
+
 ## Privacy
 
-See [PRIVACY.md](PRIVACY.md). In short: audio stays in memory, on your phone, and is gone after each dictation (unless you turn on Keep recordings, which keeps your last 100 on the phone for labeling; never uploaded). The only network traffic is model downloads, plus ChatGPT or your own key if you turn that on, plus, in testing builds only, diagnostics (crashes, timings and dictated text) while Settings → Testing → Send test logs is on.
+See [PRIVACY.md](PRIVACY.md). In short: audio stays in memory, on your phone, and is gone after each dictation (unless you turn on Keep recordings, which keeps your last 100 on the phone for labeling; testing builds can also back those up to your own Google Drive if you turn that on, Wi-Fi only, `drive.file` access only). The only network traffic is model downloads, plus ChatGPT or your own key if you turn that on, plus, in testing builds only, diagnostics (crashes, timings and dictated text) while Settings → Testing → Send test logs is on, and the Drive backup uploads (to your own Drive) while that switch is on.
 
 ## Layout
 

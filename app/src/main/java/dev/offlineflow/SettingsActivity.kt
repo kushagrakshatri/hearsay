@@ -67,6 +67,14 @@ class SettingsActivity : AppCompatActivity() {
     private val bubbleSum by lazy { TextView(this) }
     private val recSum by lazy { TextView(this) }
     private val recCount by lazy { ui.hint("") }
+    // Back up to my Google Drive (testing builds only; DriveBackend is a no-op twin with -PnoTelemetry).
+    private var driveSwitch: MaterialSwitch? = null
+    private var driveNow: MaterialButton? = null
+    private var driveQuiet = false
+    private val driveStatus by lazy { ui.hint("").apply { setTextIsSelectable(true) } }
+    private val driveSignIn = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.StartIntentSenderForResult()) { r ->
+        dev.offlineflow.recordings.DriveBackend.onSignInResult(this, r.data) { err -> driveSignedIn(err) }
+    }
     private val bubbleBox by lazy { ui.column() }
     /** Settings → Cleanup: what the last on-device cleanup actually ran (model, chip, speed-up, timing). */
     private val lastCleanupView by lazy { ui.hint("").apply { textSize = 13f; setTextIsSelectable(true) } }
@@ -211,8 +219,13 @@ class SettingsActivity : AppCompatActivity() {
                 "so it spells them the same way. It happens on this phone and nothing is saved."))
         }
         val recSheet = ui.column().apply {
-            addView(switch("Keep recordings", Prefs.keepRecordings(context)) { Prefs.setKeepRecordings(context, it); refresh() })
-            addView(ui.hint("Keep recordings on this phone to improve accuracy. Never uploaded."))
+            addView(switch("Keep recordings", Prefs.keepRecordings(context)) {
+                Prefs.setKeepRecordings(context, it)
+                if (it) dev.offlineflow.recordings.DriveBackend.schedule(context) else dev.offlineflow.recordings.DriveBackend.stop(context)
+                refresh()
+            })
+            addView(ui.hint("Keep recordings on this phone to improve accuracy. " +
+                if (dev.offlineflow.recordings.DriveBackend.COMPILED_IN) "Never uploaded unless you turn on Drive backup below." else "Never uploaded."))
             addView(ui.hint("Hearsay keeps your last ${dev.offlineflow.recordings.RecordingStore.MAX} dictations (the audio, what " +
                 "it heard and what it typed) in its private storage. Fix what you actually said on any of them, then export " +
                 "the labeled ones and send the zip yourself. Turn this off to stop keeping new ones; delete them any time."))
@@ -221,6 +234,20 @@ class SettingsActivity : AppCompatActivity() {
             addView(ui.tonal("Review and label clips") {
                 startActivity(Intent(this@SettingsActivity, RecordingsActivity::class.java))
             }.withTopMargin())
+            if (dev.offlineflow.recordings.DriveBackend.COMPILED_IN) {
+                addView(ui.space(16))
+                val sw = switch("Back up to my Google Drive", Prefs.driveBackup(context)) { onDriveSwitch(it) }
+                driveSwitch = sw
+                addView(sw)
+                addView(ui.hint("Testing builds: also uploads each kept clip to a folder named \u201c${dev.offlineflow.recordings.DriveSync.FOLDER}\u201d " +
+                    "in your own Google Drive: its audio, plus a small file with what Hearsay heard and typed, your label, timings and " +
+                    "models. Only on Wi-Fi, in the background, never while you're dictating. Hearsay can only see the files it puts " +
+                    "there. Labels you fix later are updated in Drive. Deleting a clip on this phone doesn't delete it from Drive."))
+                addView(driveStatus.withTopMargin(4))
+                val now = ui.text("Back up now") { dev.offlineflow.recordings.DriveBackend.schedule(context, now = true); toast("Backing up on Wi-Fi") }
+                driveNow = now
+                addView(now)
+            }
         }
         storageBox = ui.column()
         val storageSheet = ui.column().apply { addView(ui.hint("Models downloaded to this phone.")); addView(ui.space(4)); addView(storageBox) }
@@ -400,7 +427,69 @@ class SettingsActivity : AppCompatActivity() {
             val labeled = clips.count { it.labeled }
             recSum.text = (if (on) "On" else "Off") + if (clips.isNotEmpty()) " · ${clips.size} kept · $labeled labeled" else ""
             recCount.text = "${clips.size} kept · $labeled labeled, ready to export"
+            if (dev.offlineflow.recordings.DriveBackend.COMPILED_IN) {
+                val backup = Prefs.driveBackup(this@SettingsActivity)
+                if (backup && on) recSum.text = recSum.text.toString() + " · Drive backup on"
+                val line = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val st = dev.offlineflow.recordings.DriveBackend.state(this@SettingsActivity)
+                        st.statusLine(dev.offlineflow.recordings.DriveSync.backedUp(clips, st), clips.size) {
+                            android.text.format.DateUtils.getRelativeTimeSpanString(it, System.currentTimeMillis(),
+                                android.text.format.DateUtils.MINUTE_IN_MILLIS).toString()
+                        }
+                    }.getOrDefault("")
+                }
+                driveSwitch?.isEnabled = on || backup
+                driveNow?.visibility = if (backup && on) View.VISIBLE else View.GONE
+                driveStatus.text = when {
+                    !on -> "Turn on Keep recordings to use Drive backup."
+                    !backup -> "Off. Turn it on to sign in with Google."
+                    else -> line
+                }
+            }
         }
+    }
+
+    /** The Drive backup switch: on signs in with Google (drive.file only), then queues a backup; off stops uploading. */
+    private fun onDriveSwitch(on: Boolean) {
+        if (driveQuiet) return
+        val c = this
+        if (!on) {
+            Prefs.setDriveBackup(c, false)
+            dev.offlineflow.recordings.DriveBackend.stop(c)
+            refreshRecordings()
+            return
+        }
+        if (!Prefs.keepRecordings(c)) { setDriveChecked(false); toast("Turn on Keep recordings first"); return }
+        driveStatus.text = "Signing in to Google\u2026"
+        dev.offlineflow.recordings.DriveBackend.signIn(c,
+            launch = { sender -> driveSignIn.launch(androidx.activity.result.IntentSenderRequest.Builder(sender).build()) },
+            done = { err -> driveSignedIn(err) })
+    }
+
+    private fun driveSignedIn(err: String?) {
+        if (err != null) {
+            setDriveChecked(false)
+            Prefs.setDriveBackup(this, false)
+            driveStatus.text = err
+            return
+        }
+        Prefs.setDriveBackup(this, true)
+        setDriveChecked(true)
+        lifecycleScope.launch {
+            withContext(Dispatchers.IO) {
+                runCatching { dev.offlineflow.recordings.DriveBackend.state(this@SettingsActivity).apply { lastError = null; save() } }
+                dev.offlineflow.recordings.DriveBackend.schedule(this@SettingsActivity, now = true)
+            }
+            toast("Backing up to Google Drive on Wi-Fi")
+            refreshRecordings()
+        }
+    }
+
+    private fun setDriveChecked(on: Boolean) {
+        driveQuiet = true
+        driveSwitch?.isChecked = on
+        driveQuiet = false
     }
 
     private fun refreshLastCleanup() {

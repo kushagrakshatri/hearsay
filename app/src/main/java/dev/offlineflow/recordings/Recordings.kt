@@ -13,8 +13,8 @@ import java.io.File
 
 /**
  * Keep recordings (Settings → Recordings): Android glue around [RecordingStore]. Off by default. The files live in the
- * app's private storage (`files/recordings`), are never uploaded and never go into telemetry; they leave the phone only
- * when the user taps Export and picks where to send the zip.
+ * app's private storage (`files/recordings`) and never go into telemetry; they leave the phone only when the user taps
+ * Export and picks where to send the zip, or (testing builds) turns on Back up to my Google Drive ([DriveBackend]).
  */
 object Recordings {
     private const val TAG = "HearsayRecordings"
@@ -43,6 +43,8 @@ object Recordings {
         )
         Thread({
             runCatching { store(ctx).save(full, raw, typed, meta) }.onFailure { Log.w(TAG, "couldn't keep the recording", it) }
+            // Back up to my Google Drive (testing builds, off by default): only queues a background job, after the save.
+            if (Prefs.driveBackup(ctx)) runCatching { DriveBackend.schedule(ctx) }
         }, "hearsay-keep-recording").start()
     }
 

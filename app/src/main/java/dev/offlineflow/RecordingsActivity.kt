@@ -21,7 +21,8 @@ import kotlinx.coroutines.withContext
 /**
  * Settings → Recordings → Review clips: the dictations kept on this phone (Keep recordings), newest first. Each one
  * plays, shows what Hearsay typed, and has a "What I actually said" box (prefilled with the typed text) that is saved
- * as its label. Labeled clips can be exported as a zip through the share sheet. Nothing here is ever uploaded.
+ * as its label. Labeled clips can be exported as a zip through the share sheet. Nothing here is uploaded unless the
+ * user turned on Back up to my Google Drive (testing builds), which then also updates a clip's label in Drive.
  */
 class RecordingsActivity : AppCompatActivity() {
     private lateinit var ui: Ui
@@ -40,8 +41,9 @@ class RecordingsActivity : AppCompatActivity() {
         val content = ui.column(ui.dp(16), 0).apply {
             setPadding(ui.dp(16), ui.dp(20), ui.dp(16), ui.dp(32))
             addView(ui.title("Recordings", 26f))
-            addView(ui.hint("Kept on this phone only. Fix \u201cWhat I actually said\u201d and save it, then export the labeled " +
-                "clips to send them for accuracy testing."))
+            addView(ui.hint((if (dev.offlineflow.recordings.DriveBackend.COMPILED_IN && Prefs.driveBackup(this@RecordingsActivity))
+                "Kept on this phone and backed up to your Google Drive. " else "Kept on this phone only. ") +
+                "Fix \u201cWhat I actually said\u201d and save it, then export the labeled clips to send them for accuracy testing."))
             addView(ui.space(8))
             addView(counts)
             addView(ui.row().apply {
@@ -97,6 +99,8 @@ class RecordingsActivity : AppCompatActivity() {
                     val text = field.text.toString()
                     lifecycleScope.launch {
                         withContext(Dispatchers.IO) { store.setGold(c.id, text) }
+                        // Drive backup on: the clip's JSON in Drive gets the new label in the background.
+                        dev.offlineflow.recordings.DriveBackend.schedule(this@RecordingsActivity)
                         showLabel(text.trim().ifEmpty { null })
                         refreshCounts()
                         toast("Saved")

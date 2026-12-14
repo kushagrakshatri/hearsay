@@ -141,6 +141,19 @@ object Prefs {
     fun keepRecordings(c: Context): Boolean = p(c).getBoolean("keep_recordings", false)
     fun setKeepRecordings(c: Context, on: Boolean) = p(c).edit().putBoolean("keep_recordings", on).apply()
 
+    /**
+     * Testing builds (recordings/DriveBackend; compiled out with -PnoTelemetry): also back the kept recordings up to the
+     * user's own Google Drive ("Hearsay recordings" folder), on Wi-Fi, in the background. Off by default; only acts while
+     * Keep recordings is on. [driveBackupUsed]: it was ever turned on, so the app starts WorkManager for pending runs.
+     */
+    fun driveBackup(c: Context): Boolean = p(c).getBoolean("drive_backup", false)
+    fun setDriveBackup(c: Context, on: Boolean) {
+        val e = p(c).edit().putBoolean("drive_backup", on)
+        if (on) e.putBoolean("drive_backup_used", true)
+        e.apply()
+    }
+    fun driveBackupUsed(c: Context): Boolean = p(c).getBoolean("drive_backup_used", false)
+
     fun setupDone(c: Context): Boolean = p(c).getBoolean("setup_done", false)
     fun setSetupDone(c: Context) = p(c).edit().putBoolean("setup_done", true).apply()
 
