@@ -19,8 +19,8 @@ object CpuCores {
         override fun toString() = "speech=${speech.joinToString(",")} cleanup=${cleanup.joinToString(",")}"
     }
 
-    /** Settings → Testing switch (applies when the models load next). */
-    @Volatile var enabled = true
+    /** Settings → Testing switch (applies when the models load next). Off by default: a measured A/B (EngineOverlap). */
+    @Volatile var enabled = false
 
     /** Max frequency (kHz) of each core sysfs lists; empty when unreadable. */
     fun maxFreqs(root: File = File("/sys/devices/system/cpu")): Map<Int, Long> {

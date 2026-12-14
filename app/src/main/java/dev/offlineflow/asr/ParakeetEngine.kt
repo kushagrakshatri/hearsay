@@ -50,7 +50,7 @@ class ParakeetEngine private constructor(
         val began = android.os.SystemClock.elapsedRealtime()
         val idle = idleMs(began)
         if (idle in 0 until WARM_AFTER_IDLE_MS) return
-        runCatching { n.run(FloatArray(SAMPLE_RATE / 2)) }.onFailure { Log.w(TAG, "warm-up failed", it) }
+        runCatching { dev.offlineflow.llm.EngineOverlap.run(dev.offlineflow.llm.EngineOverlap.Engine.SPEECH, record = false) { n.run(FloatArray(SAMPLE_RATE / 2)) } }.onFailure { Log.w(TAG, "warm-up failed", it) }
         val end = android.os.SystemClock.elapsedRealtime()
         lastRunEnd = end
         warm = SpeechWarm(end - began, idle)
@@ -62,7 +62,9 @@ class ParakeetEngine private constructor(
         val began = android.os.SystemClock.elapsedRealtime()
         val idle = idleMs(began)
         return try {
-            n.run(samples, layer11).also { r ->
+            dev.offlineflow.llm.EngineOverlap.run(dev.offlineflow.llm.EngineOverlap.Engine.SPEECH, samples.size * 1000L / SAMPLE_RATE) {
+                n.run(samples, layer11)
+            }.also { r ->
                 lastRunEnd = android.os.SystemClock.elapsedRealtime()
                 split = SpeechSplit(r.fbankMs.toLong(), r.encoderMs.toLong(), r.decodeMs.toLong(), idle, samples.size * 1000L / SAMPLE_RATE)
                 Log.d(TAG, "own engine: %.2f s audio, fbank %.0f ms, encoder %.0f ms, decode %.0f ms, layer-11 rows %d".format(

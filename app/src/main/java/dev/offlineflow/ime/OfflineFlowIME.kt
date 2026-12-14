@@ -412,6 +412,7 @@ class OfflineFlowIME : InputMethodService() {
         status.visibility = View.VISIBLE
         val upAt = SystemClock.elapsedRealtime()
         val audio = rec.stop()
+        val drainMs = SystemClock.elapsedRealtime() - upAt
         val full = rec.full
         val livePauses = if (live != null) rec.chunksSent else -1
         val liveNow = live?.takeIf { rec.chunksSent > 0 }
@@ -428,7 +429,7 @@ class OfflineFlowIME : InputMethodService() {
         })
         val t0 = SystemClock.elapsedRealtime()
         val timing = dev.offlineflow.core.Timing().apply { this.livePauses = livePauses; liveCuts = rec.cutCounts; audioMs = audio.size * 1000L / Recorder.SAMPLE_RATE
-            this.upAt = upAt; mark("audio_flushed") }
+            this.upAt = upAt; recorderDrainMs = drainMs; stages["audio_flushed"] = drainMs }
         val cloudAsrModel = Prefs.cloudSpeechModel(this)
         setMic(MicButton.State.BUSY)
         scope.launch {
@@ -533,6 +534,14 @@ class OfflineFlowIME : InputMethodService() {
             Log.i(TAG, "latency=${ms}ms asr=${asrMs}ms cleanup=${cleanMs}ms audio=${audio.size}samples")
             if (cleaned.isNotEmpty()) {
                 timing.edges = dev.offlineflow.audio.EdgeEnergy.measure(full)
+                // Insert confirmed: the text before the cursor now ends with what was committed.
+                lastInserted?.let { ins ->
+                    if (dev.offlineflow.telemetry.Dictations.wanted(ctx)) for (i in 0 until 6) {
+                        val landed = runCatching { currentInputConnection?.getTextBeforeCursor(ins.length, 0)?.toString() == ins }.getOrDefault(false)
+                        if (landed) { timing.mark("insert_confirmed"); break }
+                        kotlinx.coroutines.delay(30)
+                    }
+                }
                 val line = timing.line(ms)
                 Prefs.recordTiming(ctx, line)
                 lastDictationId = dev.offlineflow.telemetry.Dictations.report(ctx, "keyboard", timing, ms, models, s, editorPkg,

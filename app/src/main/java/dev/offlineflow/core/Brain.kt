@@ -184,6 +184,7 @@ object Brain {
         names: kotlinx.coroutines.Deferred<List<String>>? = null,
     ): LiveSpeech? {
         synchronized(aheadSkips) { aheadSkips.clear() }
+        dev.offlineflow.llm.EngineOverlap.reset()
         if (CloudClient.speechOn(ctx) || !models.isReady(models.selected)) return null
         scope.launch(asr) { runCatching { engine(models).warmUp() }.onFailure { Log.w(TAG, "speech warm-up failed", it) } }
         var self: LiveSpeech? = null

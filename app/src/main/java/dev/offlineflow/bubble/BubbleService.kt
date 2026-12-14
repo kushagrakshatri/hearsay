@@ -507,6 +507,7 @@ class BubbleService : AccessibilityService() {
         val upAt = SystemClock.elapsedRealtime()
         buzz()
         val audio = rec.stop()
+        val drainMs = SystemClock.elapsedRealtime() - upAt
         val full = rec.full
         val livePauses = if (live != null) rec.chunksSent else -1
         val liveNow = live?.takeIf { rec.chunksSent > 0 }
@@ -519,7 +520,7 @@ class BubbleService : AccessibilityService() {
         busy = true; mic.state = MicButton.State.BUSY
         say(if (Brain.engineLoaded(models.selected)) "Writing it down\u2026" else "Warming up\u2026", 0)
         val t0 = SystemClock.elapsedRealtime()
-        val timing = dev.offlineflow.core.Timing().apply { this.livePauses = livePauses; liveCuts = rec.cutCounts; this.upAt = upAt; mark("audio_flushed") }
+        val timing = dev.offlineflow.core.Timing().apply { this.livePauses = livePauses; liveCuts = rec.cutCounts; this.upAt = upAt; recorderDrainMs = drainMs; stages["audio_flushed"] = drainMs }
         // Read the names on screen while the speech model works.
         val names = target()?.let { n -> scope.async(Dispatchers.Default) { runCatching { screenNames(n) }.getOrDefault(emptyList()) } }
         scope.launch {
@@ -560,6 +561,13 @@ class BubbleService : AccessibilityService() {
                 timing.mark("inserted")
                 val ms = SystemClock.elapsedRealtime() - t0
                 timing.edges = dev.offlineflow.audio.EdgeEnergy.measure(full) // after the text is in: off the measured path
+                // Insert confirmed: the field's own text now holds what was put there (set-text or the paste fallback).
+                // Usually true on the first read (set-text is synchronous); waits at most ~200 ms for a paste or a slow app.
+                if (dev.offlineflow.telemetry.Dictations.wanted(this@BubbleService)) for (i in 0 until 6) {
+                    val landed = runCatching { node.refresh(); node.text?.toString()?.contains(out.trim()) == true }.getOrDefault(false)
+                    if (landed) { timing.mark("insert_confirmed"); break }
+                    kotlinx.coroutines.delay(40)
+                }
                 timing.line(ms).let { line ->
                     Log.i(TAG, "timing $line"); dev.offlineflow.Prefs.recordTiming(this@BubbleService, line)
                     val cloudSpeech = dev.offlineflow.cloud.CloudClient.from(this@BubbleService)

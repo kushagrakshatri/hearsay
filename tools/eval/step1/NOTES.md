@@ -18,15 +18,27 @@ path and `ngram_spec.h` are exactly as in test-101.
    "Review and label clips" plays each one and has a "What I actually said" box prefilled with the typed text; Save
    stores it as the label (gold). "Export labeled clips" zips `clips/<id>.wav` + `manifest.jsonl` (+ README) and opens
    the share sheet. Never uploaded, never in Sentry (only a `recordings_on` tag says the switch is on).
-2. **Core split + pinning.** `llm/CpuCores` reads `cpuinfo_max_freq`, takes every core faster than the slowest cluster,
+2. **Core split + pinning (an A/B, off by default).** `llm/CpuCores` reads `cpuinfo_max_freq`, takes every core faster than the slowest cluster,
    gives the fastest half to speech and the rest to cleanup. On Tensor G4: speech = cpu7 (X4) + cpu6 (A720), cleanup =
    cpu5 + cpu4 (A720), one thread per core, pinned with `sched_setaffinity` around each native call (llama.cpp's
    per-graph worker threads and ONNX Runtime's intra-op pool, created at session init, inherit the mask). If the
    kernel refuses (e.g. a cpuset of little cores) the call runs unpinned and telemetry says so. Settings → Testing →
-   "Split cores between speech and cleanup" (default on) turns it off: back to 4 threads each, unpinned (test-101).
+   "Split cores between speech and cleanup" is **off by default** (= test-101: 4 threads each, unpinned); turning it
+   on is the experiment. `llm/EngineOverlap` times every Parakeet run and llama.cpp call as alone or concurrent (the
+   other engine busy at its start or starting during it), so the A/B reads: speech ms per audio second alone vs
+   concurrent, cleanup ms alone vs concurrent, split on vs off (Sentry context `overlap`, plus `cores.split_on`).
    Sherpa fallback and LiteRT (Gemma) keep the old thread count.
-3. **Per-stage telemetry** (ms and counts only): context `stages` = up_to_audio_flushed / speech_done / cleanup_done /
-   inserted ms after button-up; `cleanup` and `cleanup_last_piece` now carry llama.cpp's `prompt_tokens`,
+3. **Per-stage telemetry** (ms and counts only). Second review (GPT-6.3 Astra on 491d8eb) found that `total_ms` starts
+   after `Recorder.stop()` (worker join up to 500 ms + mic teardown + final VAD) and that `put()` returning doesn't
+   prove the text landed. So context `stages` is timed **from finger release, before the recorder stops**:
+   `recorder_drain_ms`, then up_to_audio_flushed / speech_done / cleanup_done / inserted / insert_confirmed ms, and
+   `insert_confirmed` true/false. Confirmation re-reads the target field (floating mic: node text contains the
+   inserted text; keyboard: text before the cursor ends with it), up to ~200 ms, only when test logs are on. `total_ms`
+   is kept as before so it stays comparable with test-101; read `up_to_inserted_ms` for the true release-to-text time.
+   Context `speech_queue`: max_backlog_ms (audio handed to speech but not transcribed yet, while talking),
+   max_queue_wait_ms, backlog_at_release_ms, tail_ms, and tail_skipped_ms when the tail after the last piece is
+   under 250 ms: `LiveSpeech.finish` does not transcribe such a tail on its own, so any word in it is lost (also a
+   Sentry breadcrumb "short tail not transcribed"). Also: `cleanup` and `cleanup_last_piece` now carry llama.cpp's `prompt_tokens`,
    `prompt_read_ms` (prefill of the new turn) and `decode_ms` (writing); context `cores` = plan, split_on, speech
    threads/cores/pinned, cleanup_pinned, encoder_ep, encoder_ms_per_audio_s; context `audio_edges` = first/last
    300 ms dBFS vs the speech level and clipped_start / clipped_end (press or release cut into speech).
@@ -41,14 +53,17 @@ No phone here and no Android SDK; CI compiles and runs the JVM tests. What chang
 | part | test-101 | test-102 | expected effect |
 |---|---|---|---|
 | cleanup logic (units, reuse, whole-text fallback) | — | unchanged | none; `LlmCleanerLiveTest` passes as before (reuse == units) |
-| llama.cpp threads | 4, anywhere (could land on A520s) | 2, pinned to 2 A720s, never shared with speech | decode is memory-bound (0.6B Q8_0): about the same or faster, no little-core stragglers at each sync. Prefill of a 30–80-token turn is compute-bound: up to ~1.5–2x slower than 4 ideal big cores, but test-101 never had 4 uncontended big cores (ASR spun 4 threads at the same time). Net: neutral to faster while talking; the whole-text pass on long dictations is the case to watch |
-| Parakeet threads | 4, anywhere | 2, pinned to X4 + A720 | the 200 ms/s on-phone encoder vs 64 ms/s desktop suggests stragglers on little cores; expected neutral to faster. Watch `cores.encoder_ms_per_audio_s` (test-101 p50 ~200) |
+| core split | — | **off by default**: same threads and scheduling as test-101 unless Kush turns it on | none by default |
+| llama.cpp threads (split on) | 4, anywhere (could land on A520s) | 2, pinned to 2 A720s, never shared with speech | decode is memory-bound (0.6B Q8_0): about the same or faster, no little-core stragglers at each sync. Prefill of a 30–80-token turn is compute-bound: up to ~1.5–2x slower than 4 ideal big cores, but test-101 never had 4 uncontended big cores (ASR spun 4 threads at the same time). Net: neutral to faster while talking; the whole-text pass on long dictations is the case to watch |
+| Parakeet threads (split on) | 4, anywhere | 2, pinned to X4 + A720 | the 200 ms/s on-phone encoder vs 64 ms/s desktop suggests stragglers on little cores; expected neutral to faster. Watch `cores.encoder_ms_per_audio_s` (test-101 p50 ~200) |
 | recordings | none | off by default; when on, a background thread writes the WAV + JSON after the text is in | none on time to text (~2 MB write per minute of audio, off the critical path) |
-| telemetry | — | edge loudness (one pass + sort of ~50 frames/s) after insert; stage marks | < 5 ms, after the text is in |
+| telemetry | — | edge loudness (one pass + sort of ~50 frames/s) after insert; stage marks; overlap counters (two atomics per model call) | < 5 ms, after the text is in |
+| insert confirmation | — | re-reads the field after the insert, ≤ ~200 ms, test logs on only | text is already in; it can hold the floating mic's busy state up to ~200 ms when an app is slow to show the text (usually 0: the first read succeeds) |
 
-Risk and fallback: if pinning makes either engine slower on Kush's phone (e.g. the kernel moves the app to a cpuset
+By default (split off) the release → text path runs the same code as test-101 plus measurement. Risk and
+fallback when the split is turned on: if pinning makes either engine slower on Kush's phone (e.g. the kernel moves the app to a cpuset
 where only some of the chosen cores are allowed), turn off Settings → Testing → Split cores (instant A/B; applies at the
-next dictation, engines reload once). Compare in Sentry by `cores.split_on`, `stages.up_to_inserted_ms`,
+next dictation, engines reload once). It ships off, so nothing changes until he opts in. Compare in Sentry by `cores.split_on`, `stages.up_to_inserted_ms`,
 `cleanup.decode_ms`, `cleanup.prompt_read_ms` and `speech.encoder_ms`.
 
 What to read after a day of use: `up_to_speech_done_ms` p50 (test-101 ASR at release ~600–800 ms),
@@ -62,6 +77,7 @@ What to read after a day of use: `up_to_speech_done_ms` p50 (test-101 ASR at rel
 - `app/src/test/.../audio/EdgeEnergyTest.kt`: clipped start/end vs silence-padded speech.
 - `app/src/test/.../llm/CpuCoresTest.kt`: Tensor G4 split (7,6 | 5,4), a 6-big-core chip, no split on equal cores,
   sysfs parsing.
+- `app/src/test/.../llm/EngineOverlapTest.kt`: alone vs concurrent tally, warm-ups not counted.
 - `DictationReportTest.stagesEdgesAndCoresGoInTheirOwnContexts`: the new Sentry contexts; no audio in the event.
 
 These four were run locally on the JVM (kotlinc 2.x + JUnit 4.13, outside Gradle) before pushing; CI runs the full suite.

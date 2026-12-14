@@ -36,7 +36,7 @@ class LlamaEngine private constructor(private var handle: Long) : AutoCloseable 
     fun complete(prefixId: Int, suffix: String, maxTokens: Int, speculative: Boolean = Speculation.draftFromTranscript): String {
         check(handle != 0L) { "LlamaEngine is closed" }
         val t0 = System.nanoTime()
-        val out = nativeComplete(handle, prefixId, suffix, maxTokens, speculative)
+        val out = EngineOverlap.run(EngineOverlap.Engine.CLEANUP) { nativeComplete(handle, prefixId, suffix, maxTokens, speculative) }
         val ms = (System.nanoTime() - t0) / 1_000_000
         lastRun = runCatching { stats(nativeLastRun(handle), ms) }.getOrNull()
         return out

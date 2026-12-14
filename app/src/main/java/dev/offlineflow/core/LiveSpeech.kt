@@ -21,6 +21,10 @@ class LiveSpeech(
     private val onText: (List<String>) -> Unit = {},
 ) {
     private val parts = ArrayList<Deferred<String?>>()
+    private val partMs = ArrayList<Long>()
+    // Testing telemetry: how far speech fell behind while the user talked.
+    @Volatile private var maxQueueWaitMs = 0L
+    @Volatile private var maxBacklogMs = 0L
     private val chunks = ArrayList<FloatArray>()
     private val texts = ArrayList<String>()
 
@@ -37,8 +41,14 @@ class LiveSpeech(
 
     /** Mic thread. Starts transcribing [chunk] on the speech thread. */
     fun add(chunk: FloatArray) {
-        audioMs += chunk.size * 1000L / Recorder.SAMPLE_RATE
+        val ms = chunk.size * 1000L / Recorder.SAMPLE_RATE
+        audioMs += ms
+        val handed = Timing.now()
+        // Audio handed over but not transcribed yet, this piece included.
+        val backlog = ms + synchronized(parts) { parts.indices.filter { !parts[it].isCompleted }.sumOf { partMs[it] } }
+        if (backlog > maxBacklogMs) maxBacklogMs = backlog
         val d = scope.async(Brain.asr) {
+            (Timing.now() - handed).let { if (it > maxQueueWaitMs) maxQueueWaitMs = it }
             runCatching { transcribe(chunk) }.onFailure {
                 Log.e(TAG, "live chunk failed", it)
                 Telemetry.problem("live speech piece failed", it, mapOf("engine" to "${Brain.speechBackend}"))
@@ -48,7 +58,7 @@ class LiveSpeech(
                     runCatching { onText(soFar) }
                 }
         }
-        synchronized(parts) { parts += d; chunks += chunk }
+        synchronized(parts) { parts += d; chunks += chunk; partMs += ms }
     }
 
     /**
@@ -58,6 +68,11 @@ class LiveSpeech(
     suspend fun finish(tail: FloatArray, t: Timing?): String? {
         finishing = true
         val waitFrom = Timing.now()
+        val backlogAtRelease = synchronized(parts) { parts.indices.filter { !parts[it].isCompleted }.sumOf { partMs[it] } }
+        t?.speechQueue = linkedMapOf(
+            "max_backlog_ms" to maxBacklogMs, "max_queue_wait_ms" to maxQueueWaitMs, "backlog_at_release_ms" to backlogAtRelease,
+            "tail_ms" to tail.size * 1000L / Recorder.SAMPLE_RATE,
+        )
         val (ds, cs) = synchronized(parts) { parts.toList() to chunks.toList() }
         var redone = 0
         // A piece that failed while talking gets one more try on its own before giving up on all of it.
@@ -73,6 +88,11 @@ class LiveSpeech(
         }
         t?.apply { liveWait = Timing.now() - waitFrom; liveAudioMs = audioMs; liveRedone = redone; speechEngine = Brain.speechBackend; speechSetup = Brain.speechSetup }
         val last = if (tail.size >= Recorder.SAMPLE_RATE / 4) Brain.onAsr(t) { transcribe(tail) } else ""
+        // A tail under 250 ms is not transcribed on its own (its words, if any, are lost): log it.
+        if (tail.isNotEmpty() && tail.size < Recorder.SAMPLE_RATE / 4) {
+            t?.speechQueue = (t?.speechQueue ?: emptyMap()) + ("tail_skipped_ms" to tail.size * 1000L / Recorder.SAMPLE_RATE)
+            Telemetry.step("speech", "short tail not transcribed", mapOf("ms" to "${tail.size * 1000L / Recorder.SAMPLE_RATE}"))
+        }
         pieces = (done + last).map { it.trim() }.filter { it.isNotEmpty() }
         // Each piece was transcribed alone and ends like a sentence; mend the seams that don't end one.
         return Joins.join(pieces)

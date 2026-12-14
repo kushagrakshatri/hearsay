@@ -77,6 +77,12 @@ data class DictationFacts(
     val cores: Map<String, Any>? = null,
     /** Keep recordings is on (the audio stays on the phone; nothing of it is sent). */
     val recordingsOn: Boolean = false,
+    /** test-102: speech and cleanup time alone vs at the same time (llm/EngineOverlap), for the core-split A/B. */
+    val overlap: Map<String, Any>? = null,
+    /** test-102: live speech backlog / queue wait while talking, backlog at release, tail ms, tail_skipped_ms (<250 ms). */
+    val speechQueue: Map<String, Long>? = null,
+    /** test-102: mic release to Recorder.stop() returning (not in total_ms); -1 unknown. */
+    val recorderDrainMs: Long = -1,
 )
 
 /** A Sentry event's fields, independent of the SDK. */
@@ -177,9 +183,18 @@ object DictationReport {
         f.pieceRun?.takeIf { it !== f.run }?.let { contexts["cleanup_last_piece"] = run(it) }
         f.cleanLive?.let { contexts["live_cleanup"] = it }
         f.cleanVocab?.let { contexts["names_vocab"] = it }
-        f.stages?.takeIf { it.isNotEmpty() }?.let { st -> contexts["stages"] = st.entries.associate { "up_to_${it.key}_ms" to it.value as Any } }
+        // Clock from finger release (before the recorder stops), unlike total_ms, which starts after it.
+        f.stages?.takeIf { it.isNotEmpty() }?.let { st ->
+            val m = linkedMapOf<String, Any>()
+            if (f.recorderDrainMs >= 0) m["recorder_drain_ms"] = f.recorderDrainMs
+            st.forEach { (k, v) -> m["up_to_${k}_ms"] = v }
+            m["insert_confirmed"] = "insert_confirmed" in st
+            contexts["stages"] = m
+        }
         f.edges?.let { contexts["audio_edges"] = it }
         cores(f)?.let { contexts["cores"] = it }
+        f.overlap?.let { contexts["overlap"] = it }
+        f.speechQueue?.let { q -> contexts["speech_queue"] = q.mapValues { it.value as Any } }
 
         val extras = linkedMapOf<String, Any>(
             "raw_transcript" to f.raw.take(TEXT_MAX),

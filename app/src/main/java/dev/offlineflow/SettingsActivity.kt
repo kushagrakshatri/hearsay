@@ -295,7 +295,8 @@ class SettingsActivity : AppCompatActivity() {
                     },
                     ui.hint("Speech and cleanup each run on their own fast cores (" +
                         (dev.offlineflow.llm.CpuCores.detected?.toString() ?: "not available on this phone") +
-                        "). Off: both use 4 threads anywhere, as before. Applies at the next dictation."),
+                        "). An experiment, off by default: both use 4 threads anywhere, as before. The test logs time speech and cleanup " +
+                        "alone and at the same time, so on and off can be compared. Applies at the next dictation."),
                     ui.hint("Speech encoder runs on (benchmark, for testing):"),
                     RadioGroup(context).apply {
                         val eps = listOf(

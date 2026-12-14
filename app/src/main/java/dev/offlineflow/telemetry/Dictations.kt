@@ -8,6 +8,9 @@ import dev.offlineflow.model.ModelManager
 
 /** Turns a finished dictation into [DictationFacts] and queues its event. Cheap; returns at once. */
 object Dictations {
+    /** Testing diagnostics are compiled in and switched on: worth measuring extra things for the report. */
+    fun wanted(c: Context): Boolean = Telemetry.available && dev.offlineflow.Prefs.sendTestLogs(c)
+
     /** The core split and what each engine actually got (counts and core ids only). */
     fun cores(t: Timing): Map<String, Any> {
         val m = linkedMapOf<String, Any>()
@@ -49,7 +52,9 @@ object Dictations {
                 dictationLine = line, cleanupLine = t.cleanLine,
                 raw = raw, final = final,
                 speechSplit = t.speechSplit, speechWarm = t.speechWarm, cleanLive = t.cleanLive, cleanVocab = t.cleanVocab,
-                stages = LinkedHashMap(t.stages), edges = t.edges?.toMap(), cores = cores(t),
+                stages = LinkedHashMap(t.stages), recorderDrainMs = t.recorderDrainMs,
+                edges = t.edges?.toMap(), cores = cores(t),
+                overlap = dev.offlineflow.llm.EngineOverlap.take(), speechQueue = t.speechQueue,
                 recordingsOn = dev.offlineflow.Prefs.keepRecordings(c),
             ))
             id

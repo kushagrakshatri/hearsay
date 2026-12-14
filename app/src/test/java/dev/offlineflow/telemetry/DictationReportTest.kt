@@ -134,11 +134,15 @@ class DictationReportTest {
             edges = mapOf("clipped_end" to true),
             cores = mapOf("speech_cores" to "7,6", "cleanup_pinned" to true),
             speechSplit = dev.offlineflow.asr.SpeechSplit(10, 200, 30, 5000, 1000),
-            recordingsOn = true,
+            recordingsOn = true, recorderDrainMs = 12,
+            speechQueue = mapOf("max_backlog_ms" to 4000L, "tail_skipped_ms" to 40L),
+            overlap = mapOf("speech_alone_n" to 3),
         )
         val e = DictationReport.fields(f)
-        assertEquals(mapOf("up_to_audio_flushed_ms" to 12L, "up_to_speech_done_ms" to 610L, "up_to_cleanup_done_ms" to 1400L,
-            "up_to_inserted_ms" to 1420L), e.contexts["stages"])
+        assertEquals(mapOf("recorder_drain_ms" to 12L, "up_to_audio_flushed_ms" to 12L, "up_to_speech_done_ms" to 610L,
+            "up_to_cleanup_done_ms" to 1400L, "up_to_inserted_ms" to 1420L, "insert_confirmed" to false), e.contexts["stages"])
+        assertEquals(40L, e.contexts["speech_queue"]?.get("tail_skipped_ms"))
+        assertEquals(3, e.contexts["overlap"]?.get("speech_alone_n"))
         assertEquals(true, e.contexts["audio_edges"]?.get("clipped_end"))
         assertEquals("7,6", e.contexts["cores"]?.get("speech_cores"))
         assertEquals(200.0, e.contexts["cores"]?.get("encoder_ms_per_audio_s"))

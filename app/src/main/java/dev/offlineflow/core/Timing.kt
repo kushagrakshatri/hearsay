@@ -62,6 +62,10 @@ class Timing {
     var cleanPinned: Boolean? = null
     /** Press/release clipping: loudness of the recording's first and last 300 ms against its speech (audio.EdgeEnergy). */
     var edges: dev.offlineflow.audio.EdgeEnergy.Edges? = null
+    /** Live speech falling behind: max backlog / queue wait while talking, backlog at release, tail ms (+ tail_skipped_ms). */
+    var speechQueue: Map<String, Long>? = null
+    /** Mic release to Recorder.stop() returning: worker join, mic teardown, final VAD work (not in total_ms). */
+    var recorderDrainMs = -1L
 
     /** The numbers, for a kept recording's metadata (recordings/Recordings): ms and counts only. */
     fun toMap(totalMs: Long): Map<String, Any?> = linkedMapOf(
@@ -70,7 +74,7 @@ class Timing {
         "live_audio_ms" to liveAudioMs, "live_wait_ms" to liveWait, "live_pieces" to livePauses,
         "cleanup_wait_ms" to llmWait, "cleanup_load_ms" to llmLoad, "first_use_prompt_ms" to prompt, "cleanup_ms" to llm,
         "clean_pieces" to cleanPieces, "clean_pieces_done_live" to cleanReused,
-        "stages" to LinkedHashMap(stages),
+        "stages" to LinkedHashMap(stages), "recorder_drain_ms" to recorderDrainMs, "speech_queue" to speechQueue,
         "encoder_ms" to speechSplit?.encoderMs, "encoder_audio_ms" to speechSplit?.audioMs,
     )
 

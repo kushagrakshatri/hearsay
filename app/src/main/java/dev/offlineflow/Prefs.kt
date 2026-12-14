@@ -117,10 +117,10 @@ object Prefs {
     }
 
     /**
-     * Testing (test-102): speech and cleanup each on their own big cores (llm/CpuCores). On by default; off = the old
-     * 4 threads each, unpinned. Applies when the models load next.
+     * Testing (test-102): speech and cleanup each on their own big cores (llm/CpuCores), an A/B measured in the test
+     * logs (cores, overlap). Off by default = the old 4 threads each, unpinned. Applies when the models load next.
      */
-    fun splitCores(c: Context): Boolean = p(c).getBoolean("split_cores", true)
+    fun splitCores(c: Context): Boolean = p(c).getBoolean("split_cores", false)
     fun setSplitCores(c: Context, on: Boolean) = p(c).edit().putBoolean("split_cores", on).apply().also { applyEngines(c) }
 
     /** Testing benchmark hook: the Parakeet encoder's execution provider (NativeParakeet.EP_*); CPU by default. */
