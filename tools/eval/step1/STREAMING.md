@@ -73,3 +73,41 @@ allowed; check attribution terms before a public build). (c) One ONNX per chunk 
 **Next step proposal:** desktop twin first (tools/parakeet_desktop style): run the sherpa 560 ms int8 export through
 a C++ streaming loop on the labeled clips from test-102, report WER vs Parakeet v2 and ms per hop on the eval box,
 then port to the runner behind a Settings → Testing switch.
+
+## test-104: built behind Settings → Testing → Speech engine (Dec 14, 2026)
+
+Branch `step1/streaming-nemotron` off 08a667d (test-102). Route taken: **sherpa-onnx's own `OnlineRecognizer`** from
+the AAR we already ship (2.0.1; Nemotron streaming support landed in 1.12.40), not our runner. It detects the NeMo
+cache-aware export from its metadata and keeps the encoder caches and the RNN-T decoder state in each `OnlineStream`,
+so the port to `parakeet_core.cc` above is not needed for the experiment.
+
+- `core/StreamFeed`: the recorder hands every 100 ms read to `feed` (new `Recorder.onAudio`; no PauseCutter pieces).
+  Reads are framed into hops of exactly one chunk (560 or 160 ms) and decoded on the speech thread as they fill. At
+  release `finish` sends the partial hop, waits for queued hops, appends `chunk + 300 ms` of silence, marks input
+  finished, runs what is ready and returns the whole text. One text to cleanup (`pieces` null, whole pass).
+- `asr/NemotronStreaming`: greedy RNN-T, endpointing off (one dictation = one utterance), threads = speech cores when
+  the core split is on, else the default 2–4; not pinned (sherpa's pool can't be pinned from Kotlin).
+- Models: `csukuangfj2/sherpa-onnx-nemotron-speech-streaming-en-0.6b-{560,160}ms-int8-2026-04-25`, pinned to commits
+  52056fd… (560) and 237e551… (160); 662 MB each (encoder 652.9 MB + decoder 7.3 + joiner 1.7 + tokens). Hashes checked
+  against a sandbox download of the 560 ms files.
+- Parakeet stays the fallback: a failed stream redoes the whole recording on Parakeet, as a failed live piece did.
+
+### Sandbox CPU bench (rough estimate, not the phone)
+
+aarch64 sandbox, **2 threads**, sherpa-onnx 2.0.1 Python, 36 Kokoro TTS clips from work/synth (augmented with noise,
+reverb, codecs; mean 2.6 s, 93 s total, 250 words), trailing silence cut to 60 ms after the last word to mimic a
+release right after speaking. Script `work/stream_bench/bench.py` (not in git).
+
+| | Nemotron streaming 560 ms int8 | Parakeet TDT v2 int8 (offline, whole clip) |
+|---|---|---|
+| WER (lowercase, no punctuation) | **0.8 %** (2 / 250) | 2.0 % (5 / 250) |
+| compute per 560 ms chunk | p50 109 ms, p90 124 ms, max 232 ms (142 chunks) | — |
+| real-time factor | 0.175 (streamed, incl. flush chunks) | 0.077 |
+| at release | flush p50 204 ms, max 396 ms (pad 860 ms = 1–2 chunks) | whole clip p50 178 ms (clips are 2.6 s; grows with length) |
+| own punctuation / caps in output | 36 / 36 clips | — |
+
+Tail padding at release (12 clips, same audio): pad 0 → 9.0 % WER (last words lost), 300 ms → 6.0 %, 560 ms → 3.7 %,
+**chunk + 300 ms (860) → 0 %**; so the app pads `chunk + 300 ms`. Too few words to rank the two models (TTS, short
+clips, ±1–2 errors decide it); it says the export runs, keeps state, flushes correctly and keeps up at ~0.2 × real time on
+2 desktop-class cores. The phone's big cores are slower; the test logs' `streaming.rtf` and `hop_compute_p50_ms` are the
+real numbers.

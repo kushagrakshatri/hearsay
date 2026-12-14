@@ -116,3 +116,40 @@ waiting") and the last error in plain words; "Back up now" re-queues at once.
 - WorkManager's startup initializer is removed from the manifest; WorkManager starts on demand, and at app start only
   if backup was ever turned on (`HearsayApp` → `DriveBackend.init`, a few ms on cold start for those users only).
 - Not measured on a phone yet (no device here). Watch `stages.up_to_inserted_ms` with backup on vs off; expected equal.
+
+# test-104: streaming speech (Nemotron, beta) behind a switch
+
+Branch `step1/streaming-nemotron`, started off 08a667d (test-102) and rebased onto a95e4d0 (test-103, Drive backup),
+so test-104 keeps recordings and Drive backup. Design and sandbox bench: STREAMING.md, "test-104".
+
+## Latency check vs test-102 (standing rule)
+
+| part | test-102 | test-104, Speech engine = Parakeet (default) | test-104, Streaming |
+|---|---|---|---|
+| recorder | VAD pieces to `LiveSpeech.add` | same; `onAudio` is null, no extra work per read | every read to `StreamFeed.feed` (array copy), no pieces |
+| speech while talking | Parakeet per piece | same code | one Nemotron chunk per 560 ms hop on the speech thread |
+| at release | wait for the piece in flight + the tail on Parakeet | same | partial hop + queued hops + 860 ms pad (1–2 chunks) |
+| cleanup | pieces / open tail / whole pass | same | whole pass over one text (no clean-ahead) |
+| download | Parakeet | same; retry (3 tries, 2 s / 6 s apart) only acts when a download fails | +662 MB |
+
+With the switch on Parakeet (the default, and the only choice in public builds: `ModelManager.streaming` is null without
+telemetry), the release → text path is test-102's code: the only changes on it are a null check in the recorder, a
+`streaming` check in each surface, and `pieces` becoming nullable (always non-null there). Expected: identical
+`up_to_inserted_ms`.
+
+Streaming, expected: speech at release ≈ flush_ms (sandbox p50 204 ms on 2 threads, ~1–2 chunks of phone compute)
+against test-101/102's ~600–800 ms p50; but cleanup loses clean-ahead (one whole pass at release), so long dictations
+may be slower end to end until live cleanup is rebuilt for one growing text. Read in Sentry by `speech_mode`:
+`stages.up_to_speech_done_ms`, `stages.up_to_inserted_ms`, `streaming.flush_ms`, `streaming.rtf`,
+`streaming.hop_compute_p50_ms` / `_max_ms`, `streaming.max_backlog_ms` (> a chunk or two means the phone can't keep up),
+`streaming.backlog_at_release_ms`, `overlap.speech_concurrent_*`.
+
+Memory: streaming loads Nemotron (~0.7 GB) and the surfaces still preload Parakeet as the fallback, so both can be in
+memory (~1.4 GB of speech models); fine on a 12 GB phone, worth watching for low-memory kills.
+
+## Tests added
+
+- `app/src/test/.../core/StreamFeedTest.kt`: hop framing (560 / 160 ms, partial hop at release), decoder state carried
+  across hops (no sample dropped or re-read), tail flush, compute / RTF / backlog stats, backlog under a busy speech
+  thread, decoder failure → null (Parakeet redo), cancel frees the decoder.
+- `DictationReportTest.streamingIsTaggedAndItsNumbersGoInTheirOwnContext`: tags and context, no new text fields.
