@@ -68,7 +68,8 @@ class StreamFeedTest {
         assertEquals(1, d.finished)
         assertTrue(d.closed)
         // Every hop was accepted on the speech thread.
-        assertTrue(d.thread.all { it == "speech" })
+        // (Coroutine debug mode, on with -ea, appends " @coroutine#N" to the name.)
+        assertTrue(d.thread.all { it.startsWith("speech") })
         assertEquals(4, r.stats["hops"])
         assertEquals(2000L, r.stats["audio_ms"])
         assertEquals(320L, r.stats["partial_hop_ms"])
