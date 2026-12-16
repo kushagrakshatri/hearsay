@@ -393,8 +393,17 @@ class BubbleService : AccessibilityService() {
 
     /** Loads the speech model and the cleanup model with [style]'s prompt, if they aren't already. */
     private fun preload(style: Style) {
-        if (models.isReady(models.selected) && !CloudClient.speechOn(this)) scope.launch(Brain.asr) {
-            runCatching { Brain.engine(models) }.onFailure { Log.e(TAG, "speech warm-up failed", it) }
+        if (!CloudClient.speechOn(this)) {
+            val streamModel = models.streaming?.takeIf { models.isReady(it) }
+            if (streamModel != null) {
+                scope.launch(Brain.asr) {
+                    runCatching { Brain.streamEngine(models, streamModel) }.onFailure { Log.e(TAG, "streaming warm-up failed", it) }
+                }
+            } else if (models.isReady(models.selected)) {
+                scope.launch(Brain.asr) {
+                    runCatching { Brain.engine(models) }.onFailure { Log.e(TAG, "speech warm-up failed", it) }
+                }
+            }
         }
         if (!CloudText.on(this) && style != Style.VERBATIM) scope.launch(Brain.llm) {
             runCatching { (Brain.cleaner(models, dev.offlineflow.cleanup.Dictionary.load(this@BubbleService)) as? LlmCleaner)?.apply { openTailOn = dev.offlineflow.Prefs.openTailCleanup(this@BubbleService) }?.warm(style) }

@@ -42,6 +42,8 @@ class StreamFeed(
     val hopMs: Int,
     val sampleRate: Int = 16_000,
     private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
+    /** Optional speech-thread callback invoked whenever the live transcript grows after a chunk decode. */
+    private val onPartial: ((String) -> Unit)? = null,
 ) {
     /** The finished transcript and its numbers. */
     class Result(val text: String, val stats: Map<String, Any>)
@@ -59,6 +61,7 @@ class StreamFeed(
     @Volatile private var finished = false
     private val chunkMs = ArrayList<Long>()
     private var decoder: StreamDecoder? = null
+    private var lastPartial = ""
     private val consumer: Job
 
     /** Hops handed over so far (for tests and telemetry). */
@@ -75,6 +78,13 @@ class StreamFeed(
                     val ran = d.decodeReady()
                     synchronized(chunkMs) { ran.forEach { chunkMs += it } }
                     doneSamples.addAndGet(hop.size.toLong())
+                    if (ran.isNotEmpty() && onPartial != null && !finished) {
+                        val text = d.text().trim()
+                        if (text.isNotEmpty() && text != lastPartial) {
+                            lastPartial = text
+                            runCatching { onPartial.invoke(text) }
+                        }
+                    }
                 } catch (t: Throwable) {
                     failure = t
                 }

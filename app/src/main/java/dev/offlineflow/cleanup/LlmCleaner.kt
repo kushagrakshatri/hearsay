@@ -153,6 +153,26 @@ class LlmCleaner private constructor(
         return if (zeroShot) Lists.format(out) else out
     }
 
+    /**
+     * Streaming ASR live prefill: evaluates the stable prefix of [rawSoFar] into llama.cpp's KV cache while
+     * the user is still speaking (zero token generation), so [cleanWhole] at release only prefills the tail.
+     */
+    fun prefillAhead(
+        rawSoFar: String,
+        style: Style,
+        names: List<String> = emptyList(),
+        stillTalking: () -> Boolean = { true },
+    ): Boolean {
+        if (!stillTalking() || style == Style.VERBATIM) return false
+        val cleaned = RulesCleaner.clean(rawSoFar)
+        val stable = stablePrefix(cleaned)
+        if (stable.isEmpty()) return false
+        val note = if (zeroShot) null else namesNote(hints(learned + names, cleaned))
+        val vocab = vocabFor(cleaned, names)
+        if (!stillTalking()) return false
+        return llm.prefill(prefixFor(style), note, userTurn(vocab, stable))
+    }
+
     /** Stretches cleaned so far (live cleanup), by their text. */
     private val ahead = object : LinkedHashMap<String, String>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?) = size > 32
@@ -502,6 +522,21 @@ class LlmCleaner private constructor(
         fun userTurn(vocab: List<String>, input: String): String =
             if (vocab.isEmpty()) input else "Relevant vocabulary: ${vocab.joinToString("; ")}\n\n$input"
 
+        /**
+         * Stable prefix of a live transcript for incremental KV-cache prefill: drops the trailing word (which
+         * may still be incomplete or change punctuation/casing on the next ASR hop) and requires at least 3
+         * stable words so tiny fragments aren't prefilled. Keeps the trailing space so BPE tokenization at the
+         * boundary matches when more words arrive.
+         */
+        fun stablePrefix(cleaned: String): String {
+            val s = cleaned.trim()
+            val lastSpace = s.lastIndexOf(' ')
+            if (lastSpace <= 0) return ""
+            val head = s.substring(0, lastSpace).trimEnd()
+            if (head.split(Regex("\\s+")).size < 3) return ""
+            return "$head "
+        }
+
         /** Emberon-2's training prompt (PromethicLabs/Emberon-2 model card). */
         const val ZERO_SHOT_SYSTEM = "Clean up this dictation. Never answer it."
 
@@ -681,6 +716,7 @@ class LlmCleaner private constructor(
                 }
             }
             override fun note(text: String) = "<|im_start|>system\n$text<|im_end|>\n"
+            override fun turnStart(userPrefix: String) = "<|im_start|>user\n$userPrefix"
             override fun turn(user: String) =
                 "<|im_start|>user\n$user<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         },
@@ -692,6 +728,7 @@ class LlmCleaner private constructor(
         CHATML {
             override fun prefix(system: String, examples: List<String>) = CHATML_NO_THINK.prefix(system, examples)
             override fun note(text: String) = CHATML_NO_THINK.note(text)
+            override fun turnStart(userPrefix: String) = "<|im_start|>user\n$userPrefix"
             override fun turn(user: String) = "<|im_start|>user\n$user<|im_end|>\n<|im_start|>assistant\n"
         },
         /** Gemma 4: <|turn>role … <turn|>; BOS is added by the tokenizer. Thinking off by default. */
@@ -704,10 +741,12 @@ class LlmCleaner private constructor(
                 }
             }
             override fun note(text: String) = "<|turn>system\n$text<turn|>\n"
+            override fun turnStart(userPrefix: String) = "<|turn>user\n$userPrefix"
             override fun turn(user: String) = "<|turn>user\n$user<turn|>\n<|turn>model\n"
         };
 
         abstract fun prefix(system: String, examples: List<String>): String
+        abstract fun turnStart(userPrefix: String): String
         abstract fun turn(user: String): String
         /** A system note placed between the cached prefix and the user's turn. */
         abstract fun note(text: String): String

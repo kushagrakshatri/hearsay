@@ -22,6 +22,14 @@ interface TextEngine : AutoCloseable {
     fun complete(handle: Int, note: String?, user: String, maxTokens: Int): String
 
     /**
+     * Incrementally prefills [userPrefix] (after prepared prompt [handle] and optional [note]) into the
+     * model's KV cache while the user is still talking, without generating any output tokens. A following
+     * [complete] whose full user turn extends [userPrefix] skips re-reading those tokens. No-op where
+     * unsupported. Returns true when tokens were cached.
+     */
+    fun prefill(handle: Int, note: String?, userPrefix: String): Boolean = false
+
+    /**
      * Makes prepared prompt [handle] ready now, for engines that keep only some prompts ready
      * (LiteRT-LM keeps one); a no-op elsewhere. Blocking; call off the main thread.
      */

@@ -29,6 +29,20 @@ class LlamaEngine private constructor(private var handle: Long) : AutoCloseable 
     }
 
     /**
+     * Incrementally prefills [partialSuffix] after cached prefix [prefixId] into sequence 0's KV cache
+     * while the user is still speaking (zero decoding). A subsequent [complete] whose suffix starts with
+     * the same tokens reuses this KV state and only decodes the new tail tokens.
+     * Returns the number of suffix tokens currently cached, or -1 on error / skip.
+     */
+    fun prefill(prefixId: Int, partialSuffix: String): Int {
+        check(handle != 0L) { "LlamaEngine is closed" }
+        if (partialSuffix.isEmpty()) return 0
+        return EngineOverlap.run(EngineOverlap.Engine.CLEANUP, record = false) {
+            nativePrefill(handle, prefixId, partialSuffix)
+        }
+    }
+
+    /**
      * Greedy completion after restoring cached prefix [prefixId]. Blocking; off the main thread.
      * [speculative]: prompt-lookup drafts from the suffix and prefix (same output, fewer decode
      * passes); falls back to plain decoding on any error.
@@ -81,6 +95,7 @@ class LlamaEngine private constructor(private var handle: Long) : AutoCloseable 
     }
 
     private external fun nativeAddPrefix(handle: Long, prefix: String, cache: String): Int
+    private external fun nativePrefill(handle: Long, prefix: Int, partialSuffix: String): Int
     private external fun nativeComplete(handle: Long, prefix: Int, suffix: String, maxTokens: Int, speculative: Boolean): String
     private external fun nativeFree(handle: Long)
     private external fun nativeLastRun(handle: Long): IntArray

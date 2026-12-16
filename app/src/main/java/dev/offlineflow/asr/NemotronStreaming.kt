@@ -25,17 +25,36 @@ class NemotronStreaming private constructor(
     private val recognizer: OnlineRecognizer,
     val chunkMs: Int,
     val threads: Int,
+    private val hotwordsEncoder: BpeHotwords,
+    private val beamHotwords: Boolean,
 ) : AutoCloseable {
 
     /** For the "Last dictation" line and the test logs. */
     val label: String get() = "nemotron streaming $chunkMs ms"
-    val setup: SpeechSetup get() = SpeechSetup(threads, emptyList(), false, "cpu (sherpa streaming)")
+    val setup: SpeechSetup get() = SpeechSetup(
+        threads, emptyList(), false,
+        if (beamHotwords) "cpu (sherpa streaming + hotwords)" else "cpu (sherpa streaming)",
+    )
 
     /** Elapsed ms when a stream last ran; 0 = never. */
     @Volatile private var lastRunEnd = 0L
 
-    /** A new stream for one dictation. Speech thread only (as are all its calls). */
-    fun begin(): StreamDecoder = Session(recognizer.createStream())
+    /**
+     * A new stream for one dictation, optionally biased toward [hotwords] (dictionary + on-screen names).
+     * Speech thread only (as are all its calls).
+     */
+    fun begin(hotwords: List<String> = emptyList()): StreamDecoder {
+        val hw = if (beamHotwords && hotwords.isNotEmpty()) hotwordsEncoder.format(hotwords) else ""
+        val stream = if (hw.isNotEmpty()) {
+            runCatching { recognizer.createStream(hw) }.getOrElse {
+                Log.w(TAG, "per-stream hotwords failed; using plain stream", it)
+                recognizer.createStream()
+            }
+        } else {
+            recognizer.createStream()
+        }
+        return Session(stream)
+    }
 
     /** Runs a short silent clip through a throwaway stream when idle, so the first real chunk doesn't run cold. */
     fun warmUp(): Long {
@@ -92,26 +111,38 @@ class NemotronStreaming private constructor(
             fun path(name: String) = File(dir, name).also { require(it.exists()) { "Model file missing: ${it.name}" } }.absolutePath
             val cores = dev.offlineflow.llm.CpuCores.current()?.speech
             val threads = cores?.size?.takeIf { it > 0 } ?: dev.offlineflow.llm.CpuCores.defaultThreads()
-            val config = OnlineRecognizerConfig(
+            val tokensFile = File(dir, "tokens.txt").also { require(it.exists()) { "Model file missing: ${it.name}" } }
+            val hotwordsEncoder = BpeHotwords.fromTokensFile(tokensFile)
+            val modelConfig = OnlineModelConfig(
+                transducer = OnlineTransducerModelConfig(
+                    encoder = path("encoder.int8.onnx"),
+                    decoder = path("decoder.int8.onnx"),
+                    joiner = path("joiner.int8.onnx"),
+                ),
+                tokens = tokensFile.absolutePath,
+                numThreads = threads,
+            )
+            fun makeConfig(beam: Boolean) = OnlineRecognizerConfig(
                 // Feature size and normalisation come from the model's metadata; sherpa overrides what is set here.
                 featConfig = FeatureConfig(sampleRate = SAMPLE_RATE),
-                modelConfig = OnlineModelConfig(
-                    transducer = OnlineTransducerModelConfig(
-                        encoder = path("encoder.int8.onnx"),
-                        decoder = path("decoder.int8.onnx"),
-                        joiner = path("joiner.int8.onnx"),
-                    ),
-                    tokens = path("tokens.txt"),
-                    numThreads = threads,
-                ),
+                modelConfig = modelConfig,
                 // One dictation is one utterance: no endpointing (it would reset the stream mid-dictation).
                 enableEndpoint = false,
-                decodingMethod = "greedy_search",
+                decodingMethod = if (beam) "modified_beam_search" else "greedy_search",
+                maxActivePaths = if (beam) 4 else 1,
+                hotwordsScore = BpeHotwords.DEFAULT_SCORE,
             )
             val t0 = android.os.SystemClock.elapsedRealtime()
-            val rec = OnlineRecognizer(assetManager = null, config = config)
-            Log.i(TAG, "loaded $chunkMs ms export on $threads threads in ${android.os.SystemClock.elapsedRealtime() - t0} ms")
-            return NemotronStreaming(rec, chunkMs, threads)
+            var beam = true
+            val rec = try {
+                OnlineRecognizer(assetManager = null, config = makeConfig(beam = true))
+            } catch (t: Throwable) {
+                Log.w(TAG, "modified_beam_search init failed; falling back to greedy_search", t)
+                beam = false
+                OnlineRecognizer(assetManager = null, config = makeConfig(beam = false))
+            }
+            Log.i(TAG, "loaded $chunkMs ms export on $threads threads (beam=$beam) in ${android.os.SystemClock.elapsedRealtime() - t0} ms")
+            return NemotronStreaming(rec, chunkMs, threads, hotwordsEncoder, beam)
         }
     }
 }

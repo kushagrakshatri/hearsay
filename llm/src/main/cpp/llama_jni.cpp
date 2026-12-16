@@ -59,6 +59,9 @@ struct Llm {
     bool pin_on = false;
     cpu_set_t pin;
     std::atomic<int> pin_ok{-1};
+    // Incremental KV-cache prefill state: sequence 0 holds prefixes[live_prefix] + live_tokens.
+    int live_prefix = -1;
+    std::vector<llama_token> live_tokens;
 };
 
 // Pins the calling thread to l.pin for one native call and puts its old affinity back after.
@@ -224,6 +227,8 @@ Java_dev_offlineflow_llm_LlamaEngine_nativeAddPrefix(JNIEnv *env, jobject, jlong
     auto *l = reinterpret_cast<Llm *>(handle);
     if (!l) return -1;
     ScopedPin pin(*l);
+    l->live_prefix = -1;
+    l->live_tokens.clear();
     llama_memory_seq_rm(llama_get_memory(l->ctx), 0, -1, -1);
     auto toks = tokenize(l->vocab, jstr(env, jprefix), true);
     if (toks.empty() || (int) toks.size() >= l->n_ctx - 256) {
@@ -249,6 +254,38 @@ Java_dev_offlineflow_llm_LlamaEngine_nativeAddPrefix(JNIEnv *env, jobject, jlong
     return (jint) (l->prefixes.size() - 1);
 }
 
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_offlineflow_llm_LlamaEngine_nativePrefill(JNIEnv *env, jobject, jlong handle,
+                                                    jint prefix, jstring jpartial) {
+    auto *l = reinterpret_cast<Llm *>(handle);
+    if (!l || prefix < 0 || prefix >= (jint) l->prefixes.size()) return -1;
+    ScopedPin pin(*l);
+    const auto &pre = l->prefixes[prefix];
+    auto toks = tokenize(l->vocab, jstr(env, jpartial), false);
+    if (toks.empty() || pre.n_tokens + (int) toks.size() >= l->n_ctx - 32) return -1;
+
+    if (l->live_prefix == prefix && !l->live_tokens.empty() &&
+        toks.size() >= l->live_tokens.size() &&
+        std::equal(l->live_tokens.begin(), l->live_tokens.end(), toks.begin())) {
+        if (toks.size() == l->live_tokens.size()) return (jint) l->live_tokens.size();
+        std::vector<llama_token> delta(toks.begin() + l->live_tokens.size(), toks.end());
+        if (!decode_all(*l, delta)) {
+            l->live_prefix = -1;
+            l->live_tokens.clear();
+            return -1;
+        }
+        l->live_tokens = std::move(toks);
+        return (jint) l->live_tokens.size();
+    }
+
+    l->live_prefix = -1;
+    l->live_tokens.clear();
+    if (!restore_prefix(*l, pre) || !decode_all(*l, toks)) return -1;
+    l->live_prefix = prefix;
+    l->live_tokens = std::move(toks);
+    return (jint) l->live_tokens.size();
+}
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_dev_offlineflow_llm_LlamaEngine_nativeComplete(JNIEnv *env, jobject, jlong handle,
                                                      jint prefix, jstring jsuffix, jint max_tokens, jboolean jspec) {
@@ -256,14 +293,40 @@ Java_dev_offlineflow_llm_LlamaEngine_nativeComplete(JNIEnv *env, jobject, jlong 
     if (!l || prefix < 0 || prefix >= (jint) l->prefixes.size()) return env->NewStringUTF("");
     ScopedPin pin(*l);
     const auto &pre = l->prefixes[prefix];
-    if (!restore_prefix(*l, pre)) { LOGE("restore failed"); return env->NewStringUTF(""); }
 
     auto toks = tokenize(l->vocab, jstr(env, jsuffix), false);
     int pos = pre.n_tokens + (int) toks.size();
-    auto tp = std::chrono::steady_clock::now();
-    if (toks.empty() || pos >= l->n_ctx - 8 || !decode_all(*l, toks)) {
+    if (toks.empty() || pos >= l->n_ctx - 8) {
+        l->live_prefix = -1;
+        l->live_tokens.clear();
         LOGE("prompt decode failed (pos=%d)", pos);
         return env->NewStringUTF("");
+    }
+
+    auto tp = std::chrono::steady_clock::now();
+    int new_prompt_tokens = (int) toks.size();
+    bool reused_live = l->live_prefix == prefix && !l->live_tokens.empty() &&
+                       toks.size() >= l->live_tokens.size() &&
+                       std::equal(l->live_tokens.begin(), l->live_tokens.end(), toks.begin());
+    size_t reused_n = reused_live ? l->live_tokens.size() : 0;
+    // Generation will advance sequence 0 past the prompt, so clear live prefill state now.
+    l->live_prefix = -1;
+    l->live_tokens.clear();
+
+    if (reused_live) {
+        std::vector<llama_token> delta(toks.begin() + reused_n, toks.end());
+        new_prompt_tokens = (int) delta.size();
+        if (!delta.empty() && !decode_all(*l, delta)) {
+            LOGE("incremental prompt decode failed (reused=%zu, delta=%zu)", reused_n, delta.size());
+            return env->NewStringUTF("");
+        }
+        LOGI("live prefill hit: reused %zu/%zu suffix tokens", reused_n, toks.size());
+    } else {
+        if (!restore_prefix(*l, pre)) { LOGE("restore failed"); return env->NewStringUTF(""); }
+        if (!decode_all(*l, toks)) {
+            LOGE("prompt decode failed (pos=%d)", pos);
+            return env->NewStringUTF("");
+        }
     }
 
     const int prompt_ms = (int) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tp).count();
@@ -284,7 +347,7 @@ Java_dev_offlineflow_llm_LlamaEngine_nativeComplete(JNIEnv *env, jobject, jlong 
     auto record = [&](int m, int drafted, int accepted) {
         int ms = (int) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
         l->last[0] = m; l->last[1] = tokens; l->last[2] = drafted; l->last[3] = accepted; l->last[4] = ms;
-        l->last[5] = (int) toks.size(); l->last[6] = prompt_ms;
+        l->last[5] = new_prompt_tokens; l->last[6] = prompt_ms;
     };
     if (spec) {
         hearsay_spec::Stats st;

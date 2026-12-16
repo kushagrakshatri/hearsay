@@ -345,8 +345,17 @@ class OfflineFlowIME : InputMethodService() {
     private fun cleanerForSelected(dictionary: Dictionary = Dictionary.load(this)): Cleaner = Brain.cleaner(models, dictionary)
 
     private fun warmUp() {
-        if (models.isReady(models.selected) && !CloudClient.speechOn(this)) scope.launch(asrDispatcher) {
-            runCatching { engineForSelected() }.onFailure { Log.e(TAG, "speech model load failed", it) }
+        if (!CloudClient.speechOn(this)) {
+            val streamModel = models.streaming?.takeIf { models.isReady(it) }
+            if (streamModel != null) {
+                scope.launch(asrDispatcher) {
+                    runCatching { Brain.streamEngine(models, streamModel) }.onFailure { Log.e(TAG, "streaming model load failed", it) }
+                }
+            } else if (models.isReady(models.selected)) {
+                scope.launch(asrDispatcher) {
+                    runCatching { engineForSelected() }.onFailure { Log.e(TAG, "speech model load failed", it) }
+                }
+            }
         }
         warmStyle()
     }

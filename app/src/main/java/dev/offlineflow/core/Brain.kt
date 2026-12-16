@@ -205,15 +205,38 @@ object Brain {
         dev.offlineflow.llm.EngineOverlap.reset()
         synchronized(this) { currentFeed?.cancel(); currentFeed = null }
         if (CloudClient.speechOn(ctx) || !models.isReady(models.selected)) return null
-        // test-104: streaming picked and downloaded. No pieces and no live cleanup: one text at release, one cleanup pass.
-        // Parakeet stays the fallback for a failed stream (the whole recording, as before).
+        // test-104 + step2: streaming picked and downloaded. One text at release, one cleanup pass, with
+        // incremental KV-cache prefill while talking (zero decoding) and per-stream hotword biasing.
+        // Parakeet stays the lazy fallback for a failed stream (the whole recording, as before).
         models.streaming?.takeIf { models.isReady(it) }?.let { m ->
+            val screen = java.util.concurrent.atomic.AtomicReference<List<String>>(emptyList())
+            names?.let { d -> scope.launch { screen.set(runCatching { d.await() }.getOrDefault(emptyList())) } }
+            val pendingPartial = java.util.concurrent.atomic.AtomicReference<String?>(null)
+            var self: LiveSpeech? = null
             scope.launch(asr) { runCatching { streamEngine(models, m).warmUp() }.onFailure { Log.w(TAG, "streaming warm-up failed", it) } }
-            val feed = StreamFeed(scope, asr, { streamEngine(models, m).begin() }, m.chunkMs)
+            val feed = StreamFeed(
+                scope = scope,
+                dispatcher = asr,
+                open = {
+                    val hotwords = Dictionary.load(ctx).spellings + screen.get()
+                    streamEngine(models, m).begin(hotwords)
+                },
+                hopMs = m.chunkMs,
+                onPartial = { soFar ->
+                    if (pendingPartial.getAndSet(soFar) == null) {
+                        scope.launch(llm) {
+                            while (self?.finishing != true) {
+                                val next = pendingPartial.getAndSet(null) ?: break
+                                prefillAhead(ctx, next, style, screen.get()) { self?.finishing != true }
+                            }
+                        }
+                    }
+                },
+            )
             synchronized(this) { currentFeed = feed }
             return LiveSpeech(scope, { engine(models).transcribe(it) }, stream = feed, streamInfo = {
                 Triple(streamer?.label, streamer?.setup, m.name)
-            })
+            }).also { self = it }
         }
         scope.launch(asr) { runCatching { engine(models).warmUp() }.onFailure { Log.w(TAG, "speech warm-up failed", it) } }
         var self: LiveSpeech? = null
@@ -247,6 +270,17 @@ object Brain {
             skipAhead("failed")
             Log.e(TAG, "live cleanup failed", it)
             Telemetry.problem("live cleanup piece failed", it, mapOf("backend" to c.backend))
+        }
+    }
+
+    /** Streaming live prefill: feeds settled transcript tokens into llama.cpp's KV cache while talking. [llm] thread. */
+    private fun prefillAhead(ctx: Context, soFar: String, style: Style, names: List<String>, stillTalking: () -> Boolean) {
+        if (!stillTalking()) return
+        val c = cleaner ?: return
+        if (style == Style.VERBATIM || CloudText.on(ctx)) return
+        val d = Dictionary.load(ctx)
+        runCatching { c.prefillAhead(d.apply(soFar), style, names, stillTalking) }.onFailure {
+            Log.w(TAG, "live KV prefill failed", it)
         }
     }
 
