@@ -305,6 +305,7 @@ class OfflineFlowIME : InputMethodService() {
         snapshotField()
         super.onFinishInputView(finishingInput)
         recorder?.stop(); recorder = null
+        live?.cancel(); live = null
         handsFree = false
         setMic(MicButton.State.IDLE)
         if (::wave.isInitialized) { wave.visibility = View.INVISIBLE; wave.clear(); status.visibility = View.VISIBLE }
@@ -354,7 +355,7 @@ class OfflineFlowIME : InputMethodService() {
     /** Loads the cleanup model and evaluates the current style's prompt ahead of use. */
     private fun warmStyle() {
         val s = style
-        if (CloudText.on(this)) return // cloud cleanup: keep the local LLM unloaded
+        if (CloudText.on(this) || Brain.isSinglePassSpeech(this, models)) return // cloud or single-pass audio: keep the separate local LLM unloaded
         scope.launch(llmDispatcher) {
             runCatching { (cleanerForSelected() as? LlmCleaner)?.apply { openTailOn = dev.offlineflow.Prefs.openTailCleanup(this@OfflineFlowIME) }?.warm(s) }
                 .onFailure { Log.e(TAG, "cleanup model load failed", it) }
@@ -433,6 +434,9 @@ class OfflineFlowIME : InputMethodService() {
         val timing = dev.offlineflow.core.Timing().apply { this.livePauses = livePauses; liveCuts = rec.cutCounts; audioMs = audio.size * 1000L / Recorder.SAMPLE_RATE
             this.upAt = upAt; recorderDrainMs = drainMs; stages["audio_flushed"] = drainMs }
         val cloudAsrModel = Prefs.cloudSpeechModel(this)
+        val singlePass = cloud == null && Brain.isSinglePassSpeech(this, models)
+        val preNames = if (singlePass) runCatching { namesNearCursor() }.getOrDefault(emptyList()) else emptyList()
+        val preStyle = style
         setMic(MicButton.State.BUSY)
         scope.launch {
           try {
@@ -447,6 +451,8 @@ class OfflineFlowIME : InputMethodService() {
                         dev.offlineflow.telemetry.Telemetry.problem("cloud transcription failed, using on-device", t)
                         Brain.onAsr(timing) { engineForSelected().transcribe(audio) }
                     }.also { if (timing.asr == 0L) timing.asr = SystemClock.elapsedRealtime() - t0 }
+                } else if (singlePass) {
+                    Brain.transcribe(this@OfflineFlowIME, models, audio, timing, live = liveNow, tail = tail, style = preStyle, names = preNames)
                 } else liveNow?.finish(tail, timing) ?: Brain.onAsr(timing) {
                     engineForSelected().transcribe(audio)
                 }
@@ -475,11 +481,11 @@ class OfflineFlowIME : InputMethodService() {
                 return@launch
             }
             val s = style
-            val useLlm = s != Style.VERBATIM && cleanupAvailable() && raw.isNotBlank()
-            if (useLlm) say("Polishing\u2026", R.drawable.ic_sparkle)
+            val useLlm = if (singlePass) s != Style.VERBATIM else (s != Style.VERBATIM && cleanupAvailable() && raw.isNotBlank())
+            if (!singlePass && useLlm) say("Polishing\u2026", R.drawable.ic_sparkle)
             val t1 = SystemClock.elapsedRealtime()
             val saved = Dictionary.load(this@OfflineFlowIME)
-            val names = namesNearCursor()
+            val names = if (singlePass) preNames else namesNearCursor()
             val screen = Dictionary.exact(names)
             fun fixWords(t: String) = screen.apply(saved.apply(t))
             val heard = fixWords(raw)
@@ -498,7 +504,9 @@ class OfflineFlowIME : InputMethodService() {
                     else -> fixWords(rulesFor(heard, s))
                 }
             }
-            val cleaned = if (s == Style.VERBATIM) RulesCleaner.verbatim(heard) else try {
+            val cleaned = if (singlePass) {
+                Brain.clean(ctx, models, raw, s, names, timing).text
+            } else if (s == Style.VERBATIM) RulesCleaner.verbatim(heard) else try {
                 if (CloudText.on(ctx)) try {
                     val began = SystemClock.elapsedRealtime()
                     withContext(Dispatchers.IO) {

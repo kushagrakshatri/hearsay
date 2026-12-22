@@ -3,9 +3,12 @@ package dev.offlineflow.core
 import android.content.Context
 import android.util.Log
 import dev.offlineflow.asr.Engines
+import dev.offlineflow.asr.Lfm3SpeechEngine
 import dev.offlineflow.asr.SpeechEngine
 import dev.offlineflow.cleanup.Cleaner
+import dev.offlineflow.cleanup.CleanupStatus
 import dev.offlineflow.cleanup.Dictionary
+import dev.offlineflow.cleanup.Lfm3AudioPrompt
 import dev.offlineflow.cleanup.LlmCleaner
 import dev.offlineflow.cleanup.RulesCleaner
 import dev.offlineflow.cleanup.SoundAlike
@@ -155,8 +158,13 @@ object Brain {
     /** Where the loaded cleanup model runs ("LiteRT-LM GPU", "llama.cpp CPU"), or null when none is loaded. */
     val cleanerBackend: String? get() = cleaner?.backend
 
-    /** The selected cleanup model is in memory (or none is selected, so there's nothing to load). */
-    fun cleanerLoaded(models: ModelManager) = models.selectedCleanup.let { it == null || (cleaner != null && cleanerModel == it) }
+    /** The selected cleanup model is in memory (or none is needed, e.g. single-pass LFM3-Audio). */
+    fun cleanerLoaded(models: ModelManager) =
+        models.selected.singlePassCleanup || models.selectedCleanup.let { it == null || (cleaner != null && cleanerModel == it) }
+
+    /** True when local speech uses a single-pass audio-to-clean-text model (LFM3-Audio-2B). */
+    fun isSinglePassSpeech(ctx: Context, models: ModelManager): Boolean =
+        !CloudClient.speechOn(ctx) && models.selected.singlePassCleanup && models.isReady(models.selected)
 
     suspend fun releaseLlm() = withContext(llm) {
         editor?.close(); editor = null; editorModel = null
@@ -164,17 +172,19 @@ object Brain {
     }
 
     suspend fun releaseAsr() = withContext(asr) {
+        // Not under a dictation that is still streaming (its stream lives in engine or streamer); freed at the next release.
+        if (synchronized(this@Brain) { currentFeed?.busy } == true) return@withContext
         engine?.close(); engine = null; engineModel = null
-        // Not under a dictation that is still streaming (its stream lives in this recognizer); freed at the next release.
-        if (synchronized(this@Brain) { currentFeed?.busy } != true) { streamer?.close(); streamer = null; streamerModel = null }
+        streamer?.close(); streamer = null; streamerModel = null
     }
 
     // ------------------------------------------------------------------ one-call helpers (floating mic)
 
-    /** Audio → raw text: cloud speech when the user turned it on (falling back to local), else local. */
+    /** Audio → text: cloud speech when turned on (falling back to local), single-pass LFM3-Audio, else local ASR. */
     suspend fun transcribe(
         ctx: Context, models: ModelManager, audio: FloatArray, t: Timing? = null,
         live: LiveSpeech? = null, tail: FloatArray = audio,
+        style: Style = Style.POLISHED, names: List<String> = emptyList(),
     ): String {
         t?.audioMs = audio.size * 1000L / dev.offlineflow.audio.Recorder.SAMPLE_RATE
         val cloud = CloudClient.from(ctx)?.takeIf { CloudClient.speechOn(ctx) }
@@ -188,6 +198,67 @@ object Brain {
                 Log.w(TAG, "cloud transcription failed, using on-device", t)
                 Telemetry.problem("cloud transcription failed, using on-device", t)
             }
+        }
+        if (models.selected.singlePassCleanup) {
+            val streamed = live?.takeIf { it.streaming }?.finish(tail, t)
+            if (streamed != null) {
+                val st = withContext(asr) { (engine as? Lfm3SpeechEngine)?.lastStreamRun }
+                t?.apply {
+                    speechEngine = Lfm3SpeechEngine.STREAMING_BACKEND
+                    ranLlm = true
+                    cleanModel = models.selected.shortName
+                    cleanBackend = Lfm3SpeechEngine.STREAMING_BACKEND
+                    st?.let { stats ->
+                        asr = stats.flushMs
+                        llm = stats.decodeMs
+                        val run = dev.offlineflow.llm.RunStats(
+                            engine = Lfm3SpeechEngine.STREAMING_BACKEND,
+                            speedup = "Streaming prefill (${stats.postReleaseMs} ms post-release)",
+                            ms = stats.postReleaseMs,
+                            tokens = stats.tokens,
+                            tokensPerSec = stats.tokensPerSec,
+                            promptMs = stats.flushMs,
+                            decodeMs = stats.decodeMs,
+                        )
+                        cleanRun = run
+                        cleanLine = CleanupStatus.line(models.selected.shortName, run)
+                        dev.offlineflow.Prefs.recordCleanup(ctx, cleanLine)
+                    }
+                }
+                return streamed
+            }
+            val saved = Dictionary.load(ctx)
+            val systemPrompt = Lfm3AudioPrompt.systemPrompt(style, saved.spellings, names)
+            val maxTokens = Lfm3AudioPrompt.maxTokensFor(audio.size)
+            var stats: dev.offlineflow.llm.AudioRunStats? = null
+            val raw = onAsr(t) {
+                val eng = engine(models) as Lfm3SpeechEngine
+                eng.transcribeClean(audio, systemPrompt, maxTokens).also { stats = eng.lastRun }
+            }
+            val cleaned = Lfm3AudioPrompt.postProcess(raw, style)
+            t?.apply {
+                speechEngine = Lfm3SpeechEngine.BACKEND
+                ranLlm = true
+                stats?.let { st ->
+                    asr = st.encodeAndPromptMs
+                    llm = st.decodeMs
+                    cleanModel = models.selected.shortName
+                    cleanBackend = Lfm3SpeechEngine.BACKEND
+                    val run = dev.offlineflow.llm.RunStats(
+                        engine = Lfm3SpeechEngine.BACKEND,
+                        speedup = "Single-pass audio-to-text",
+                        ms = st.totalMs,
+                        tokens = st.tokens,
+                        tokensPerSec = st.tokensPerSec,
+                        promptMs = st.encodeAndPromptMs,
+                        decodeMs = st.decodeMs,
+                    )
+                    cleanRun = run
+                    cleanLine = CleanupStatus.line(models.selected.shortName, run)
+                    dev.offlineflow.Prefs.recordCleanup(ctx, cleanLine)
+                }
+            }
+            return cleaned
         }
         live?.finish(tail, t)?.let { return it }
         return onAsr(t) { engine(models).transcribe(audio) }
@@ -205,6 +276,28 @@ object Brain {
         dev.offlineflow.llm.EngineOverlap.reset()
         synchronized(this) { currentFeed?.cancel(); currentFeed = null }
         if (CloudClient.speechOn(ctx) || !models.isReady(models.selected)) return null
+        // Single-pass audio-to-clean-text (LFM3-Audio-2B): stream 100 ms mic reads in 480 ms hops
+        // directly into the causal audio encoder + KV cache while speaking; whole-clip is the fallback.
+        if (models.selected.singlePassCleanup) {
+            val saved = Dictionary.load(ctx)
+            val namesReady = java.util.concurrent.CountDownLatch(if (names != null) 1 else 0)
+            val screen = java.util.concurrent.atomic.AtomicReference<List<String>>(emptyList())
+            names?.let { d ->
+                scope.launch(Dispatchers.Default) {
+                    try { screen.set(runCatching { d.await() }.getOrDefault(emptyList())) } finally { namesReady.countDown() }
+                }
+            }
+            val feed = StreamFeed(scope, asr, {
+                runCatching { namesReady.await(100, java.util.concurrent.TimeUnit.MILLISECONDS) }
+                val eng = engine(models) as Lfm3SpeechEngine
+                val sys = Lfm3AudioPrompt.systemPrompt(style, saved.spellings, screen.get())
+                eng.openStream(sys, style, maxTokens = 1024, hopMs = Lfm3SpeechEngine.DEFAULT_HOP_MS)
+            }, Lfm3SpeechEngine.DEFAULT_HOP_MS)
+            synchronized(this) { currentFeed = feed }
+            return LiveSpeech(scope, { engine(models).transcribe(it) }, stream = feed, streamInfo = {
+                Triple(Lfm3SpeechEngine.STREAMING_BACKEND, engine?.setup, models.selected.name)
+            })
+        }
         // test-104: streaming picked and downloaded. No pieces and no live cleanup: one text at release, one cleanup pass.
         // Parakeet stays the fallback for a failed stream (the whole recording, as before).
         models.streaming?.takeIf { models.isReady(it) }?.let { m ->
@@ -265,6 +358,8 @@ object Brain {
         fun fix(t: String) = screen.apply(saved.apply(t))
         val heard = fix(raw)
         if (style == Style.VERBATIM) return Cleaned(RulesCleaner.verbatim(heard), false, null)
+        // LFM3-Audio-2B already cleaned directly from audio in transcribe(); keep dictionary exact fixes only.
+        if (isSinglePassSpeech(ctx, models)) return Cleaned(heard, true, null)
         var note: String? = null
         suspend fun local() = onLlm(t) {
             when (val c = cleaner(models, saved)) {

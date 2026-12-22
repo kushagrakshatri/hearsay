@@ -396,7 +396,7 @@ class BubbleService : AccessibilityService() {
         if (models.isReady(models.selected) && !CloudClient.speechOn(this)) scope.launch(Brain.asr) {
             runCatching { Brain.engine(models) }.onFailure { Log.e(TAG, "speech warm-up failed", it) }
         }
-        if (!CloudText.on(this) && style != Style.VERBATIM) scope.launch(Brain.llm) {
+        if (!CloudText.on(this) && style != Style.VERBATIM && !Brain.isSinglePassSpeech(this, models)) scope.launch(Brain.llm) {
             runCatching { (Brain.cleaner(models, dev.offlineflow.cleanup.Dictionary.load(this@BubbleService)) as? LlmCleaner)?.apply { openTailOn = dev.offlineflow.Prefs.openTailCleanup(this@BubbleService) }?.warm(style) }
                 .onFailure { Log.e(TAG, "cleanup warm-up failed", it) }
         }
@@ -529,8 +529,11 @@ class BubbleService : AccessibilityService() {
         val names = target()?.let { n -> scope.async(Dispatchers.Default) { runCatching { screenNames(n) }.getOrDefault(emptyList()) } }
         scope.launch {
             try {
+                val singlePass = Brain.isSinglePassSpeech(this@BubbleService, models)
+                val preStyle = if (singlePass) target()?.let { Style.forApp(this@BubbleService, it.packageName?.toString(), it.inputType) } ?: Style.POLISHED else Style.POLISHED
+                val preNames = if (singlePass) names?.await().orEmpty() else emptyList()
                 Log.i(TAG, "transcribe ${audio.size} samples on ${System.identityHashCode(this@BubbleService)}")
-                val raw = try { Brain.transcribe(this@BubbleService, models, audio, timing, liveNow, tail) } catch (t: Throwable) {
+                val raw = try { Brain.transcribe(this@BubbleService, models, audio, timing, liveNow, tail, preStyle, preNames) } catch (t: Throwable) {
                     Log.e(TAG, "transcription failed", t)
                     dev.offlineflow.telemetry.Telemetry.problem("transcription failed", t, mapOf("surface" to "floating mic"), dev.offlineflow.telemetry.Telemetry.Level.ERROR)
                     say("Couldn't write that down"); return@launch
@@ -555,8 +558,8 @@ class BubbleService : AccessibilityService() {
                     put(node, text, sel, snippet, spaced = true); watch.clear(); say("Snippet added"); return@launch
                 }
                 val style = Style.forApp(this@BubbleService, node.packageName?.toString(), node.inputType)
-                if (style != Style.VERBATIM && Brain.cleanupAvailable(this@BubbleService, models)) say("Polishing\u2026", 0)
-                val cleaned = Brain.clean(this@BubbleService, models, raw, style, names?.await().orEmpty(), timing, liveNow?.pieces)
+                if (!singlePass && style != Style.VERBATIM && Brain.cleanupAvailable(this@BubbleService, models)) say("Polishing\u2026", 0)
+                val cleaned = Brain.clean(this@BubbleService, models, raw, style, if (singlePass) preNames else names?.await().orEmpty(), timing, liveNow?.pieces)
                 timing.mark("cleanup_done")
                 if (cleaned.text.isBlank()) { say("Didn't catch any words"); return@launch }
                 val before = text.substring(0, sel.first).takeLast(2)
@@ -697,6 +700,7 @@ class BubbleService : AccessibilityService() {
         snap?.cancel()
         spareGate?.close(); spareGate = null
         recorder?.stop(); recorder = null
+        live?.cancel(); live = null
         root?.let { runCatching { wm.removeViewImmediate(it) } }; root = null
         scope.cancel()
         super.onDestroy()

@@ -42,8 +42,9 @@ class ModelManager(context: Context) {
     /**
      * LLAMA: llama.cpp on the CPU (GGUF). LITERT: Google LiteRT-LM, GPU with CPU fallback (.litertlm).
      * NEMOTRON: sherpa-onnx's streaming recognizer (asr/NemotronStreaming).
+     * LFM3_AUDIO: single-model audio-to-clean-text via llama.cpp + libmtmd (GGUF + mmproj).
      */
-    enum class Engine { WHISPER, PARAKEET, LLAMA, LITERT, NEMOTRON }
+    enum class Engine { WHISPER, PARAKEET, LLAMA, LITERT, NEMOTRON, LFM3_AUDIO }
 
     /** [patchedBytes]: size of the same file after an on-phone patch (see [EncoderPatch]), also accepted as ready. */
     data class Asset(val name: String, val url: String, val bytes: Long, val sha256: String, val patchedBytes: Long = -1) {
@@ -68,6 +69,26 @@ class ModelManager(context: Context) {
                     "ggml-base.en-q5_1.bin",
                     "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en-q5_1.bin",
                     59_721_011, "4baf70dd0d7c4247ba2b81fafd9c01005ac77c2f9ef064e00dcf195d0e2fdd2f",
+                ),
+            ),
+        ),
+        /**
+         * Liquid AI LFM3-Audio-2B (LFM Open License v1.0): single-model audio-to-clean-text via llama.cpp + libmtmd.
+         * Runs one whole-utterance pass from 16 kHz PCM directly to cleaned text, skipping the separate cleanup LLM.
+         */
+        LFM3_AUDIO_2B(
+            "LFM3-Audio 2B (Liquid AI, LFM Open License) · single-model speech + cleanup",
+            Kind.SPEECH, Engine.LFM3_AUDIO, "lfm3-audio-2b",
+            listOf(
+                Asset(
+                    "LFM3-Audio-2B-Q4_0.gguf",
+                    "$LFM3_AUDIO_REPO/LFM3-Audio-2B-Q4_0.gguf",
+                    1_049_613_856, "112e4acb79be79dcd8df5749495614817e51c064cd9ca576aead02b64b2b7584",
+                ),
+                Asset(
+                    "mmproj-LFM3-Audio-2B-Q4_K_M.gguf",
+                    "$LFM3_AUDIO_REPO/mmproj-LFM3-Audio-2B-Q4_K_M.gguf",
+                    172_418_048, "1a3a895160aad17c1f52117a6ee4cea8e68988651ea5a33c5b990539e8eae81d",
                 ),
             ),
         ),
@@ -185,6 +206,7 @@ class ModelManager(context: Context) {
         val tier: String get() = when (this) {
             PARAKEET_V2 -> "Accurate"
             WHISPER_BASE_EN -> "Light"
+            LFM3_AUDIO_2B -> "LFM3-Audio (beta)"
             QWEN35_0_8B -> "Light"
             EMBERON2 -> "Fast"
             HEARSAY_CLEAN -> "Hearsay Clean (beta)"
@@ -198,6 +220,7 @@ class ModelManager(context: Context) {
         val blurb: String get() = when (this) {
             PARAKEET_V2 -> "Catches more words, names and accents. Best on newer phones."
             WHISPER_BASE_EN -> "Small and quick. Works well on any phone."
+            LFM3_AUDIO_2B -> "Single-model speech and cleanup in one pass. Built on Liquid AI's LFM3-Audio-2B under the LFM Open License v1.0."
             QWEN35_0_8B -> "Quick touch-ups on the processor. Easy on battery and space."
             HEARSAY_CLEAN -> "Hearsay's own cleanup model, trained on dictations like yours. Testing. Doesn't do voice edits. Built on Alibaba's Qwen3 0.6B (Apache 2.0)."
             HEARSAY_CLEAN_NAMES -> "Hearsay Clean, newest: better with numbers, and trained to spell your names: words in your dictionary, ones it learned from your fixes, and names on screen. Testing. Doesn't do voice edits. Built on Alibaba's Qwen3 0.6B (Apache 2.0)."
@@ -225,6 +248,9 @@ class ModelManager(context: Context) {
          * the app shows it those instead of respelling sound-alikes after it.
          */
         val usesNames: Boolean get() = this == HEARSAY_CLEAN_NAMES
+
+        /** Single-model speech engines that clean directly from audio in one pass (skip separate cleanup LLM). */
+        val singlePassCleanup: Boolean get() = engine == Engine.LFM3_AUDIO
 
         val size: String get() = if (approxMb >= 1000) "%.1f GB".format(approxMb / 1000f) else "$approxMb MB"
     }
@@ -436,6 +462,8 @@ class ModelManager(context: Context) {
         /** Pinned to a commit: the repo's main was re-uploaded on Nov 6, 2026 with different files, which broke the sizes and hashes below. */
         private const val PARAKEET_REPO =
             "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/resolve/1ab9323565ddb038682214b292f588070a538ce2"
+        private const val LFM3_AUDIO_REPO =
+            "https://huggingface.co/LiquidAI/LFM3-Audio-2B-GGUF/resolve/main"
 
         private fun hf(name: String, bytes: Long, sha: String, patchedBytes: Long = -1) =
             Asset(name, "$PARAKEET_REPO/$name", bytes, sha, patchedBytes)

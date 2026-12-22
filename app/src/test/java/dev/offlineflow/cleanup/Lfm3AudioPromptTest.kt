@@ -1,0 +1,79 @@
+package dev.offlineflow.cleanup
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class Lfm3AudioPromptTest {
+
+    @Test fun verbatimWithoutVocabIsExactAsrPrompt() {
+        assertEquals("Perform ASR in English.", Lfm3AudioPrompt.systemPrompt(Style.VERBATIM))
+        assertEquals("Perform ASR in English.", Lfm3AudioPrompt.systemPrompt(Style.VERBATIM, emptyList(), emptyList()))
+    }
+
+    @Test fun casualAndPolishedIncludeCleanupRulesAndDifferByStyle() {
+        val casual = Lfm3AudioPrompt.systemPrompt(Style.CASUAL)
+        val polished = Lfm3AudioPrompt.systemPrompt(Style.POLISHED)
+
+        assertNotEquals(casual, polished)
+        for (p in listOf(casual, polished)) {
+            assertTrue(p.contains("filler", ignoreCase = true))
+            assertTrue(p.contains("never answer", ignoreCase = true))
+            assertTrue(p.contains("meaning words", ignoreCase = true))
+            assertTrue(p.contains("digits", ignoreCase = true))
+            assertFalse(p.contains("spell them exactly like this"))
+        }
+        assertTrue(casual.contains("casual", ignoreCase = true))
+        assertTrue(polished.contains("polished", ignoreCase = true))
+    }
+
+    @Test fun appendsDeduplicatedVocabPreferringExactCasing() {
+        val prompt = Lfm3AudioPrompt.systemPrompt(
+            style = Style.POLISHED,
+            dictionary = listOf("  kushagra ", "GitHub", "Emile", ""),
+            screenNames = listOf("Kushagra", "github", "Claus", "Jenny", "Montigny", "   "),
+        )
+        assertTrue(
+            prompt.endsWith(
+                "\nThe speaker uses these words and names; spell them exactly like this if spoken: " +
+                    "Kushagra, GitHub, Emile, Claus, Jenny, Montigny."
+            )
+        )
+    }
+
+    @Test fun verbatimAppendsVocabWhenProvided() {
+        val prompt = Lfm3AudioPrompt.systemPrompt(
+            style = Style.VERBATIM,
+            dictionary = listOf("Hearsay"),
+            screenNames = listOf("LFM3"),
+        )
+        assertTrue(prompt.startsWith("Perform ASR in English.\n"))
+        assertTrue(prompt.endsWith("spell them exactly like this if spoken: Hearsay, LFM3."))
+    }
+
+    @Test fun capsVocabAtMaxTerms() {
+        val dict = (1..30).map { "DictWord$it" }
+        val screen = (1..30).map { "ScreenName$it" }
+        val merged = Lfm3AudioPrompt.mergeVocab(dict, screen)
+
+        assertEquals(Lfm3AudioPrompt.MAX_VOCAB, merged.size)
+        assertEquals("DictWord1", merged.first())
+        assertEquals("ScreenName10", merged.last())
+    }
+
+    @Test fun postProcessHandlesQuotesAndCasualTrailingPeriod() {
+        assertEquals("See you at 6", Lfm3AudioPrompt.postProcess("\"See you at 6.\"", Style.CASUAL))
+        assertEquals("See you at 6.", Lfm3AudioPrompt.postProcess("\"See you at 6.\"", Style.POLISHED))
+        assertEquals("First sentence. Second one.", Lfm3AudioPrompt.postProcess("First sentence. Second one.", Style.CASUAL))
+        assertEquals("Are you free?", Lfm3AudioPrompt.postProcess("Are you free?", Style.CASUAL))
+        assertEquals("Wait...", Lfm3AudioPrompt.postProcess("Wait...", Style.CASUAL))
+    }
+
+    @Test fun maxTokensScalesWithinBounds() {
+        assertEquals(128, Lfm3AudioPrompt.maxTokensFor(16_000 * 2))
+        assertEquals(156, Lfm3AudioPrompt.maxTokensFor(16_000 * 10))
+        assertEquals(1024, Lfm3AudioPrompt.maxTokensFor(16_000 * 300))
+    }
+}
