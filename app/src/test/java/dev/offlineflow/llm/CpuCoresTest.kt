@@ -35,4 +35,23 @@ class CpuCoresTest {
         File(root, "cpufreq").mkdirs() // not a core
         assertEquals(g4, CpuCores.maxFreqs(root))
     }
+
+    @Test fun allBigReturnsAllFourBigCoresOnTensorG4() {
+        assertEquals(listOf(7, 6, 5, 4), CpuCores.allBig(g4))
+    }
+
+    @Test fun allBigCapsAtTopFourOnSixBigCoreSnapdragon() {
+        val sd = (0..1).associateWith { 2270000L } + (2..4).associateWith { 3150000L } + (5..6).associateWith { 2960000L } + mapOf(7 to 3300000L)
+        assertEquals(listOf(7, 4, 3, 2), CpuCores.allBig(sd))
+        assertEquals(listOf(7, 4, 3, 2, 6, 5), CpuCores.allBig(sd, maxCores = 6))
+    }
+
+    @Test fun allBigReturnsEmptyOnUniformEmulatorOrSmallCoreCounts() {
+        assertEquals(emptyList<Int>(), CpuCores.allBig((0..7).associateWith { 2000000L }))
+        assertEquals(emptyList<Int>(), CpuCores.allBig(emptyMap()))
+        assertEquals(emptyList<Int>(), CpuCores.allBig(mapOf(0 to 2000000L)))
+        assertEquals(listOf(1), CpuCores.allBig(mapOf(0 to 1000000L, 1 to 2000000L)))
+        assertEquals(listOf(2, 1), CpuCores.allBig(mapOf(0 to 1000000L, 1 to 2000000L, 2 to 3000000L)))
+        assertEquals(emptyList<Int>(), CpuCores.allBig(g4, maxCores = 0))
+    }
 }

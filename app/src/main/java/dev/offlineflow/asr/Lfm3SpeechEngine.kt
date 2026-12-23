@@ -124,6 +124,9 @@ class Lfm3SpeechEngine private constructor(
     val lastStreamRun: StreamRunStats? get() = engine.lastStreamRun
     val supportsAudioStream: Boolean get() = engine.supportsAudioStream
 
+    /** Pre-warms the in-RAM prefix snapshot for [systemPrompt] so the next [openStream] skips prefill. */
+    fun warmPrefix(systemPrompt: String): Boolean = engine.warmPrefix(systemPrompt)
+
     /** Opens a live streaming prefill [StreamDecoder] using [systemPrompt] and [style]. Speech thread only. */
     fun openStream(
         systemPrompt: String,
@@ -162,9 +165,9 @@ class Lfm3SpeechEngine private constructor(
             val assets = ModelManager.Model.LFM3_AUDIO_2B.assets
             val model = File(dir, assets[0].name)
             val mmproj = File(dir, assets[1].name)
-            val plan = CpuCores.current()?.speech
-            val threads = plan?.size ?: CpuCores.defaultThreads()
-            val cpus = plan?.toIntArray() ?: IntArray(0)
+            val big = CpuCores.bigCores
+            val threads = if (big.isNotEmpty()) big.size else CpuCores.defaultThreads()
+            val cpus = if (big.isNotEmpty()) big.toIntArray() else IntArray(0)
             return Lfm3SpeechEngine(Lfm3AudioEngine.load(model, mmproj, threads, cpus), threads, cpus)
         }
     }

@@ -5,7 +5,7 @@
 // matching llm/src/main/cpp/lfm3_audio_jni.cpp.
 //
 // Usage:
-//   lfm3_audio_smoke [--stream [hop_ms]] <model.gguf> <mmproj.gguf> <wav_16k_mono> [system_prompt] [threads] [max_tokens]
+//   lfm3_audio_smoke [--stream [hop_ms]] [--repeat N] <model.gguf> <mmproj.gguf> <wav_16k_mono> [system_prompt] [threads] [max_tokens]
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -199,6 +199,7 @@ bool greedy_decode(
 int main(int argc, char **argv) {
     bool stream_mode = false;
     int hop_ms = 480;
+    int repeat = 1;
     std::vector<const char *> pos_args;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--stream") == 0) {
@@ -211,13 +212,15 @@ int main(int argc, char **argv) {
                     ++i;
                 }
             }
+        } else if (std::strcmp(argv[i], "--repeat") == 0 && i + 1 < argc) {
+            repeat = std::max(1, std::atoi(argv[++i]));
         } else {
             pos_args.push_back(argv[i]);
         }
     }
 
     if (pos_args.size() < 3) {
-        std::fprintf(stderr, "usage: %s [--stream [hop_ms]] <model.gguf> <mmproj.gguf> <wav_16k_mono> [system_prompt] [threads] [max_tokens]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s [--stream [hop_ms]] [--repeat N] <model.gguf> <mmproj.gguf> <wav_16k_mono> [system_prompt] [threads] [max_tokens]\n", argv[0]);
         return 2;
     }
     const char *model_path = pos_args[0];
@@ -249,7 +252,7 @@ int main(int argc, char **argv) {
     const llama_vocab *vocab = llama_model_get_vocab(model);
 
     llama_context_params cp = llama_context_default_params();
-    cp.n_ctx = 4096;
+    cp.n_ctx = 2048;
     cp.n_batch = 512;
     cp.n_ubatch = 512;
     cp.n_seq_max = 1;
@@ -316,107 +319,156 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "mmproj does not support audio streaming\n");
             return 1;
         }
-        mtmd_audio_stream_params sp = mtmd_audio_stream_params_default();
-        sp.n_prompt = 0;
-        sp.prompt = nullptr;
-        sp.step_ms = hop_ms;
-        mtmd_audio_stream *stream = mtmd_audio_stream_init(mctx, sp);
-        if (!stream) { std::fprintf(stderr, "mtmd_audio_stream_init failed\n"); return 1; }
+        constexpr size_t kMaxPrefixSnapshotBytes = 64u * 1024u * 1024u;
+        std::string cached_sys;
+        llama_pos cached_prefix_pos = 0;
+        std::vector<uint8_t> cached_prefix_state;
+        std::string first_out;
 
-        llama_pos n_past = 0;
-        const auto t_prefix = std::chrono::steady_clock::now();
-        const std::string prefix = "<|im_start|>system\n" + sys + "<|im_end|>\n<|im_start|>user\n";
-        std::vector<llama_token> prefix_toks;
-        if (!tokenize_text(vocab, prefix, /*add_special=*/true, /*parse_special=*/true, prefix_toks) ||
-            !prefill_tokens(ctx, batch, prefix_toks, n_batch, n_ctx, 32, n_past, /*logits_last=*/false)) {
-            std::fprintf(stderr, "prefix prefill failed\n");
-            mtmd_audio_stream_free(stream);
-            return 1;
-        }
-        const int prefix_ms = (int) std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - t_prefix).count();
+        for (int pass = 1; pass <= repeat; ++pass) {
+            mtmd_audio_stream_params sp = mtmd_audio_stream_params_default();
+            sp.n_prompt = 0;
+            sp.prompt = nullptr;
+            sp.step_ms = hop_ms;
+            mtmd_audio_stream *stream = mtmd_audio_stream_init(mctx, sp);
+            if (!stream) { std::fprintf(stderr, "mtmd_audio_stream_init failed\n"); return 1; }
 
-        const size_t hop_samples = (size_t) std::max(1, hop_ms * sr / 1000);
-        int64_t stream_push_ms = 0;
-        int total_rows_pushed = 0;
-        for (size_t off = 0; off < pcm.size(); off += hop_samples) {
-            const size_t n = std::min(hop_samples, pcm.size() - off);
-            const auto t_p = std::chrono::steady_clock::now();
-            if (mtmd_audio_stream_push(stream, pcm.data() + off, n) != 0) {
-                std::fprintf(stderr, "mtmd_audio_stream_push failed\n");
+            llama_pos n_past = 0;
+            bool cache_hit = false;
+            size_t prefix_tok_count = 0;
+            const auto t_prefix = std::chrono::steady_clock::now();
+            if (sys == cached_sys && !cached_prefix_state.empty()) {
+                llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1);
+                const size_t restored = llama_state_seq_set_data(
+                    ctx, cached_prefix_state.data(), cached_prefix_state.size(), 0);
+                if (restored > 0) {
+                    n_past = cached_prefix_pos;
+                    prefix_tok_count = (size_t) n_past;
+                    cache_hit = true;
+                } else {
+                    std::fprintf(stderr, "prefix snapshot restore failed; falling back to prefill\n");
+                    cached_sys.clear();
+                    cached_prefix_pos = 0;
+                    cached_prefix_state.clear();
+                }
+            }
+            if (!cache_hit) {
+                llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1);
+                const std::string prefix = "<|im_start|>system\n" + sys + "<|im_end|>\n<|im_start|>user\n";
+                std::vector<llama_token> prefix_toks;
+                if (!tokenize_text(vocab, prefix, /*add_special=*/true, /*parse_special=*/true, prefix_toks) ||
+                    !prefill_tokens(ctx, batch, prefix_toks, n_batch, n_ctx, 32, n_past, /*logits_last=*/false)) {
+                    std::fprintf(stderr, "prefix prefill failed\n");
+                    mtmd_audio_stream_free(stream);
+                    return 1;
+                }
+                prefix_tok_count = prefix_toks.size();
+                const size_t state_size = llama_state_seq_get_size(ctx, 0);
+                if (state_size > 0 && state_size <= kMaxPrefixSnapshotBytes) {
+                    std::vector<uint8_t> buf(state_size);
+                    const size_t written = llama_state_seq_get_data(ctx, buf.data(), buf.size(), 0);
+                    if (written > 0) {
+                        buf.resize(written);
+                        cached_sys = sys;
+                        cached_prefix_pos = n_past;
+                        cached_prefix_state = std::move(buf);
+                    }
+                }
+            }
+            const int prefix_ms = (int) std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t_prefix).count();
+
+            const size_t hop_samples = (size_t) std::max(1, hop_ms * sr / 1000);
+            int64_t stream_push_ms = 0;
+            int total_rows_pushed = 0;
+            for (size_t off = 0; off < pcm.size(); off += hop_samples) {
+                const size_t n = std::min(hop_samples, pcm.size() - off);
+                const auto t_p = std::chrono::steady_clock::now();
+                if (mtmd_audio_stream_push(stream, pcm.data() + off, n) != 0) {
+                    std::fprintf(stderr, "mtmd_audio_stream_push failed\n");
+                    mtmd_audio_stream_free(stream);
+                    return 1;
+                }
+                while (true) {
+                    const int32_t n_rows = mtmd_audio_stream_step(stream, LLAMA_TOKEN_NULL);
+                    if (n_rows < 0) {
+                        if (n_rows == -1) break;
+                        std::fprintf(stderr, "mtmd_audio_stream_step error: %d\n", n_rows);
+                        mtmd_audio_stream_free(stream);
+                        return 1;
+                    }
+                    if (n_rows == 0) break;
+                    const float *embd = mtmd_audio_stream_get_output_embd(stream);
+                    if (!prefill_embd_rows(ctx, batch, embd, n_rows, n_embd, n_batch, n_ctx, n_past)) {
+                        std::fprintf(stderr, "prefill_embd_rows failed during push\n");
+                        mtmd_audio_stream_free(stream);
+                        return 1;
+                    }
+                    total_rows_pushed += n_rows;
+                }
+                stream_push_ms += std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t_p).count();
+            }
+
+            const auto t_flush = std::chrono::steady_clock::now();
+            if (mtmd_audio_stream_flush(stream, /*end=*/true) != 0) {
+                std::fprintf(stderr, "mtmd_audio_stream_flush failed\n");
                 mtmd_audio_stream_free(stream);
                 return 1;
             }
+            int flush_rows = 0;
             while (true) {
                 const int32_t n_rows = mtmd_audio_stream_step(stream, LLAMA_TOKEN_NULL);
                 if (n_rows < 0) {
                     if (n_rows == -1) break;
-                    std::fprintf(stderr, "mtmd_audio_stream_step error: %d\n", n_rows);
+                    std::fprintf(stderr, "mtmd_audio_stream_step flush error: %d\n", n_rows);
                     mtmd_audio_stream_free(stream);
                     return 1;
                 }
                 if (n_rows == 0) break;
                 const float *embd = mtmd_audio_stream_get_output_embd(stream);
                 if (!prefill_embd_rows(ctx, batch, embd, n_rows, n_embd, n_batch, n_ctx, n_past)) {
-                    std::fprintf(stderr, "prefill_embd_rows failed during push\n");
+                    std::fprintf(stderr, "prefill_embd_rows failed during flush\n");
                     mtmd_audio_stream_free(stream);
                     return 1;
                 }
-                total_rows_pushed += n_rows;
+                flush_rows += n_rows;
             }
-            stream_push_ms += std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - t_p).count();
-        }
-
-        const auto t_flush = std::chrono::steady_clock::now();
-        if (mtmd_audio_stream_flush(stream, /*end=*/true) != 0) {
-            std::fprintf(stderr, "mtmd_audio_stream_flush failed\n");
-            mtmd_audio_stream_free(stream);
-            return 1;
-        }
-        int flush_rows = 0;
-        while (true) {
-            const int32_t n_rows = mtmd_audio_stream_step(stream, LLAMA_TOKEN_NULL);
-            if (n_rows < 0) {
-                if (n_rows == -1) break;
-                std::fprintf(stderr, "mtmd_audio_stream_step flush error: %d\n", n_rows);
+            const std::string suffix = "<|im_end|>\n<|im_start|>assistant\n";
+            std::vector<llama_token> suffix_toks;
+            if (!tokenize_text(vocab, suffix, /*add_special=*/false, /*parse_special=*/true, suffix_toks) ||
+                !prefill_tokens(ctx, batch, suffix_toks, n_batch, n_ctx, 1, n_past, /*logits_last=*/true)) {
+                std::fprintf(stderr, "suffix prefill failed\n");
                 mtmd_audio_stream_free(stream);
                 return 1;
             }
-            if (n_rows == 0) break;
-            const float *embd = mtmd_audio_stream_get_output_embd(stream);
-            if (!prefill_embd_rows(ctx, batch, embd, n_rows, n_embd, n_batch, n_ctx, n_past)) {
-                std::fprintf(stderr, "prefill_embd_rows failed during flush\n");
+            const int flush_ms = (int) std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t_flush).count();
+            const llama_pos prompt_end_pos = n_past;
+
+            const auto t_dec = std::chrono::steady_clock::now();
+            if (!greedy_decode(ctx, vocab, sampler, batch, n_past, max_tokens, out, tokens)) {
                 mtmd_audio_stream_free(stream);
                 return 1;
             }
-            flush_rows += n_rows;
-        }
-        const std::string suffix = "<|im_end|>\n<|im_start|>assistant\n";
-        std::vector<llama_token> suffix_toks;
-        if (!tokenize_text(vocab, suffix, /*add_special=*/false, /*parse_special=*/true, suffix_toks) ||
-            !prefill_tokens(ctx, batch, suffix_toks, n_batch, n_ctx, 1, n_past, /*logits_last=*/true)) {
-            std::fprintf(stderr, "suffix prefill failed\n");
+            const int dec_ms = (int) std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t_dec).count();
+
             mtmd_audio_stream_free(stream);
-            return 1;
+
+            std::fprintf(stderr, "stats: mode=stream pass=%d/%d cache_hit=%d snapshot_bytes=%zu hop_ms=%d prefix_toks=%zu push_rows=%d flush_rows=%d prompt_toks=%d prefix_ms=%d stream_push_ms=%lld flush_ms=%d decode_ms=%d post_release_ms=%d tokens=%d\n",
+                         pass, repeat, cache_hit ? 1 : 0, cached_prefix_state.size(),
+                         hop_ms, prefix_tok_count, total_rows_pushed, flush_rows, (int) prompt_end_pos,
+                         prefix_ms, (long long) stream_push_ms, flush_ms, dec_ms, flush_ms + dec_ms, tokens);
+
+            if (pass == 1) {
+                first_out = out;
+            } else if (out != first_out) {
+                std::fprintf(stderr, "ERROR: pass %d output mismatch!\n  pass 1: %s\n  pass %d: %s\n",
+                             pass, first_out.c_str(), pass, out.c_str());
+                return 1;
+            }
         }
-        const int flush_ms = (int) std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - t_flush).count();
-        const llama_pos prompt_end_pos = n_past;
-
-        const auto t_dec = std::chrono::steady_clock::now();
-        if (!greedy_decode(ctx, vocab, sampler, batch, n_past, max_tokens, out, tokens)) {
-            mtmd_audio_stream_free(stream);
-            return 1;
-        }
-        const int dec_ms = (int) std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - t_dec).count();
-
-        mtmd_audio_stream_free(stream);
-
-        std::fprintf(stderr, "stats: mode=stream hop_ms=%d prefix_toks=%zu push_rows=%d flush_rows=%d prompt_toks=%d prefix_ms=%d stream_push_ms=%lld flush_ms=%d decode_ms=%d post_release_ms=%d tokens=%d\n",
-                     hop_ms, prefix_toks.size(), total_rows_pushed, flush_rows, (int) prompt_end_pos,
-                     prefix_ms, (long long) stream_push_ms, flush_ms, dec_ms, flush_ms + dec_ms, tokens);
     }
 
     std::printf("%s\n", out.c_str());

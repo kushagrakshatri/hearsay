@@ -386,7 +386,7 @@ class BubbleService : AccessibilityService() {
 
     private fun warm(node: AccessibilityNodeInfo) {
         val pkg = node.packageName?.toString()
-        if (warmedFor == pkg) return
+        if (warmedFor == pkg && Brain.engineLoaded(models.selected)) return
         warmedFor = pkg
         preload(Style.forApp(this, pkg, node.inputType))
     }
@@ -394,7 +394,7 @@ class BubbleService : AccessibilityService() {
     /** Loads the speech model and the cleanup model with [style]'s prompt, if they aren't already. */
     private fun preload(style: Style) {
         if (models.isReady(models.selected) && !CloudClient.speechOn(this)) scope.launch(Brain.asr) {
-            runCatching { Brain.engine(models) }.onFailure { Log.e(TAG, "speech warm-up failed", it) }
+            runCatching { Brain.warmSpeech(this@BubbleService, models, style) }.onFailure { Log.e(TAG, "speech warm-up failed", it) }
         }
         if (!CloudText.on(this) && style != Style.VERBATIM && !Brain.isSinglePassSpeech(this, models)) scope.launch(Brain.llm) {
             runCatching { (Brain.cleaner(models, dev.offlineflow.cleanup.Dictionary.load(this@BubbleService)) as? LlmCleaner)?.apply { openTailOn = dev.offlineflow.Prefs.openTailCleanup(this@BubbleService) }?.warm(style) }
@@ -455,7 +455,7 @@ class BubbleService : AccessibilityService() {
         if (!hasMic()) { say("Open Hearsay to allow the microphone"); return }
         learnNow()
         // Models dropped under memory pressure: start loading now, while the user talks.
-        if (!Brain.engineLoaded(models.selected) || !Brain.cleanerLoaded(models)) target()?.let { n ->
+        if (!Brain.isSinglePassSpeech(this, models) && (!Brain.engineLoaded(models.selected) || !Brain.cleanerLoaded(models))) target()?.let { n ->
             preload(Style.forApp(this, n.packageName?.toString(), n.inputType))
         }
         mic.state = MicButton.State.LISTENING

@@ -46,6 +46,23 @@ object CpuCores {
         return Plan(speech, cleanup)
     }
 
+    /**
+     * All cores strictly faster than the slowest cluster, sorted fastest-first (then highest core id first),
+     * capped at [maxCores]. Empty when there are fewer than 2 cores or all cores share the same max frequency.
+     * Used by single-model engines (e.g. LFM3-Audio-2B) that don't share big cores with a second local LLM.
+     */
+    fun allBig(freqs: Map<Int, Long>, maxCores: Int = 4): List<Int> {
+        if (freqs.size < 2 || maxCores <= 0) return emptyList()
+        val slowest = freqs.values.min()
+        return freqs.filterValues { it > slowest }.entries
+            .sortedWith(compareByDescending<Map.Entry<Int, Long>> { it.value }.thenByDescending { it.key })
+            .map { it.key }
+            .take(maxCores)
+    }
+
+    /** This phone's big cores (up to 4, fastest first), read once; empty when homogeneous or unreadable. */
+    val bigCores: List<Int> by lazy { runCatching { allBig(maxFreqs()) }.getOrDefault(emptyList()) }
+
     /** This phone's split, read once. */
     val detected: Plan? by lazy { runCatching { split(maxFreqs()) }.getOrNull() }
 

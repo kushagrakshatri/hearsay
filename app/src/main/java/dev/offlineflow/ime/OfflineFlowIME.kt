@@ -346,16 +346,23 @@ class OfflineFlowIME : InputMethodService() {
     private fun cleanerForSelected(dictionary: Dictionary = Dictionary.load(this)): Cleaner = Brain.cleaner(models, dictionary)
 
     private fun warmUp() {
+        val s = style
         if (models.isReady(models.selected) && !CloudClient.speechOn(this)) scope.launch(asrDispatcher) {
-            runCatching { engineForSelected() }.onFailure { Log.e(TAG, "speech model load failed", it) }
+            runCatching { Brain.warmSpeech(this@OfflineFlowIME, models, s) }.onFailure { Log.e(TAG, "speech model load failed", it) }
         }
-        warmStyle()
+        if (!Brain.isSinglePassSpeech(this, models)) warmStyle()
     }
 
     /** Loads the cleanup model and evaluates the current style's prompt ahead of use. */
     private fun warmStyle() {
         val s = style
-        if (CloudText.on(this) || Brain.isSinglePassSpeech(this, models)) return // cloud or single-pass audio: keep the separate local LLM unloaded
+        if (Brain.isSinglePassSpeech(this, models)) {
+            scope.launch(asrDispatcher) {
+                runCatching { Brain.warmSpeech(this@OfflineFlowIME, models, s) }.onFailure { Log.e(TAG, "speech prefix warm failed", it) }
+            }
+            return
+        }
+        if (CloudText.on(this)) return // cloud cleanup: keep the separate local LLM unloaded
         scope.launch(llmDispatcher) {
             runCatching { (cleanerForSelected() as? LlmCleaner)?.apply { openTailOn = dev.offlineflow.Prefs.openTailCleanup(this@OfflineFlowIME) }?.warm(s) }
                 .onFailure { Log.e(TAG, "cleanup model load failed", it) }
@@ -385,7 +392,7 @@ class OfflineFlowIME : InputMethodService() {
     private fun startDictation() {
         if (!hasMicPermission() || !speechAvailable()) return
         // Models dropped under memory pressure: start loading now, while the user talks.
-        if (!Brain.engineLoaded(models.selected) || !Brain.cleanerLoaded(models)) warmUp()
+        if (!Brain.isSinglePassSpeech(this, models) && (!Brain.engineLoaded(models.selected) || !Brain.cleanerLoaded(models))) warmUp()
         status.visibility = View.INVISIBLE
         setMic(MicButton.State.LISTENING)
         val gate = SpeechGate.create(assets)

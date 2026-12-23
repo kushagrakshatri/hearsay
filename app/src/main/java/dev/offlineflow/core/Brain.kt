@@ -166,6 +166,20 @@ object Brain {
     fun isSinglePassSpeech(ctx: Context, models: ModelManager): Boolean =
         !CloudClient.speechOn(ctx) && models.selected.singlePassCleanup && models.isReady(models.selected)
 
+    /**
+     * Preloads the selected speech engine, and for single-pass LFM3-Audio-2B warms its in-RAM prefix
+     * snapshot for [style] + saved dictionary so the first dictation avoids cold load and prefix prefill.
+     * [asr] thread only.
+     */
+    fun warmSpeech(ctx: Context, models: ModelManager, style: Style) {
+        if (CloudClient.speechOn(ctx) || !models.isReady(models.selected)) return
+        val eng = engine(models)
+        if (eng is Lfm3SpeechEngine) {
+            val sys = Lfm3AudioPrompt.systemPrompt(style, Dictionary.load(ctx).spellings)
+            eng.warmPrefix(sys)
+        }
+    }
+
     suspend fun releaseLlm() = withContext(llm) {
         editor?.close(); editor = null; editorModel = null
         cleaner?.close(); cleaner = null; cleanerModel = null

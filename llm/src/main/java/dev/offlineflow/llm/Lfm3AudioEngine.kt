@@ -58,6 +58,17 @@ class Lfm3AudioEngine private constructor(private var handle: Long) : AutoClosea
         get() = handle != 0L && nativeSupportsAudioStream(handle)
 
     /**
+     * Pre-evaluates and snapshots the ChatML system + user prefix for [systemPrompt] into RAM so
+     * the next [streamStart] with the same prompt skips token prefill. No-op when a stream is active.
+     */
+    fun warmPrefix(systemPrompt: String): Boolean {
+        if (handle == 0L) return false
+        return EngineOverlap.run(EngineOverlap.Engine.SPEECH, audioMs = 0L) {
+            nativeWarmPrefix(handle, systemPrompt)
+        }
+    }
+
+    /**
      * Opens a live streaming prefill session (`mtmd_audio_stream`, `n_prompt == 0`), clearing seq 0
      * and prefilling the ChatML system + user prefix into KV cache.
      * Cancels any previously open stream first.
@@ -136,6 +147,7 @@ class Lfm3AudioEngine private constructor(private var handle: Long) : AutoClosea
         handle = 0L
     }
 
+    private external fun nativeWarmPrefix(handle: Long, systemPrompt: String): Boolean
     private external fun nativeStreamStart(handle: Long, systemPrompt: String, stepMs: Int): Boolean
     private external fun nativeStreamPush(handle: Long, pcm16k: FloatArray): Int
     private external fun nativeStreamFinish(handle: Long, maxTokens: Int): String?
