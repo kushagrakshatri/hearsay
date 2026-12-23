@@ -1,0 +1,16 @@
+# Generated audio & evaluation/training outputs (keep repo lightweight)
+eval_data/audio/
+eval_data/manifest.jsonl
+results_*.json
+train_data/
+smoke_data/
+output*/
+checkpoints/
+*.wav
+*.flac
+*.mp3
+*.parquet
+*.gguf
+__pycache__/
+*.pyc
+.pytest_cache/
