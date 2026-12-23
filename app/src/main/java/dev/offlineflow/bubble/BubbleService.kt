@@ -528,23 +528,122 @@ class BubbleService : AccessibilityService() {
         // Read the names on screen while the speech model works.
         val names = target()?.let { n -> scope.async(Dispatchers.Default) { runCatching { screenNames(n) }.getOrDefault(emptyList()) } }
         scope.launch {
+            val singlePass = Brain.isSinglePassSpeech(this@BubbleService, models)
+            val streamNode = if (singlePass) target()?.also { it.refresh() } else null
+            val preStyle = if (singlePass) streamNode?.let { Style.forApp(this@BubbleService, it.packageName?.toString(), it.inputType) } ?: Style.POLISHED else Style.POLISHED
+            val preNames = if (singlePass) names?.await().orEmpty() else emptyList()
+            val baseState = streamNode?.let { current(it) }
+            val canPreview = singlePass && streamNode != null && baseState != null && baseState.second.first == baseState.second.last
+            val baseText = baseState?.first.orEmpty()
+            val baseSel = baseState?.second ?: (0..0)
+            val previewBefore = if (canPreview) baseText.substring(0, baseSel.first).takeLast(2) else ""
+
+            var previewOk = canPreview
+            var previewed = false
+            var streamDone = false
+            var lastPreviewAt = 0L
+            var previewScheduled = false
+            val firstTokenAt = java.util.concurrent.atomic.AtomicLong(-1L)
+            val latestPartial = java.util.concurrent.atomic.AtomicReference<String?>(null)
+
+            val applyPreview = object : Runnable {
+                override fun run() {
+                    previewScheduled = false
+                    if (streamDone || !previewOk || streamNode == null) return
+                    val partial = latestPartial.get() ?: return
+                    if (partial.isEmpty()) return
+                    if ("first_token" !in timing.stages && timing.upAt > 0) {
+                        val at = firstTokenAt.get()
+                        timing.stages["first_token"] = if (at > 0) at - timing.upAt else (dev.offlineflow.core.Timing.now() - timing.upAt)
+                    }
+                    val formatted = if (preStyle == Style.VERBATIM) partial else Continuity.apply(partial, previewBefore)
+                    if (previewPut(streamNode, baseText, baseSel, formatted, spaced = true)) {
+                        previewed = true
+                        lastPreviewAt = SystemClock.elapsedRealtime()
+                    } else {
+                        previewOk = false
+                    }
+                }
+            }
+            fun stopPendingPreview() {
+                streamDone = true
+                main.removeCallbacks(applyPreview)
+                previewScheduled = false
+                if ("first_token" !in timing.stages && timing.upAt > 0) {
+                    val at = firstTokenAt.get()
+                    if (at > 0) timing.stages["first_token"] = at - timing.upAt
+                }
+            }
+            fun restorePreviewIfNeeded() {
+                stopPendingPreview()
+                if (previewed && streamNode != null) {
+                    restoreField(streamNode, baseText, baseSel)
+                    previewed = false
+                }
+            }
+            val onPartial: ((String) -> Unit)? = if (singlePass) { accumulated ->
+                if (accumulated.isNotEmpty()) {
+                    val isFirst = firstTokenAt.compareAndSet(-1L, dev.offlineflow.core.Timing.now())
+                    if (canPreview) {
+                        latestPartial.set(accumulated)
+                        main.post {
+                            if (streamDone || !previewOk) return@post
+                            if (isFirst || lastPreviewAt == 0L) {
+                                main.removeCallbacks(applyPreview)
+                                previewScheduled = false
+                                applyPreview.run()
+                            } else {
+                                val elapsed = SystemClock.elapsedRealtime() - lastPreviewAt
+                                if (elapsed >= PREVIEW_THROTTLE_MS) {
+                                    main.removeCallbacks(applyPreview)
+                                    previewScheduled = false
+                                    applyPreview.run()
+                                } else if (!previewScheduled) {
+                                    previewScheduled = true
+                                    main.postDelayed(applyPreview, PREVIEW_THROTTLE_MS - elapsed)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else null
+
             try {
-                val singlePass = Brain.isSinglePassSpeech(this@BubbleService, models)
-                val preStyle = if (singlePass) target()?.let { Style.forApp(this@BubbleService, it.packageName?.toString(), it.inputType) } ?: Style.POLISHED else Style.POLISHED
-                val preNames = if (singlePass) names?.await().orEmpty() else emptyList()
                 Log.i(TAG, "transcribe ${audio.size} samples on ${System.identityHashCode(this@BubbleService)}")
-                val raw = try { Brain.transcribe(this@BubbleService, models, audio, timing, liveNow, tail, preStyle, preNames) } catch (t: Throwable) {
+                val raw = try {
+                    Brain.transcribe(
+                        this@BubbleService, models, audio, timing, liveNow, tail, preStyle, preNames,
+                        onPartial = onPartial,
+                    )
+                } catch (t: Throwable) {
+                    restorePreviewIfNeeded()
                     Log.e(TAG, "transcription failed", t)
                     dev.offlineflow.telemetry.Telemetry.problem("transcription failed", t, mapOf("surface" to "floating mic"), dev.offlineflow.telemetry.Telemetry.Level.ERROR)
                     say("Couldn't write that down"); return@launch
                 }
+                stopPendingPreview()
                 timing.mark("speech_done")
-                val node = target() ?: run { say("Tap a text box first"); return@launch }
-                node.refresh()
-                val (text, sel) = current(node)
+                val node: AccessibilityNodeInfo
+                val text: String
+                val sel: IntRange
+                if (previewed && streamNode != null) {
+                    node = streamNode
+                    text = baseText
+                    sel = baseSel
+                } else {
+                    node = target() ?: run { say("Tap a text box first"); return@launch }
+                    node.refresh()
+                    val cur = current(node)
+                    text = cur.first
+                    sel = cur.second
+                }
                 val selected = if (sel.first != sel.last) text.substring(sel.first, sel.last) else null
 
-                if (selected == null && Commands.isScratch(raw)) { scratch(node, text, sel); return@launch }
+                if (selected == null && Commands.isScratch(raw)) {
+                    restorePreviewIfNeeded()
+                    scratch(node, text, sel)
+                    return@launch
+                }
                 if (selected != null && Commands.forSelection(raw)) {
                     if (!Brain.cleanupAvailable(this@BubbleService, models)) { say("Voice edits need cleanup on"); return@launch }
                     if (Brain.editsNeedBiggerModel(this@BubbleService, models)) { say("Voice edits need Balanced or Best downloaded"); return@launch }
@@ -555,16 +654,21 @@ class BubbleService : AccessibilityService() {
                     put(node, text, sel, edited, spaced = false); say("Done"); return@launch
                 }
                 Snippets.load(this@BubbleService).match(raw)?.let { snippet ->
-                    put(node, text, sel, snippet, spaced = true); watch.clear(); say("Snippet added"); return@launch
+                    put(node, text, sel, snippet, spaced = true); previewed = false; watch.clear(); say("Snippet added"); return@launch
                 }
                 val style = Style.forApp(this@BubbleService, node.packageName?.toString(), node.inputType)
                 if (!singlePass && style != Style.VERBATIM && Brain.cleanupAvailable(this@BubbleService, models)) say("Polishing\u2026", 0)
                 val cleaned = Brain.clean(this@BubbleService, models, raw, style, if (singlePass) preNames else names?.await().orEmpty(), timing, liveNow?.pieces)
                 timing.mark("cleanup_done")
-                if (cleaned.text.isBlank()) { say("Didn't catch any words"); return@launch }
+                if (cleaned.text.isBlank()) {
+                    restorePreviewIfNeeded()
+                    say("Didn't catch any words")
+                    return@launch
+                }
                 val before = text.substring(0, sel.first).takeLast(2)
                 val out = if (style == Style.VERBATIM) cleaned.text else Continuity.apply(cleaned.text, before)
                 put(node, text, sel, out, spaced = true)
+                previewed = false
                 timing.mark("inserted")
                 val ms = SystemClock.elapsedRealtime() - t0
                 timing.edges = dev.offlineflow.audio.EdgeEnergy.measure(full) // after the text is in: off the measured path
@@ -594,6 +698,7 @@ class BubbleService : AccessibilityService() {
                     undoable = true
                 } else { lastRaw = null; say(done) }
             } finally {
+                restorePreviewIfNeeded()
                 busy = false
                 mic.state = MicButton.State.IDLE
             }
@@ -627,6 +732,45 @@ class BubbleService : AccessibilityService() {
         // Cursor at the very start of a short placeholder-looking phrase, e.g. "Message", "Type a message".
         val atStart = node.textSelectionStart <= 0 && node.textSelectionEnd <= 0
         return atStart && r.length <= 40 && PLACEHOLDER.matches(r)
+    }
+
+    /** Lightweight live preview write using ONLY ACTION_SET_TEXT + ACTION_SET_SELECTION (never clipboard paste). */
+    private fun previewPut(node: AccessibilityNodeInfo, baseText: String, baseSel: IntRange, ins: String, spaced: Boolean): Boolean {
+        val before = baseText.substring(0, baseSel.first)
+        val piece = if (spaced && before.isNotEmpty() && !before.last().isWhitespace()) " $ins" else ins
+        val updated = before + piece + baseText.substring(baseSel.last)
+        val ok = runCatching {
+            node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, updated)
+            })
+        }.getOrDefault(false)
+        if (ok) {
+            val cursor = before.length + piece.length
+            runCatching {
+                node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, Bundle().apply {
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, cursor)
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, cursor)
+                })
+            }
+        }
+        return ok
+    }
+
+    /** Restores the field to its pre-preview text and cursor selection via ACTION_SET_TEXT. */
+    private fun restoreField(node: AccessibilityNodeInfo, baseText: String, baseSel: IntRange) {
+        val ok = runCatching {
+            node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, baseText)
+            })
+        }.getOrDefault(false)
+        if (ok) {
+            runCatching {
+                node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, Bundle().apply {
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, baseSel.first)
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, baseSel.last)
+                })
+            }
+        }
     }
 
     /** Replaces the selection (or inserts at the cursor) with [ins]; falls back to paste when set-text is refused. */
@@ -714,6 +858,8 @@ class BubbleService : AccessibilityService() {
         private const val TOOLBAR_DP = 48
         /** Learn a fix once the user has stopped typing in the field for this long. */
         private const val LEARN_AFTER_MS = 12_000L
+        /** Minimum interval between progressive live-streamed preview updates via ACTION_SET_TEXT. */
+        private const val PREVIEW_THROTTLE_MS = 120L
 
         /** Whether the user switched the floating mic on in Accessibility settings. */
         fun enabled(c: Context): Boolean {

@@ -446,6 +446,52 @@ class OfflineFlowIME : InputMethodService() {
         val preStyle = style
         setMic(MicButton.State.BUSY)
         scope.launch {
+          val streamBefore = if (singlePass && selected == null) currentInputConnection?.getTextBeforeCursor(2, 0) else null
+          var streamedComposing = false
+          var streamDone = false
+          val firstTokenAt = java.util.concurrent.atomic.AtomicLong(-1L)
+          val latestPartial = java.util.concurrent.atomic.AtomicReference<String?>(null)
+          val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+          val applyPartial = Runnable {
+              if (streamDone) return@Runnable
+              val partial = latestPartial.get() ?: return@Runnable
+              if (partial.isEmpty()) return@Runnable
+              if ("first_token" !in timing.stages && timing.upAt > 0) {
+                  val at = firstTokenAt.get()
+                  timing.stages["first_token"] = if (at > 0) at - timing.upAt else (dev.offlineflow.core.Timing.now() - timing.upAt)
+              }
+              val formatted = withLeadingSpace(
+                  if (preStyle == Style.VERBATIM) partial else Continuity.apply(partial, streamBefore),
+                  streamBefore,
+              )
+              currentInputConnection?.setComposingText(formatted, 1)
+              streamedComposing = true
+          }
+          fun stopPartialUpdates() {
+              streamDone = true
+              mainHandler.removeCallbacks(applyPartial)
+              if ("first_token" !in timing.stages && timing.upAt > 0) {
+                  val at = firstTokenAt.get()
+                  if (at > 0) timing.stages["first_token"] = at - timing.upAt
+              }
+          }
+          fun clearComposingIfStreamed() {
+              stopPartialUpdates()
+              if (streamedComposing) {
+                  currentInputConnection?.setComposingText("", 1)
+                  currentInputConnection?.finishComposingText()
+                  streamedComposing = false
+              }
+          }
+          val onPartial: ((String) -> Unit)? = if (singlePass) { accumulated ->
+              if (accumulated.isNotEmpty()) {
+                  firstTokenAt.compareAndSet(-1L, dev.offlineflow.core.Timing.now())
+                  if (selected == null) {
+                      latestPartial.set(accumulated)
+                      mainHandler.post(applyPartial)
+                  }
+              }
+          } else null
           try {
             val raw = try {
                 if (cloud != null) {
@@ -459,28 +505,36 @@ class OfflineFlowIME : InputMethodService() {
                         Brain.onAsr(timing) { engineForSelected().transcribe(audio) }
                     }.also { if (timing.asr == 0L) timing.asr = SystemClock.elapsedRealtime() - t0 }
                 } else if (singlePass) {
-                    Brain.transcribe(this@OfflineFlowIME, models, audio, timing, live = liveNow, tail = tail, style = preStyle, names = preNames)
+                    Brain.transcribe(
+                        this@OfflineFlowIME, models, audio, timing,
+                        live = liveNow, tail = tail, style = preStyle, names = preNames,
+                        onPartial = onPartial,
+                    )
                 } else liveNow?.finish(tail, timing) ?: Brain.onAsr(timing) {
                     engineForSelected().transcribe(audio)
                 }
             } catch (t: Throwable) {
+                clearComposingIfStreamed()
                 Log.e(TAG, "transcription failed", t)
                 dev.offlineflow.telemetry.Telemetry.problem("transcription failed", t, mapOf("surface" to "keyboard"), dev.offlineflow.telemetry.Telemetry.Level.ERROR)
                 say("Couldn't write that down. ${t.message ?: t.javaClass.simpleName}")
                 return@launch
             }
+            stopPartialUpdates()
             val asrMs = SystemClock.elapsedRealtime() - t0
             timing.mark("speech_done")
             // Command mode: "scratch that", or an edit instruction for the selection / last insert.
-            if (selected == null && Commands.isScratch(raw)) { scratchLast(); return@launch }
+            if (selected == null && Commands.isScratch(raw)) { clearComposingIfStreamed(); scratchLast(); return@launch }
+            if (selected == null && Commands.forLastInsert(raw)) clearComposingIfStreamed()
             val target = when {
                 selected != null && Commands.forSelection(raw) -> selected
                 selected == null && Commands.forLastInsert(raw) && lastInsertAtCursor() -> lastInserted
                 else -> null
             }
-            if (target != null) { runCommand(target, raw, onSelection = selected != null, t0); return@launch }
+            if (target != null) { clearComposingIfStreamed(); runCommand(target, raw, onSelection = selected != null, t0); return@launch }
             // A snippet trigger on its own inserts the saved text exactly, skipping cleanup.
             Snippets.load(this@OfflineFlowIME).match(raw)?.let { snippet ->
+                clearComposingIfStreamed()
                 val text = withLeadingSpace(snippet)
                 currentInputConnection?.commitText(text, 1)
                 lastRaw = withLeadingSpace(raw.trim()); lastInserted = text
@@ -537,12 +591,15 @@ class OfflineFlowIME : InputMethodService() {
             timing.mark("cleanup_done")
             val ms = SystemClock.elapsedRealtime() - t0
             if (cleaned.isNotEmpty()) {
-                val before = currentInputConnection?.getTextBeforeCursor(2, 0)
-                val text = withLeadingSpace(if (s == Style.VERBATIM) cleaned else Continuity.apply(cleaned, before))
+                val before = if (streamedComposing) streamBefore else currentInputConnection?.getTextBeforeCursor(2, 0)
+                val text = withLeadingSpace(if (s == Style.VERBATIM) cleaned else Continuity.apply(cleaned, before), before)
                 currentInputConnection?.commitText(text, 1)
+                streamedComposing = false
                 timing.mark("inserted")
-                lastRaw = withLeadingSpace(raw.trim()); lastInserted = text
+                lastRaw = withLeadingSpace(raw.trim(), before); lastInserted = text
                 startWatch(text)
+            } else {
+                clearComposingIfStreamed()
             }
             if (cleaned.isEmpty()) say("Didn't catch any words")
             else if (cloudNote != null) say("Done \u00b7 ${secs(ms)} \u00b7 ChatGPT unavailable, cleaned on this phone", R.drawable.ic_check)
@@ -568,6 +625,7 @@ class OfflineFlowIME : InputMethodService() {
                     s, editorPkg)
             }
           } finally {
+            clearComposingIfStreamed()
             if (recorder == null) setMic(MicButton.State.IDLE)
             updateUndo()
           }
@@ -707,10 +765,8 @@ class OfflineFlowIME : InputMethodService() {
         updateUndo()
     }
 
-    private fun withLeadingSpace(s: String): String {
-        val before = currentInputConnection?.getTextBeforeCursor(1, 0)
-        return if (!before.isNullOrEmpty() && !before.last().isWhitespace()) " $s" else s
-    }
+    private fun withLeadingSpace(s: String, before: CharSequence? = currentInputConnection?.getTextBeforeCursor(1, 0)): String =
+        if (!before.isNullOrEmpty() && !before.last().isWhitespace()) " $s" else s
 
     private fun buzz() {
         if (Prefs.haptics(this)) mic.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)

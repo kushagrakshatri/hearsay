@@ -76,4 +76,47 @@ class Lfm3AudioPromptTest {
         assertEquals(156, Lfm3AudioPrompt.maxTokensFor(16_000 * 10))
         assertEquals(1024, Lfm3AudioPrompt.maxTokensFor(16_000 * 300))
     }
+
+    @Test fun splitSystemPromptKeepsStaticPrefixInvariantAcrossScreenNames() {
+        val dict = listOf("Kushagra", "Hearsay", "GitHub")
+        val a = Lfm3AudioPrompt.splitSystemPrompt(Style.POLISHED, dict, listOf("Sutter", "Splitwise"))
+        val b = Lfm3AudioPrompt.splitSystemPrompt(Style.POLISHED, dict, listOf("Emile", "Claus", "Jenny", "Montigny"))
+        val c = Lfm3AudioPrompt.splitSystemPrompt(Style.POLISHED, dict, emptyList())
+
+        assertEquals(a.staticSystem, b.staticSystem)
+        assertEquals(a.staticSystem, c.staticSystem)
+        assertEquals(Lfm3AudioPrompt.systemPrompt(Style.POLISHED, dict), a.staticSystem)
+        assertEquals("\nOn-screen names: Sutter, Splitwise.", a.dynamicSystem)
+        assertEquals("\nOn-screen names: Emile, Claus, Jenny, Montigny.", b.dynamicSystem)
+        assertEquals("", c.dynamicSystem)
+    }
+
+    @Test fun splitSystemPromptDedupsScreenNamesAgainstDictionaryAndPrefersExactCasing() {
+        val split = Lfm3AudioPrompt.splitSystemPrompt(
+            style = Style.CASUAL,
+            dictionary = listOf("Kushagra", "GitHub"),
+            screenNames = listOf("kushagra", "GITHUB", "  emile ", "Emile", "Claus", "   "),
+        )
+        assertTrue(split.staticSystem.endsWith("spell them exactly like this if spoken: Kushagra, GitHub."))
+        assertEquals("\nOn-screen names: Emile, Claus.", split.dynamicSystem)
+    }
+
+    @Test fun splitSystemPromptCapsCombinedVocabAtMaxVocab() {
+        val dict = (1..35).map { "Dict$it" }
+        val screen = (1..20).map { "Screen$it" }
+        val split = Lfm3AudioPrompt.splitSystemPrompt(Style.POLISHED, dict, screen)
+        assertEquals("\nOn-screen names: Screen1, Screen2, Screen3, Screen4, Screen5.", split.dynamicSystem)
+
+        val fullDict = (1..45).map { "Dict$it" }
+        val splitFull = Lfm3AudioPrompt.splitSystemPrompt(Style.POLISHED, fullDict, screen)
+        assertEquals("", splitFull.dynamicSystem)
+    }
+
+    @Test fun cleanPartialStripsLeadingSpaceAndWrappingQuotes() {
+        assertEquals("", Lfm3AudioPrompt.cleanPartial("   "))
+        assertEquals("", Lfm3AudioPrompt.cleanPartial(" \" "))
+        assertEquals("Hello", Lfm3AudioPrompt.cleanPartial("\"Hello"))
+        assertEquals("Hello world.", Lfm3AudioPrompt.cleanPartial("\"Hello world.\""))
+        assertEquals("He said \"hi", Lfm3AudioPrompt.cleanPartial(" He said \"hi"))
+    }
 }

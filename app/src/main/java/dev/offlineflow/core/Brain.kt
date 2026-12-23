@@ -167,16 +167,16 @@ object Brain {
         !CloudClient.speechOn(ctx) && models.selected.singlePassCleanup && models.isReady(models.selected)
 
     /**
-     * Preloads the selected speech engine, and for single-pass LFM3-Audio-2B warms its in-RAM prefix
-     * snapshot for [style] + saved dictionary so the first dictation avoids cold load and prefix prefill.
-     * [asr] thread only.
+     * Preloads the selected speech engine, and for single-pass LFM3-Audio-2B warms its in-RAM static
+     * prefix snapshot for [style] + saved dictionary (independent of screen names) so the first
+     * dictation avoids cold load and full prefix prefill. [asr] thread only.
      */
     fun warmSpeech(ctx: Context, models: ModelManager, style: Style) {
         if (CloudClient.speechOn(ctx) || !models.isReady(models.selected)) return
         val eng = engine(models)
         if (eng is Lfm3SpeechEngine) {
-            val sys = Lfm3AudioPrompt.systemPrompt(style, Dictionary.load(ctx).spellings)
-            eng.warmPrefix(sys)
+            val split = Lfm3AudioPrompt.splitSystemPrompt(style, Dictionary.load(ctx).spellings)
+            eng.warmPrefix(split.staticSystem)
         }
     }
 
@@ -199,6 +199,7 @@ object Brain {
         ctx: Context, models: ModelManager, audio: FloatArray, t: Timing? = null,
         live: LiveSpeech? = null, tail: FloatArray = audio,
         style: Style = Style.POLISHED, names: List<String> = emptyList(),
+        onPartial: ((String) -> Unit)? = null,
     ): String {
         t?.audioMs = audio.size * 1000L / dev.offlineflow.audio.Recorder.SAMPLE_RATE
         val cloud = CloudClient.from(ctx)?.takeIf { CloudClient.speechOn(ctx) }
@@ -214,7 +215,7 @@ object Brain {
             }
         }
         if (models.selected.singlePassCleanup) {
-            val streamed = live?.takeIf { it.streaming }?.finish(tail, t)
+            val streamed = live?.takeIf { it.streaming }?.finish(tail, t, onPartial)
             if (streamed != null) {
                 val st = withContext(asr) { (engine as? Lfm3SpeechEngine)?.lastStreamRun }
                 t?.apply {
@@ -225,6 +226,11 @@ object Brain {
                     st?.let { stats ->
                         asr = stats.flushMs
                         llm = stats.decodeMs
+                        streaming = (streaming ?: emptyMap()) + linkedMapOf<String, Any>(
+                            "prefix_ms" to stats.prefixMs,
+                            "prefix_cache_hit" to stats.prefixCacheHit,
+                            "first_token_ms" to stats.firstTokenMs,
+                        )
                         val run = dev.offlineflow.llm.RunStats(
                             engine = Lfm3SpeechEngine.STREAMING_BACKEND,
                             speedup = "Streaming prefill (${stats.postReleaseMs} ms post-release)",
@@ -244,10 +250,26 @@ object Brain {
             val saved = Dictionary.load(ctx)
             val systemPrompt = Lfm3AudioPrompt.systemPrompt(style, saved.spellings, names)
             val maxTokens = Lfm3AudioPrompt.maxTokensFor(audio.size)
+            val listener = onPartial?.let { cb ->
+                val sb = StringBuilder()
+                var callbackFailed = false
+                dev.offlineflow.llm.TokenListener { piece ->
+                    if (piece.isEmpty()) return@TokenListener
+                    sb.append(piece)
+                    val partial = Lfm3AudioPrompt.cleanPartial(sb.toString())
+                    if (partial.isNotEmpty() && !callbackFailed) {
+                        try {
+                            cb(partial)
+                        } catch (_: Throwable) {
+                            callbackFailed = true
+                        }
+                    }
+                }
+            }
             var stats: dev.offlineflow.llm.AudioRunStats? = null
             val raw = onAsr(t) {
                 val eng = engine(models) as Lfm3SpeechEngine
-                eng.transcribeClean(audio, systemPrompt, maxTokens).also { stats = eng.lastRun }
+                eng.transcribeClean(audio, systemPrompt, maxTokens, listener).also { stats = eng.lastRun }
             }
             val cleaned = Lfm3AudioPrompt.postProcess(raw, style)
             t?.apply {
@@ -304,8 +326,14 @@ object Brain {
             val feed = StreamFeed(scope, asr, {
                 runCatching { namesReady.await(100, java.util.concurrent.TimeUnit.MILLISECONDS) }
                 val eng = engine(models) as Lfm3SpeechEngine
-                val sys = Lfm3AudioPrompt.systemPrompt(style, saved.spellings, screen.get())
-                eng.openStream(sys, style, maxTokens = 1024, hopMs = Lfm3SpeechEngine.DEFAULT_HOP_MS)
+                val split = Lfm3AudioPrompt.splitSystemPrompt(style, saved.spellings, screen.get())
+                eng.openStream(
+                    staticSystem = split.staticSystem,
+                    dynamicSystem = split.dynamicSystem,
+                    style = style,
+                    maxTokens = 1024,
+                    hopMs = Lfm3SpeechEngine.DEFAULT_HOP_MS,
+                )
             }, Lfm3SpeechEngine.DEFAULT_HOP_MS)
             synchronized(this) { currentFeed = feed }
             return LiveSpeech(scope, { engine(models).transcribe(it) }, stream = feed, streamInfo = {

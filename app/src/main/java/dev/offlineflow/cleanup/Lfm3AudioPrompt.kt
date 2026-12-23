@@ -22,6 +22,18 @@ object Lfm3AudioPrompt {
     private const val POLISHED_NOTE = " Use complete sentences with polished punctuation."
 
     /**
+     * System prompt split into a cacheable static prefix (style rules + saved dictionary, constant
+     * across apps/screens) and a small dynamic tail (additional on-screen names only).
+     */
+    data class SplitPrompt(val staticSystem: String, val dynamicSystem: String)
+
+    private fun baseFor(style: Style): String = when (style) {
+        Style.VERBATIM -> VERBATIM_SYSTEM
+        Style.CASUAL -> CLEAN_BASE + CASUAL_NOTE
+        Style.POLISHED -> CLEAN_BASE + POLISHED_NOTE
+    }
+
+    /**
      * Builds the LFM3-Audio system prompt for [style], appending up to [MAX_VOCAB] deduplicated
      * dictionary terms and on-screen names when non-empty.
      */
@@ -30,14 +42,58 @@ object Lfm3AudioPrompt {
         dictionary: List<String> = emptyList(),
         screenNames: List<String> = emptyList(),
     ): String {
-        val base = when (style) {
-            Style.VERBATIM -> VERBATIM_SYSTEM
-            Style.CASUAL -> CLEAN_BASE + CASUAL_NOTE
-            Style.POLISHED -> CLEAN_BASE + POLISHED_NOTE
-        }
+        val base = baseFor(style)
         val terms = mergeVocab(dictionary, screenNames)
         if (terms.isEmpty()) return base
         return "$base\nThe speaker uses these words and names; spell them exactly like this if spoken: ${terms.joinToString(", ")}."
+    }
+
+    /**
+     * Splits the system prompt into:
+     * - [SplitPrompt.staticSystem]: style base rules + saved [dictionary] (up to [MAX_VOCAB] terms,
+     *   deduplicated). Independent of [screenNames] so the KV snapshot stays valid across screens.
+     * - [SplitPrompt.dynamicSystem]: only additional [screenNames] not already in [dictionary]
+     *   (deduplicated, capped so total vocab <= [MAX_VOCAB]), formatted as
+     *   `"\nOn-screen names: Name1, Name2."` or `""` when empty.
+     */
+    fun splitSystemPrompt(
+        style: Style,
+        dictionary: List<String> = emptyList(),
+        screenNames: List<String> = emptyList(),
+    ): SplitPrompt {
+        val base = baseFor(style)
+        val dictTerms = mergeVocab(dictionary, emptyList(), MAX_VOCAB)
+        val staticSystem = if (dictTerms.isEmpty()) {
+            base
+        } else {
+            "$base\nThe speaker uses these words and names; spell them exactly like this if spoken: ${dictTerms.joinToString(", ")}."
+        }
+        val remaining = (MAX_VOCAB - dictTerms.size).coerceAtLeast(0)
+        if (remaining == 0 || screenNames.isEmpty()) {
+            return SplitPrompt(staticSystem, "")
+        }
+        val dictKeys = dictTerms.mapTo(HashSet(dictTerms.size * 2)) { it.lowercase() }
+        val extraNames = mergeVocab(screenNames, emptyList(), Int.MAX_VALUE)
+            .filter { it.lowercase() !in dictKeys }
+            .take(remaining)
+        val dynamicSystem = if (extraNames.isEmpty()) {
+            ""
+        } else {
+            "\nOn-screen names: ${extraNames.joinToString(", ")}."
+        }
+        return SplitPrompt(staticSystem, dynamicSystem)
+    }
+
+    /** Lightweight cleanup for live-streamed partial text (strip leading whitespace / wrapping quote). */
+    fun cleanPartial(raw: String): String {
+        var t = raw.trimStart()
+        if (t.startsWith("\"")) {
+            t = t.substring(1).trimStart()
+            if (t.endsWith("\"") && t.count { it == '"' } == 1) {
+                t = t.dropLast(1)
+            }
+        }
+        return t
     }
 
     /**

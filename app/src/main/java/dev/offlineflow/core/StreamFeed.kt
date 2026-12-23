@@ -19,6 +19,8 @@ interface StreamDecoder : AutoCloseable {
     fun decodeReady(): LongArray
     /** No more audio: pads the tail so the last partial chunk is run, and marks the input finished. */
     fun finishInput()
+    /** Optional variant that streams accumulated partial text as tokens are decoded. */
+    fun finishInput(onPartial: ((String) -> Unit)?) = finishInput()
     /** The transcript so far (all of it after [finishInput] + [decodeReady]). */
     fun text(): String
 }
@@ -109,7 +111,7 @@ class StreamFeed(
      * The mic was released (call after the recorder stopped, so every read was fed). Hands over the partial hop, waits
      * for the queued hops, flushes the tail. Null when the decoder failed (the caller transcribes the recording whole).
      */
-    suspend fun finish(): Result? {
+    suspend fun finish(onPartial: ((String) -> Unit)? = null): Result? {
         val t0 = clock()
         val received: Long
         val backlogAtRelease: Long
@@ -131,7 +133,7 @@ class StreamFeed(
                 if (failed != null) return@withContext null
                 val d = decoder ?: run { val t = clock(); open().also { decoder = it; openMs = clock() - t } }
                 val f0 = clock()
-                d.finishInput()
+                if (onPartial != null) d.finishInput(onPartial) else d.finishInput()
                 val tailChunks = d.decodeReady()
                 val text = d.text().trim()
                 val flushComputeMs = clock() - f0

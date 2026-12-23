@@ -5,7 +5,7 @@
 // matching llm/src/main/cpp/lfm3_audio_jni.cpp.
 //
 // Usage:
-//   lfm3_audio_smoke [--stream [hop_ms]] [--repeat N] <model.gguf> <mmproj.gguf> <wav_16k_mono> [system_prompt] [threads] [max_tokens]
+//   lfm3_audio_smoke [--stream [hop_ms]] [--repeat N] [--split-test] [--dynamic1 STR] [--dynamic2 STR] <model.gguf> <mmproj.gguf> <wav_16k_mono> [system_prompt] [threads] [max_tokens]
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -167,17 +167,26 @@ bool greedy_decode(
     llama_pos &n_past,
     int max_tokens,
     std::string &out,
-    int &tokens) {
+    int &tokens,
+    std::chrono::steady_clock::time_point t_origin,
+    int &first_token_ms) {
     const int budget = std::min<int>(std::max<int>(1, max_tokens), (int) llama_n_ctx(ctx) - (int) n_past - 1);
     out.clear();
     tokens = 0;
+    first_token_ms = -1;
     llama_sampler_reset(sampler);
     char piece[256];
     for (int i = 0; i < budget; ++i) {
         llama_token tok = llama_sampler_sample(sampler, ctx, -1);
         if (llama_vocab_is_eog(vocab, tok)) break;
         int n = llama_token_to_piece(vocab, tok, piece, sizeof(piece), 0, false);
-        if (n > 0) out.append(piece, n);
+        if (n > 0) {
+            if (first_token_ms < 0) {
+                first_token_ms = (int) std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t_origin).count();
+            }
+            out.append(piece, n);
+        }
         ++tokens;
         if (i + 1 >= budget) break;
         llama_batch_ext_clear(batch);
@@ -198,8 +207,11 @@ bool greedy_decode(
 
 int main(int argc, char **argv) {
     bool stream_mode = false;
+    bool split_test = false;
     int hop_ms = 480;
     int repeat = 1;
+    std::string dynamic1 = "\nOn-screen names: Sutter, Splitwise.";
+    std::string dynamic2 = "\nOn-screen names: Emile, Claus, Jenny, Montigny.";
     std::vector<const char *> pos_args;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--stream") == 0) {
@@ -212,6 +224,14 @@ int main(int argc, char **argv) {
                     ++i;
                 }
             }
+        } else if (std::strcmp(argv[i], "--split-test") == 0) {
+            split_test = true;
+            stream_mode = true;
+            repeat = std::max(repeat, 2);
+        } else if (std::strcmp(argv[i], "--dynamic1") == 0 && i + 1 < argc) {
+            dynamic1 = argv[++i];
+        } else if (std::strcmp(argv[i], "--dynamic2") == 0 && i + 1 < argc) {
+            dynamic2 = argv[++i];
         } else if (std::strcmp(argv[i], "--repeat") == 0 && i + 1 < argc) {
             repeat = std::max(1, std::atoi(argv[++i]));
         } else {
@@ -220,7 +240,7 @@ int main(int argc, char **argv) {
     }
 
     if (pos_args.size() < 3) {
-        std::fprintf(stderr, "usage: %s [--stream [hop_ms]] [--repeat N] <model.gguf> <mmproj.gguf> <wav_16k_mono> [system_prompt] [threads] [max_tokens]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s [--stream [hop_ms]] [--repeat N] [--split-test] [--dynamic1 STR] [--dynamic2 STR] <model.gguf> <mmproj.gguf> <wav_16k_mono> [system_prompt] [threads] [max_tokens]\n", argv[0]);
         return 2;
     }
     const char *model_path = pos_args[0];
@@ -308,12 +328,13 @@ int main(int argc, char **argv) {
             std::chrono::steady_clock::now() - t_enc).count();
 
         const auto t_dec = std::chrono::steady_clock::now();
-        if (!greedy_decode(ctx, vocab, sampler, batch, n_past, max_tokens, out, tokens)) return 1;
+        int first_token_ms = -1;
+        if (!greedy_decode(ctx, vocab, sampler, batch, n_past, max_tokens, out, tokens, t_enc, first_token_ms)) return 1;
         const int dec_ms = (int) std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t_dec).count();
 
-        std::fprintf(stderr, "stats: mode=whole prompt_toks=%zu n_past=%d enc_prompt_ms=%d dec_ms=%d total_ms=%d tokens=%d\n",
-                     mtmd_helper_get_n_tokens(chunks.get()), (int) n_past, enc_ms, dec_ms, enc_ms + dec_ms, tokens);
+        std::fprintf(stderr, "stats: mode=whole prompt_toks=%zu n_past=%d enc_prompt_ms=%d first_token_ms=%d dec_ms=%d total_ms=%d tokens=%d\n",
+                     mtmd_helper_get_n_tokens(chunks.get()), (int) n_past, enc_ms, first_token_ms, dec_ms, enc_ms + dec_ms, tokens);
     } else {
         if (!mtmd_support_audio_stream(mctx)) {
             std::fprintf(stderr, "mmproj does not support audio streaming\n");
@@ -324,8 +345,10 @@ int main(int argc, char **argv) {
         llama_pos cached_prefix_pos = 0;
         std::vector<uint8_t> cached_prefix_state;
         std::string first_out;
+        std::string first_dyn;
 
         for (int pass = 1; pass <= repeat; ++pass) {
+            const std::string dyn_sys = split_test ? ((pass == 1) ? dynamic1 : dynamic2) : "";
             mtmd_audio_stream_params sp = mtmd_audio_stream_params_default();
             sp.n_prompt = 0;
             sp.prompt = nullptr;
@@ -335,7 +358,8 @@ int main(int argc, char **argv) {
 
             llama_pos n_past = 0;
             bool cache_hit = false;
-            size_t prefix_tok_count = 0;
+            size_t static_tok_count = 0;
+            size_t dyn_tok_count = 0;
             const auto t_prefix = std::chrono::steady_clock::now();
             if (sys == cached_sys && !cached_prefix_state.empty()) {
                 llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1);
@@ -343,7 +367,7 @@ int main(int argc, char **argv) {
                     ctx, cached_prefix_state.data(), cached_prefix_state.size(), 0);
                 if (restored > 0) {
                     n_past = cached_prefix_pos;
-                    prefix_tok_count = (size_t) n_past;
+                    static_tok_count = (size_t) n_past;
                     cache_hit = true;
                 } else {
                     std::fprintf(stderr, "prefix snapshot restore failed; falling back to prefill\n");
@@ -354,15 +378,15 @@ int main(int argc, char **argv) {
             }
             if (!cache_hit) {
                 llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1);
-                const std::string prefix = "<|im_start|>system\n" + sys + "<|im_end|>\n<|im_start|>user\n";
-                std::vector<llama_token> prefix_toks;
-                if (!tokenize_text(vocab, prefix, /*add_special=*/true, /*parse_special=*/true, prefix_toks) ||
-                    !prefill_tokens(ctx, batch, prefix_toks, n_batch, n_ctx, 32, n_past, /*logits_last=*/false)) {
-                    std::fprintf(stderr, "prefix prefill failed\n");
+                const std::string static_prefix = "<|im_start|>system\n" + sys;
+                std::vector<llama_token> static_toks;
+                if (!tokenize_text(vocab, static_prefix, /*add_special=*/true, /*parse_special=*/true, static_toks) ||
+                    !prefill_tokens(ctx, batch, static_toks, n_batch, n_ctx, 32, n_past, /*logits_last=*/false)) {
+                    std::fprintf(stderr, "static prefix prefill failed\n");
                     mtmd_audio_stream_free(stream);
                     return 1;
                 }
-                prefix_tok_count = prefix_toks.size();
+                static_tok_count = static_toks.size();
                 const size_t state_size = llama_state_seq_get_size(ctx, 0);
                 if (state_size > 0 && state_size <= kMaxPrefixSnapshotBytes) {
                     std::vector<uint8_t> buf(state_size);
@@ -375,8 +399,25 @@ int main(int argc, char **argv) {
                     }
                 }
             }
+            {
+                const std::string tail = dyn_sys + "<|im_end|>\n<|im_start|>user\n";
+                std::vector<llama_token> dyn_toks;
+                if (!tokenize_text(vocab, tail, /*add_special=*/false, /*parse_special=*/true, dyn_toks) ||
+                    !prefill_tokens(ctx, batch, dyn_toks, n_batch, n_ctx, 32, n_past, /*logits_last=*/false)) {
+                    std::fprintf(stderr, "dynamic tail prefill failed\n");
+                    mtmd_audio_stream_free(stream);
+                    return 1;
+                }
+                dyn_tok_count = dyn_toks.size();
+            }
             const int prefix_ms = (int) std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - t_prefix).count();
+
+            if (split_test && pass >= 2 && !cache_hit) {
+                std::fprintf(stderr, "ERROR: expected cache_hit=1 on split-test pass %d!\n", pass);
+                mtmd_audio_stream_free(stream);
+                return 1;
+            }
 
             const size_t hop_samples = (size_t) std::max(1, hop_ms * sr / 1000);
             int64_t stream_push_ms = 0;
@@ -447,7 +488,8 @@ int main(int argc, char **argv) {
             const llama_pos prompt_end_pos = n_past;
 
             const auto t_dec = std::chrono::steady_clock::now();
-            if (!greedy_decode(ctx, vocab, sampler, batch, n_past, max_tokens, out, tokens)) {
+            int first_token_ms = -1;
+            if (!greedy_decode(ctx, vocab, sampler, batch, n_past, max_tokens, out, tokens, t_flush, first_token_ms)) {
                 mtmd_audio_stream_free(stream);
                 return 1;
             }
@@ -456,14 +498,16 @@ int main(int argc, char **argv) {
 
             mtmd_audio_stream_free(stream);
 
-            std::fprintf(stderr, "stats: mode=stream pass=%d/%d cache_hit=%d snapshot_bytes=%zu hop_ms=%d prefix_toks=%zu push_rows=%d flush_rows=%d prompt_toks=%d prefix_ms=%d stream_push_ms=%lld flush_ms=%d decode_ms=%d post_release_ms=%d tokens=%d\n",
+            std::fprintf(stderr, "stats: mode=stream pass=%d/%d cache_hit=%d snapshot_bytes=%zu hop_ms=%d static_toks=%zu dyn_toks=%zu push_rows=%d flush_rows=%d prompt_toks=%d prefix_ms=%d stream_push_ms=%lld flush_ms=%d first_token_ms=%d decode_ms=%d post_release_ms=%d tokens=%d\n",
                          pass, repeat, cache_hit ? 1 : 0, cached_prefix_state.size(),
-                         hop_ms, prefix_tok_count, total_rows_pushed, flush_rows, (int) prompt_end_pos,
-                         prefix_ms, (long long) stream_push_ms, flush_ms, dec_ms, flush_ms + dec_ms, tokens);
+                         hop_ms, static_tok_count, dyn_tok_count, total_rows_pushed, flush_rows, (int) prompt_end_pos,
+                         prefix_ms, (long long) stream_push_ms, flush_ms, first_token_ms, dec_ms, flush_ms + dec_ms, tokens);
+            std::fprintf(stderr, "pass %d/%d out: %s\n", pass, repeat, out.c_str());
 
             if (pass == 1) {
                 first_out = out;
-            } else if (out != first_out) {
+                first_dyn = dyn_sys;
+            } else if (dyn_sys == first_dyn && out != first_out) {
                 std::fprintf(stderr, "ERROR: pass %d output mismatch!\n  pass 1: %s\n  pass %d: %s\n",
                              pass, first_out.c_str(), pass, out.c_str());
                 return 1;

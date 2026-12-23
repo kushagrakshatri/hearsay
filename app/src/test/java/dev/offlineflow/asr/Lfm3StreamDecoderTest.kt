@@ -4,6 +4,7 @@ import dev.offlineflow.cleanup.Lfm3AudioPrompt
 import dev.offlineflow.cleanup.Style
 import dev.offlineflow.core.StreamFeed
 import dev.offlineflow.llm.StreamRunStats
+import dev.offlineflow.llm.TokenListener
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -33,10 +34,12 @@ class Lfm3StreamDecoderTest {
         private val failPushAt: Int = -1,
         private val failFinish: Boolean = false,
         private val rawOutput: String = "Hello world.",
+        private val tokenPieces: List<String>? = null,
         private val rowsPerPush: (Int) -> Int = { n -> if (n >= 7680) 6 else 0 },
     ) : Lfm3StreamClient {
         var startCalls = 0
-        var lastSystemPrompt: String? = null
+        var lastStaticSystem: String? = null
+        var lastDynamicSystem: String? = null
         var lastStepMs = 0
         val pushedSizes = ArrayList<Int>()
         val threads = ArrayList<String>()
@@ -44,10 +47,11 @@ class Lfm3StreamDecoderTest {
         var lastMaxTokens = 0
         var cancelCalls = 0
 
-        override fun streamStart(systemPrompt: String, stepMs: Int): Boolean {
+        override fun streamStart(staticSystem: String, dynamicSystem: String, stepMs: Int): Boolean {
             threads += Thread.currentThread().name
             startCalls++
-            lastSystemPrompt = systemPrompt
+            lastStaticSystem = staticSystem
+            lastDynamicSystem = dynamicSystem
             lastStepMs = stepMs
             return startOk
         }
@@ -59,12 +63,15 @@ class Lfm3StreamDecoderTest {
             return rowsPerPush(pcm.size)
         }
 
-        override fun streamFinish(maxTokens: Int): String {
+        override fun streamFinish(maxTokens: Int, listener: TokenListener?): String {
             threads += Thread.currentThread().name
             finishCalls++
             lastMaxTokens = maxTokens
             if (failFinish) throw IllegalStateException("stream finish failed")
-            return rawOutput
+            if (listener != null && tokenPieces != null) {
+                for (p in tokenPieces) listener.onToken(p)
+            }
+            return tokenPieces?.joinToString("") ?: rawOutput
         }
 
         override fun streamCancel() {
@@ -79,7 +86,11 @@ class Lfm3StreamDecoderTest {
     @Test
     fun multiHopFeedPrefillsHopsAndPostProcessesOutput() {
         val client = FakeStreamClient(rawOutput = "\"Emile Claus met Jenny Montigny.\"")
-        val prompt = Lfm3AudioPrompt.systemPrompt(Style.CASUAL, listOf("Emile", "Claus", "Jenny", "Montigny"))
+        val split = Lfm3AudioPrompt.splitSystemPrompt(
+            Style.CASUAL,
+            dictionary = listOf("Hearsay"),
+            screenNames = listOf("Emile", "Claus", "Jenny", "Montigny"),
+        )
         var now = 100L
         val feed = StreamFeed(
             scope = scope,
@@ -87,7 +98,8 @@ class Lfm3StreamDecoderTest {
             open = {
                 Lfm3StreamDecoder(
                     client = client,
-                    systemPrompt = prompt,
+                    staticSystem = split.staticSystem,
+                    dynamicSystem = split.dynamicSystem,
                     style = Style.CASUAL,
                     maxTokens = 1024,
                     hopMs = 480,
@@ -104,7 +116,8 @@ class Lfm3StreamDecoderTest {
         result!!
 
         assertEquals(1, client.startCalls)
-        assertEquals(prompt, client.lastSystemPrompt)
+        assertEquals(split.staticSystem, client.lastStaticSystem)
+        assertEquals(split.dynamicSystem, client.lastDynamicSystem)
         assertEquals(480, client.lastStepMs)
         assertEquals(listOf(7680, 7680, 7680, 960), client.pushedSizes)
         assertEquals(1, client.finishCalls)
@@ -126,7 +139,7 @@ class Lfm3StreamDecoderTest {
         val feed = StreamFeed(
             scope = scope,
             dispatcher = speech,
-            open = { Lfm3StreamDecoder(client, "prompt", Style.POLISHED, hopMs = 480) },
+            open = { Lfm3StreamDecoder(client, "prompt", style = Style.POLISHED, hopMs = 480) },
             hopMs = 480,
         )
 
@@ -141,7 +154,9 @@ class Lfm3StreamDecoderTest {
         assertEquals(0, client.finishCalls)
         assertEquals(1, client.cancelCalls)
         assertFalse(feed.busy)
-        assertNull(runBlocking { feed.finish() })
+        var partialCalled = false
+        assertNull(runBlocking { feed.finish(onPartial = { partialCalled = true }) })
+        assertFalse(partialCalled)
     }
 
     @Test
@@ -150,7 +165,7 @@ class Lfm3StreamDecoderTest {
         val feed = StreamFeed(
             scope = scope,
             dispatcher = speech,
-            open = { Lfm3StreamDecoder(client, "prompt", Style.POLISHED, hopMs = 480) },
+            open = { Lfm3StreamDecoder(client, "prompt", style = Style.POLISHED, hopMs = 480) },
             hopMs = 480,
         )
 
@@ -174,7 +189,7 @@ class Lfm3StreamDecoderTest {
         val feed = StreamFeed(
             scope = scope,
             dispatcher = speech,
-            open = { Lfm3StreamDecoder(client, "prompt", Style.POLISHED, hopMs = 480) },
+            open = { Lfm3StreamDecoder(client, "prompt", style = Style.POLISHED, hopMs = 480) },
             hopMs = 480,
         )
 
@@ -192,7 +207,7 @@ class Lfm3StreamDecoderTest {
         val feed = StreamFeed(
             scope = scope,
             dispatcher = speech,
-            open = { Lfm3StreamDecoder(client, "prompt", Style.POLISHED, hopMs = 480) },
+            open = { Lfm3StreamDecoder(client, "prompt", style = Style.POLISHED, hopMs = 480) },
             hopMs = 480,
         )
 
@@ -211,7 +226,7 @@ class Lfm3StreamDecoderTest {
         val feed = StreamFeed(
             scope = scope,
             dispatcher = speech,
-            open = { Lfm3StreamDecoder(client, "prompt", Style.POLISHED, hopMs = 480) },
+            open = { Lfm3StreamDecoder(client, "prompt", style = Style.POLISHED, hopMs = 480) },
             hopMs = 480,
         )
 
@@ -226,7 +241,7 @@ class Lfm3StreamDecoderTest {
     @Test
     fun directDecoderDrainsUnpushedAudioOnFinishAndCloseIsIdempotent() {
         val client = FakeStreamClient(rawOutput = "Direct clip.")
-        val decoder = Lfm3StreamDecoder(client, "prompt", Style.POLISHED, maxTokens = 64, hopMs = 480)
+        val decoder = Lfm3StreamDecoder(client, "prompt", style = Style.POLISHED, maxTokens = 64, hopMs = 480)
 
         decoder.accept(FloatArray(1600))
         decoder.accept(FloatArray(1600))
@@ -244,6 +259,49 @@ class Lfm3StreamDecoderTest {
     }
 
     @Test
+    fun streamFeedForwardsLivePartialTokensAndStripsLeadingQuote() {
+        val client = FakeStreamClient(tokenPieces = listOf("\"", "An", " important", " person", ".", "\""))
+        val feed = StreamFeed(
+            scope = scope,
+            dispatcher = speech,
+            open = { Lfm3StreamDecoder(client, "static", "\nOn-screen names: Emile.", Style.POLISHED, hopMs = 480) },
+            hopMs = 480,
+        )
+        val partials = ArrayList<String>()
+        feed.talkMs(600)
+        val result = runBlocking { feed.finish(onPartial = { partials += it }) }
+        assertNotNull(result)
+        assertEquals("An important person.", result!!.text)
+        assertEquals(
+            listOf("An", "An important", "An important person", "An important person.", "An important person."),
+            partials,
+        )
+    }
+
+    @Test
+    fun partialCallbackExceptionDoesNotAbortDecodeOrDropTranscript() {
+        val client = FakeStreamClient(tokenPieces = listOf("Hello", " world", "."))
+        val feed = StreamFeed(
+            scope = scope,
+            dispatcher = speech,
+            open = { Lfm3StreamDecoder(client, "static", style = Style.POLISHED, hopMs = 480) },
+            hopMs = 480,
+        )
+        var calls = 0
+        feed.talkMs(500)
+        val result = runBlocking {
+            feed.finish(onPartial = {
+                calls++
+                throw RuntimeException("UI callback boom")
+            })
+        }
+        assertNotNull(result)
+        assertEquals("Hello world.", result!!.text)
+        // Failed once on first token, disabled for remaining tokens without crashing decode.
+        assertEquals(1, calls)
+    }
+
+    @Test
     fun streamRunStatsDerivedMetrics() {
         val stats = StreamRunStats(
             prefixMs = 300,
@@ -252,9 +310,13 @@ class Lfm3StreamDecoderTest {
             decodeMs = 250,
             tokens = 20,
             audioSamples = 128_000,
+            firstTokenMs = 95,
+            prefixCacheHit = true,
         )
         assertEquals(300L, stats.postReleaseMs)
         assertEquals(8000L, stats.audioMs)
         assertEquals(80.0, stats.tokensPerSec!!, 1e-9)
+        assertEquals(95L, stats.firstTokenMs)
+        assertTrue(stats.prefixCacheHit)
     }
 }

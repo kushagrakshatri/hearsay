@@ -7,6 +7,7 @@ import dev.offlineflow.llm.AudioRunStats
 import dev.offlineflow.llm.CpuCores
 import dev.offlineflow.llm.Lfm3AudioEngine
 import dev.offlineflow.llm.StreamRunStats
+import dev.offlineflow.llm.TokenListener
 import dev.offlineflow.model.ModelManager
 import java.io.File
 
@@ -15,9 +16,9 @@ import java.io.File
  * can be unit-tested on the JVM without loading JNI libraries.
  */
 internal interface Lfm3StreamClient {
-    fun streamStart(systemPrompt: String, stepMs: Int): Boolean
+    fun streamStart(staticSystem: String, dynamicSystem: String, stepMs: Int): Boolean
     fun streamPush(pcm: FloatArray): Int
-    fun streamFinish(maxTokens: Int): String
+    fun streamFinish(maxTokens: Int, listener: TokenListener? = null): String
     fun streamCancel()
 }
 
@@ -28,7 +29,8 @@ internal interface Lfm3StreamClient {
  */
 internal class Lfm3StreamDecoder(
     private val client: Lfm3StreamClient,
-    systemPrompt: String,
+    staticSystem: String,
+    dynamicSystem: String = "",
     private val style: Style,
     private val maxTokens: Int = 512,
     hopMs: Int = Lfm3SpeechEngine.DEFAULT_HOP_MS,
@@ -42,7 +44,7 @@ internal class Lfm3StreamDecoder(
     private var closed = false
 
     init {
-        if (!client.streamStart(systemPrompt, hopMs)) {
+        if (!client.streamStart(staticSystem, dynamicSystem, hopMs)) {
             throw IllegalStateException("LFM3 audio stream start failed")
         }
     }
@@ -83,13 +85,31 @@ internal class Lfm3StreamDecoder(
         return if (rows > 0) longArrayOf(elapsed) else LongArray(0)
     }
 
-    override fun finishInput() {
+    override fun finishInput() = finishInput(null)
+
+    override fun finishInput(onPartial: ((String) -> Unit)?) {
         if (finished || closed) return
         if (pending.isNotEmpty()) {
             pushPending()
         }
         val budget = Lfm3AudioPrompt.maxTokensFor(totalSamples).coerceAtMost(maxTokens)
-        val raw = client.streamFinish(budget)
+        val listener = onPartial?.let { cb ->
+            val sb = StringBuilder()
+            var callbackFailed = false
+            TokenListener { piece ->
+                if (piece.isEmpty() || closed) return@TokenListener
+                sb.append(piece)
+                val partial = Lfm3AudioPrompt.cleanPartial(sb.toString())
+                if (partial.isNotEmpty() && !callbackFailed) {
+                    try {
+                        cb(partial)
+                    } catch (_: Throwable) {
+                        callbackFailed = true
+                    }
+                }
+            }
+        }
+        val raw = client.streamFinish(budget, listener)
         resultText = Lfm3AudioPrompt.postProcess(raw, style)
         finished = true
     }
@@ -124,32 +144,39 @@ class Lfm3SpeechEngine private constructor(
     val lastStreamRun: StreamRunStats? get() = engine.lastStreamRun
     val supportsAudioStream: Boolean get() = engine.supportsAudioStream
 
-    /** Pre-warms the in-RAM prefix snapshot for [systemPrompt] so the next [openStream] skips prefill. */
-    fun warmPrefix(systemPrompt: String): Boolean = engine.warmPrefix(systemPrompt)
+    /** Pre-warms the in-RAM static prefix snapshot for [staticSystem] so the next [openStream] skips static prefill. */
+    fun warmPrefix(staticSystem: String): Boolean = engine.warmPrefix(staticSystem)
 
-    /** Opens a live streaming prefill [StreamDecoder] using [systemPrompt] and [style]. Speech thread only. */
+    /** Opens a live streaming prefill [StreamDecoder] using split [staticSystem]/[dynamicSystem] and [style]. Speech thread only. */
     fun openStream(
-        systemPrompt: String,
+        staticSystem: String,
+        dynamicSystem: String = "",
         style: Style,
         maxTokens: Int = 512,
         hopMs: Int = DEFAULT_HOP_MS,
     ): StreamDecoder = Lfm3StreamDecoder(
         client = object : Lfm3StreamClient {
-            override fun streamStart(systemPrompt: String, stepMs: Int): Boolean =
-                engine.streamStart(systemPrompt, stepMs)
+            override fun streamStart(staticSystem: String, dynamicSystem: String, stepMs: Int): Boolean =
+                engine.streamStart(staticSystem, dynamicSystem, stepMs)
             override fun streamPush(pcm: FloatArray): Int = engine.streamPush(pcm)
-            override fun streamFinish(maxTokens: Int): String = engine.streamFinish(maxTokens)
+            override fun streamFinish(maxTokens: Int, listener: TokenListener?): String =
+                engine.streamFinish(maxTokens, listener)
             override fun streamCancel() = engine.streamCancel()
         },
-        systemPrompt = systemPrompt,
+        staticSystem = staticSystem,
+        dynamicSystem = dynamicSystem,
         style = style,
         maxTokens = maxTokens,
         hopMs = hopMs,
     )
 
-    /** Runs single-pass whole-clip audio-to-text with [systemPrompt] and [maxTokens]. */
-    fun transcribeClean(samples: FloatArray, systemPrompt: String, maxTokens: Int): String =
-        engine.transcribe(systemPrompt, samples, maxTokens)
+    /** Runs single-pass whole-clip audio-to-text with [systemPrompt], [maxTokens], and optional [listener]. */
+    fun transcribeClean(
+        samples: FloatArray,
+        systemPrompt: String,
+        maxTokens: Int,
+        listener: TokenListener? = null,
+    ): String = engine.transcribe(systemPrompt, samples, maxTokens, listener)
 
     override fun transcribe(samples: FloatArray, prompt: String?): String =
         engine.transcribe(prompt ?: Lfm3AudioPrompt.VERBATIM_SYSTEM, samples, Lfm3AudioPrompt.maxTokensFor(samples.size))

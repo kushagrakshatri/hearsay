@@ -54,10 +54,12 @@ struct Lfm3Audio {
     int64_t flush_ms = 0;
     int64_t decode_ms = 0;
     int64_t stream_samples = 0;
-    // Last whole-clip run stats: {encodeAndPromptMs, decodeMs, tokens, audioSamples}.
-    int last[4] = {0, 0, 0, 0};
-    // Last streaming run stats: {prefixMs, streamPushMs, flushMs, decodeMs, tokens, audioSamples}.
-    int last_stream[6] = {0, 0, 0, 0, 0, 0};
+    int64_t first_token_ms = -1;
+    int prefix_cache_hit = 0;
+    // Last whole-clip run stats: {encodeAndPromptMs, decodeMs, tokens, audioSamples, firstTokenMs}.
+    int last[5] = {0, 0, 0, 0, -1};
+    // Last streaming run stats: {prefixMs, streamPushMs, flushMs, decodeMs, tokens, audioSamples, firstTokenMs, prefixCacheHit}.
+    int last_stream[8] = {0, 0, 0, 0, 0, 0, -1, 0};
     // Core pinning, matching llama_jni.cpp (-1 not tried, 0 refused, 1 applied).
     bool pin_on = false;
     cpu_set_t pin;
@@ -98,15 +100,40 @@ std::string jstr(JNIEnv *env, jstring s) {
 jstring to_jstring(JNIEnv *env, const std::string &out) {
     // Build via String(byte[], "UTF-8"): token pieces may not be valid modified UTF-8.
     jbyteArray bytes = env->NewByteArray((jsize) out.size());
+    if (!bytes) return nullptr;
     env->SetByteArrayRegion(bytes, 0, (jsize) out.size(), reinterpret_cast<const jbyte *>(out.data()));
     jclass cls = env->FindClass("java/lang/String");
+    if (!cls) { env->DeleteLocalRef(bytes); return nullptr; }
     jmethodID ctor = env->GetMethodID(cls, "<init>", "([BLjava/lang/String;)V");
     jstring enc = env->NewStringUTF("UTF-8");
-    auto result = (jstring) env->NewObject(cls, ctor, bytes, enc);
+    jstring result = nullptr;
+    if (ctor && enc) {
+        result = (jstring) env->NewObject(cls, ctor, bytes, enc);
+    }
     env->DeleteLocalRef(bytes);
-    env->DeleteLocalRef(enc);
+    if (enc) env->DeleteLocalRef(enc);
     env->DeleteLocalRef(cls);
     return result;
+}
+
+// Returns the prefix length of [s] ending on a complete UTF-8 codepoint boundary so streamed
+// token pieces never split a multi-byte UTF-8 character across two listener callbacks.
+size_t utf8_complete_len(const std::string &s) {
+    const size_t len = s.size();
+    if (len == 0) return 0;
+    size_t i = len;
+    while (i > 0 && i > len - 4 && (static_cast<unsigned char>(s[i - 1]) & 0xC0) == 0x80) {
+        --i;
+    }
+    if (i == 0) return len;
+    const unsigned char lead = static_cast<unsigned char>(s[i - 1]);
+    size_t expected = 1;
+    if ((lead & 0x80) == 0) expected = 1;
+    else if ((lead & 0xE0) == 0xC0) expected = 2;
+    else if ((lead & 0xF0) == 0xE0) expected = 3;
+    else if ((lead & 0xF8) == 0xF0) expected = 4;
+    else return len;
+    return (len - (i - 1) < expected) ? (i - 1) : len;
 }
 
 bool tokenize_text(
@@ -188,17 +215,70 @@ bool prefill_embd_rows(Lfm3Audio &e, const float *embd, int32_t n_rows, llama_po
     return true;
 }
 
-bool greedy_decode(Lfm3Audio &e, llama_pos &n_past, int max_tokens, std::string &out, int &tokens) {
+bool greedy_decode(
+    Lfm3Audio &e,
+    llama_pos &n_past,
+    int max_tokens,
+    std::string &out,
+    int &tokens,
+    std::chrono::steady_clock::time_point t_origin,
+    int64_t &first_token_ms,
+    JNIEnv *env,
+    jobject listener) {
     const int budget = std::min<int>(std::max<int>(1, max_tokens), e.n_ctx - (int) n_past - 1);
     out.clear();
     tokens = 0;
+    first_token_ms = -1;
     llama_sampler_reset(e.sampler);
+
+    jmethodID on_token_mid = nullptr;
+    if (env && listener) {
+        jclass listener_cls = env->GetObjectClass(listener);
+        if (listener_cls) {
+            on_token_mid = env->GetMethodID(listener_cls, "onToken", "(Ljava/lang/String;)V");
+            env->DeleteLocalRef(listener_cls);
+        }
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            on_token_mid = nullptr;
+        }
+    }
+
+    auto emit_piece = [&](const std::string &chunk) {
+        if (chunk.empty()) return;
+        if (first_token_ms < 0) {
+            first_token_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t_origin).count();
+        }
+        if (env && listener && on_token_mid) {
+            jstring jpiece = to_jstring(env, chunk);
+            if (jpiece) {
+                env->CallVoidMethod(listener, on_token_mid, jpiece);
+                env->DeleteLocalRef(jpiece);
+            }
+            if (env->ExceptionCheck()) {
+                LOGE("TokenListener.onToken threw; disabling listener for remainder of decode");
+                env->ExceptionClear();
+                on_token_mid = nullptr;
+            }
+        }
+    };
+
     char piece[256];
+    std::string pending_utf8;
     for (int i = 0; i < budget; ++i) {
         const llama_token tok = llama_sampler_sample(e.sampler, e.ctx, -1);
         if (llama_vocab_is_eog(e.vocab, tok)) break;
         const int n = llama_token_to_piece(e.vocab, tok, piece, sizeof(piece), 0, false);
-        if (n > 0) out.append(piece, n);
+        if (n > 0) {
+            out.append(piece, n);
+            pending_utf8.append(piece, n);
+            const size_t ready = utf8_complete_len(pending_utf8);
+            if (ready > 0) {
+                emit_piece(pending_utf8.substr(0, ready));
+                pending_utf8.erase(0, ready);
+            }
+        }
         ++tokens;
         if (i + 1 >= budget) break;
 
@@ -213,12 +293,17 @@ bool greedy_decode(Lfm3Audio &e, llama_pos &n_past, int max_tokens, std::string 
             return false;
         }
     }
+    if (!pending_utf8.empty()) {
+        emit_piece(pending_utf8);
+    }
     return true;
 }
 
-bool load_or_prefill_prefix(Lfm3Audio &e, const std::string &sys, llama_pos &pos, bool &hit) {
+// Loads or prefills ONLY the cacheable static prefix ("<|im_start|>system\n" + static_sys),
+// leaving the system turn open so dynamic per-screen names can be appended without busting the snapshot.
+bool load_or_prefill_static_prefix(Lfm3Audio &e, const std::string &static_sys, llama_pos &pos, bool &hit) {
     hit = false;
-    if (sys == e.cached_sys && !e.cached_prefix_state.empty()) {
+    if (static_sys == e.cached_sys && !e.cached_prefix_state.empty()) {
         llama_memory_seq_rm(llama_get_memory(e.ctx), 0, -1, -1);
         const size_t restored = llama_state_seq_set_data(
             e.ctx, e.cached_prefix_state.data(), e.cached_prefix_state.size(), 0);
@@ -236,10 +321,9 @@ bool load_or_prefill_prefix(Lfm3Audio &e, const std::string &sys, llama_pos &pos
     llama_memory_seq_rm(llama_get_memory(e.ctx), 0, -1, -1);
     pos = 0;
     std::string prefix;
-    prefix.reserve(sys.size() + 64);
+    prefix.reserve(static_sys.size() + 32);
     prefix += "<|im_start|>system\n";
-    prefix += sys;
-    prefix += "<|im_end|>\n<|im_start|>user\n";
+    prefix += static_sys;
 
     std::vector<llama_token> toks;
     if (!tokenize_text(e.vocab, prefix, /*add_special=*/true, /*parse_special=*/true, toks) ||
@@ -253,10 +337,25 @@ bool load_or_prefill_prefix(Lfm3Audio &e, const std::string &sys, llama_pos &pos
         const size_t written = llama_state_seq_get_data(e.ctx, buf.data(), buf.size(), 0);
         if (written > 0) {
             buf.resize(written);
-            e.cached_sys = sys;
+            e.cached_sys = static_sys;
             e.cached_prefix_pos = pos;
             e.cached_prefix_state = std::move(buf);
         }
+    }
+    return true;
+}
+
+// Appends the tiny per-dictation dynamic tail (screen names + turn boundary) onto seq 0.
+bool prefill_dynamic_tail(Lfm3Audio &e, const std::string &dynamic_sys, llama_pos &pos) {
+    std::string tail;
+    tail.reserve(dynamic_sys.size() + 32);
+    tail += dynamic_sys;
+    tail += "<|im_end|>\n<|im_start|>user\n";
+
+    std::vector<llama_token> toks;
+    if (!tokenize_text(e.vocab, tail, /*add_special=*/false, /*parse_special=*/true, toks) ||
+        !prefill_tokens(e, toks, /*margin=*/32, pos, /*logits_last=*/false)) {
+        return false;
     }
     return true;
 }
@@ -268,6 +367,8 @@ void reset_stream_state(Lfm3Audio *e) {
     e->flush_ms = 0;
     e->decode_ms = 0;
     e->stream_samples = 0;
+    e->first_token_ms = -1;
+    e->prefix_cache_hit = 0;
 }
 
 // Idempotent: frees any active stream, resets stream accumulators, and clears seq 0 memory
@@ -419,37 +520,38 @@ Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeInit(
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeWarmPrefix(
-    JNIEnv *env, jobject, jlong handle, jstring jsystem_prompt) {
+    JNIEnv *env, jobject, jlong handle, jstring jstatic_system) {
     auto *e = reinterpret_cast<Lfm3Audio *>(handle);
     if (!e || !e->ctx || !e->vocab || e->stream != nullptr) return JNI_FALSE;
 
-    const std::string sys = jstr(env, jsystem_prompt);
-    if (sys == e->cached_sys && !e->cached_prefix_state.empty()) return JNI_TRUE;
+    const std::string static_sys = jstr(env, jstatic_system);
+    if (static_sys == e->cached_sys && !e->cached_prefix_state.empty()) return JNI_TRUE;
 
     ScopedPin pin(*e);
     const auto t0 = std::chrono::steady_clock::now();
     llama_pos pos = 0;
     bool cache_hit = false;
-    if (!load_or_prefill_prefix(*e, sys, pos, cache_hit)) {
+    if (!load_or_prefill_static_prefix(*e, static_sys, pos, cache_hit)) {
         llama_memory_seq_rm(llama_get_memory(e->ctx), 0, -1, -1);
         return JNI_FALSE;
     }
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t0).count();
-    LOGI("warm prefix: cache_hit=%d pos=%d bytes=%zu ms=%lld",
+    LOGI("warm static prefix: cache_hit=%d pos=%d bytes=%zu ms=%lld",
          cache_hit ? 1 : 0, (int) pos, e->cached_prefix_state.size(), (long long) ms);
     return JNI_TRUE;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeStreamStart(
-    JNIEnv *env, jobject, jlong handle, jstring jsystem_prompt, jint step_ms) {
+    JNIEnv *env, jobject, jlong handle, jstring jstatic_system, jstring jdynamic_system, jint step_ms) {
     auto *e = reinterpret_cast<Lfm3Audio *>(handle);
     if (!e || !e->mctx || !mtmd_support_audio_stream(e->mctx) || e->n_embd <= 0) {
         return JNI_FALSE;
     }
 
-    const std::string sys = jstr(env, jsystem_prompt);
+    const std::string static_sys = jstr(env, jstatic_system);
+    const std::string dynamic_sys = jstr(env, jdynamic_system);
     ScopedPin pin(*e);
     cancel_stream(e);
 
@@ -466,15 +568,17 @@ Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeStreamStart(
 
     const auto t0 = std::chrono::steady_clock::now();
     bool cache_hit = false;
-    if (!load_or_prefill_prefix(*e, sys, e->stream_pos, cache_hit)) {
+    if (!load_or_prefill_static_prefix(*e, static_sys, e->stream_pos, cache_hit) ||
+        !prefill_dynamic_tail(*e, dynamic_sys, e->stream_pos)) {
         LOGE("stream prefix prefill failed");
         cancel_stream(e);
         return JNI_FALSE;
     }
+    e->prefix_cache_hit = cache_hit ? 1 : 0;
     e->prefix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t0).count();
-    LOGI("stream start: cache_hit=%d pos=%d prefix_ms=%lld",
-         cache_hit ? 1 : 0, (int) e->stream_pos, (long long) e->prefix_ms);
+    LOGI("stream start: cache_hit=%d pos=%d prefix_ms=%lld dyn_bytes=%zu",
+         e->prefix_cache_hit, (int) e->stream_pos, (long long) e->prefix_ms, dynamic_sys.size());
     return JNI_TRUE;
 }
 
@@ -525,7 +629,7 @@ Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeStreamPush(
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeStreamFinish(
-    JNIEnv *env, jobject, jlong handle, jint max_tokens) {
+    JNIEnv *env, jobject, jlong handle, jint max_tokens, jobject listener) {
     auto *e = reinterpret_cast<Lfm3Audio *>(handle);
     if (!e || !e->stream) return nullptr;
 
@@ -570,7 +674,7 @@ Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeStreamFinish(
     std::string out;
     int tokens = 0;
     const auto t_dec = std::chrono::steady_clock::now();
-    if (!greedy_decode(*e, e->stream_pos, max_tokens, out, tokens)) {
+    if (!greedy_decode(*e, e->stream_pos, max_tokens, out, tokens, t_flush, e->first_token_ms, env, listener)) {
         cancel_stream(e);
         return nullptr;
     }
@@ -583,11 +687,13 @@ Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeStreamFinish(
     e->last_stream[3] = (int) e->decode_ms;
     e->last_stream[4] = tokens;
     e->last_stream[5] = (int) e->stream_samples;
+    e->last_stream[6] = (int) e->first_token_ms;
+    e->last_stream[7] = e->prefix_cache_hit;
 
-    LOGI("stream finish: samples=%lld prompt_toks=%d prefix=%lldms push=%lldms flush=%lldms dec=%lldms post_release=%lldms toks=%d",
-         (long long) e->stream_samples, (int) prompt_end,
+    LOGI("stream finish: samples=%lld prompt_toks=%d cache_hit=%d prefix=%lldms push=%lldms flush=%lldms first_tok=%lldms dec=%lldms post_release=%lldms toks=%d",
+         (long long) e->stream_samples, (int) prompt_end, e->prefix_cache_hit,
          (long long) e->prefix_ms, (long long) e->stream_push_ms,
-         (long long) e->flush_ms, (long long) e->decode_ms,
+         (long long) e->flush_ms, (long long) e->first_token_ms, (long long) e->decode_ms,
          (long long) (e->flush_ms + e->decode_ms), tokens);
 
     mtmd_audio_stream_free(e->stream);
@@ -605,12 +711,12 @@ Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeStreamCancel(JNIEnv *, jobject, j
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeTranscribe(
-    JNIEnv *env, jobject, jlong handle, jstring jsystem_prompt, jfloatArray jpcm, jint max_tokens) {
+    JNIEnv *env, jobject, jlong handle, jstring jsystem_prompt, jfloatArray jpcm, jint max_tokens, jobject listener) {
     auto *e = reinterpret_cast<Lfm3Audio *>(handle);
     if (!e || !jpcm) return env->NewStringUTF("");
 
     const jsize n_samples = env->GetArrayLength(jpcm);
-    e->last[0] = 0; e->last[1] = 0; e->last[2] = 0; e->last[3] = (int) n_samples;
+    e->last[0] = 0; e->last[1] = 0; e->last[2] = 0; e->last[3] = (int) n_samples; e->last[4] = -1;
     if (n_samples <= 0) return env->NewStringUTF("");
 
     const std::string sys = jstr(env, jsystem_prompt);
@@ -671,8 +777,9 @@ Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeTranscribe(
 
     std::string out;
     int tokens = 0;
+    int64_t first_token_ms = -1;
     const auto t_dec = std::chrono::steady_clock::now();
-    greedy_decode(*e, n_past, max_tokens, out, tokens);
+    greedy_decode(*e, n_past, max_tokens, out, tokens, t_enc, first_token_ms, env, listener);
     const int decode_ms = (int) std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t_dec).count();
 
@@ -680,25 +787,26 @@ Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeTranscribe(
     e->last[1] = decode_ms;
     e->last[2] = tokens;
     e->last[3] = (int) n_samples;
+    e->last[4] = (int) first_token_ms;
 
-    LOGI("transcribe: samples=%d prompt_toks=%zu enc_prompt=%dms dec=%dms toks=%d",
-         (int) n_samples, n_prompt_tokens, encode_prompt_ms, decode_ms, tokens);
+    LOGI("transcribe: samples=%d prompt_toks=%zu enc_prompt=%dms first_tok=%lldms dec=%dms toks=%d",
+         (int) n_samples, n_prompt_tokens, encode_prompt_ms, (long long) first_token_ms, decode_ms, tokens);
     return to_jstring(env, out);
 }
 
 extern "C" JNIEXPORT jintArray JNICALL
 Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeLastRun(JNIEnv *env, jobject, jlong handle) {
     auto *e = reinterpret_cast<Lfm3Audio *>(handle);
-    jintArray a = env->NewIntArray(4);
-    if (e && a) env->SetIntArrayRegion(a, 0, 4, e->last);
+    jintArray a = env->NewIntArray(5);
+    if (e && a) env->SetIntArrayRegion(a, 0, 5, e->last);
     return a;
 }
 
 extern "C" JNIEXPORT jintArray JNICALL
 Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeLastStreamRun(JNIEnv *env, jobject, jlong handle) {
     auto *e = reinterpret_cast<Lfm3Audio *>(handle);
-    jintArray a = env->NewIntArray(6);
-    if (e && a) env->SetIntArrayRegion(a, 0, 6, e->last_stream);
+    jintArray a = env->NewIntArray(8);
+    if (e && a) env->SetIntArrayRegion(a, 0, 8, e->last_stream);
     return a;
 }
 

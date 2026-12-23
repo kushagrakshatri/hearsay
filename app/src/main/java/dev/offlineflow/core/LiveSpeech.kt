@@ -83,8 +83,8 @@ class LiveSpeech(
      * The whole transcript: the stretches done while talking plus [tail], the speech after the
      * last pause. Null when a stretch failed, so the caller transcribes the recording in one go.
      */
-    suspend fun finish(tail: FloatArray, t: Timing?): String? {
-        stream?.let { return finishStream(it, t) }
+    suspend fun finish(tail: FloatArray, t: Timing?, onPartial: ((String) -> Unit)? = null): String? {
+        stream?.let { return finishStream(it, t, onPartial) }
         finishing = true
         val waitFrom = Timing.now()
         val backlogAtRelease = synchronized(parts) { parts.indices.filter { !parts[it].isCompleted }.sumOf { partMs[it] } }
@@ -119,10 +119,10 @@ class LiveSpeech(
     }
 
     /** Streaming: flushes the tail and returns the whole transcript; null (whole-recording fallback) when it failed. */
-    private suspend fun finishStream(feed: StreamFeed, t: Timing?): String? {
+    private suspend fun finishStream(feed: StreamFeed, t: Timing?, onPartial: ((String) -> Unit)?): String? {
         finishing = true
         pieces = null
-        val r = feed.finish()
+        val r = feed.finish(onPartial)
         val (label, setup, model) = streamInfo?.invoke() ?: Triple(null, null, "")
         t?.apply {
             speechEngine = label; speechSetup = setup; streamModel = model
