@@ -456,9 +456,9 @@ class OfflineFlowIME : InputMethodService() {
               if (streamDone) return@Runnable
               val partial = latestPartial.get() ?: return@Runnable
               if (partial.isEmpty()) return@Runnable
-              if ("first_token" !in timing.stages && timing.upAt > 0) {
+              if ("first_word" !in timing.stages && timing.upAt > 0) {
                   val at = firstTokenAt.get()
-                  timing.stages["first_token"] = if (at > 0) at - timing.upAt else (dev.offlineflow.core.Timing.now() - timing.upAt)
+                  timing.stages["first_word"] = if (at > 0) at - timing.upAt else (dev.offlineflow.core.Timing.now() - timing.upAt)
               }
               val formatted = withLeadingSpace(
                   if (preStyle == Style.VERBATIM) partial else Continuity.apply(partial, streamBefore),
@@ -470,9 +470,9 @@ class OfflineFlowIME : InputMethodService() {
           fun stopPartialUpdates() {
               streamDone = true
               mainHandler.removeCallbacks(applyPartial)
-              if ("first_token" !in timing.stages && timing.upAt > 0) {
+              if ("first_word" !in timing.stages && timing.upAt > 0) {
                   val at = firstTokenAt.get()
-                  if (at > 0) timing.stages["first_token"] = at - timing.upAt
+                  if (at > 0) timing.stages["first_word"] = at - timing.upAt
               }
           }
           fun clearComposingIfStreamed() {

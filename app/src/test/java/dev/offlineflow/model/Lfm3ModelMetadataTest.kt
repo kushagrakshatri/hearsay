@@ -22,13 +22,13 @@ class Lfm3ModelMetadataTest {
         assertEquals(2, m.assets.size)
 
         val backbone = m.assets[0]
-        assertEquals("LFM3-Audio-2B-Q4_0.gguf", backbone.name)
+        assertEquals("hearsay-lfm3-audio-2b-cleanup-v1-Q4_0.gguf", backbone.name)
         assertEquals(
-            "https://huggingface.co/LiquidAI/LFM3-Audio-2B-GGUF/resolve/main/LFM3-Audio-2B-Q4_0.gguf",
+            "https://github.com/kushagrakshatri/hearsay/releases/download/model-hearsay-lfm3-audio-2b-cleanup-v1/hearsay-lfm3-audio-2b-cleanup-v1-Q4_0.gguf",
             backbone.url,
         )
-        assertEquals(1_049_613_856L, backbone.bytes)
-        assertEquals("112e4acb79be79dcd8df5749495614817e51c064cd9ca576aead02b64b2b7584", backbone.sha256)
+        assertEquals(1_049_618_816L, backbone.bytes)
+        assertEquals("b87003c7a9bc17a9d9378dafa1b1f0e861ffd873aa16a7f40ef217d072722a2d", backbone.sha256)
 
         val mmproj = m.assets[1]
         assertEquals("mmproj-LFM3-Audio-2B-Q4_K_M.gguf", mmproj.name)

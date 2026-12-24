@@ -22,7 +22,8 @@ class ModelManager(context: Context) {
         // Superseded versions of a model still offered: delete the old file, and if it was fully
         // downloaded, mark the new version to fetch in the background (see [downloadUpgrades]).
         for ((n, m) in SUPERSEDED) {
-            val old = File(this, "llm/$n")
+            val rel = if (m.subdir.isEmpty()) n else "${m.subdir}/$n"
+            val old = File(this, rel)
             if (old.exists()) prefs.edit().putBoolean(KEY_UPGRADE + m.name, true).apply()
             old.delete(); File(old.path + ".part").delete()
         }
@@ -77,13 +78,15 @@ class ModelManager(context: Context) {
          * Runs one whole-utterance pass from 16 kHz PCM directly to cleaned text, skipping the separate cleanup LLM.
          */
         LFM3_AUDIO_2B(
-            "LFM3-Audio 2B (Liquid AI, LFM Open License) · single-model speech + cleanup",
+            "LFM3-Audio 2B Hearsay Cleanup v1 (Liquid AI, LFM Open License) · single-model speech + cleanup",
             Kind.SPEECH, Engine.LFM3_AUDIO, "lfm3-audio-2b",
             listOf(
+                // Hearsay cleanup fine-tune v1 (Dec 2026: frozen-encoder LoRA r=16, Q4_0).
+                // Base LFM3-Audio-2B-Q4_0.gguf is in SUPERSEDED: deleted on start and upgraded in-place.
                 Asset(
-                    "LFM3-Audio-2B-Q4_0.gguf",
-                    "$LFM3_AUDIO_REPO/LFM3-Audio-2B-Q4_0.gguf",
-                    1_049_613_856, "112e4acb79be79dcd8df5749495614817e51c064cd9ca576aead02b64b2b7584",
+                    "hearsay-lfm3-audio-2b-cleanup-v1-Q4_0.gguf",
+                    "https://github.com/kushagrakshatri/hearsay/releases/download/model-hearsay-lfm3-audio-2b-cleanup-v1/hearsay-lfm3-audio-2b-cleanup-v1-Q4_0.gguf",
+                    1_049_618_816, "b87003c7a9bc17a9d9378dafa1b1f0e861ffd873aa16a7f40ef217d072722a2d",
                 ),
                 Asset(
                     "mmproj-LFM3-Audio-2B-Q4_K_M.gguf",
@@ -432,6 +435,7 @@ class ModelManager(context: Context) {
         private val SUPERSEDED = mapOf(
             "hearsay-qwen3-0.6b-cleanup-Q8_0.gguf" to Model.HEARSAY_CLEAN,
             "hearsay-qwen3-0.6b-cleanup-v3-Q8_0.gguf" to Model.HEARSAY_CLEAN_NAMES,
+            "LFM3-Audio-2B-Q4_0.gguf" to Model.LFM3_AUDIO_2B,
         )
         private const val KEY_UPGRADE = "upgrade_"
         /** One download per model at a time across the app (background upgrade and the download buttons). */

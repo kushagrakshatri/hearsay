@@ -674,6 +674,41 @@ def build_real_rows_local(
     return rows
 
 
+def _decode_hf_audio(audio: dict[str, Any], ffmpeg_bin: str) -> tuple[np.ndarray, int]:
+    """Decode HF Audio(decode=False) bytes/path to 16 kHz mono float32 without torchcodec."""
+    import io
+    raw = audio.get("bytes")
+    path = audio.get("path")
+    if raw is not None:
+        try:
+            arr, sr = sf.read(io.BytesIO(raw), dtype="float32")
+            if arr.ndim > 1:
+                arr = arr.mean(axis=1)
+            if sr != 16000:
+                import librosa
+                arr = librosa.resample(arr, orig_sr=sr, target_sr=16000)
+                sr = 16000
+            return np.asarray(arr, dtype=np.float32), int(sr)
+        except Exception:
+            proc = subprocess.run(
+                [ffmpeg_bin, "-v", "error", "-i", "pipe:0", "-ar", "16000", "-ac", "1", "-f", "f32le", "pipe:1"],
+                input=raw,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=True,
+            )
+            return np.frombuffer(proc.stdout, dtype=np.float32).copy(), 16000
+    if path:
+        proc = subprocess.run(
+            [ffmpeg_bin, "-v", "error", "-i", str(path), "-ar", "16000", "-ac", "1", "-f", "f32le", "pipe:1"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+        return np.frombuffer(proc.stdout, dtype=np.float32).copy(), 16000
+    raise ValueError("HF audio entry has neither bytes nor path")
+
+
 def build_real_rows_hf(
     clean_count: int,
     verbatim_count: int,
@@ -692,18 +727,19 @@ def build_real_rows_hf(
     ami_verb_target = verbatim_count // 2
     cv_verb_target = verbatim_count - ami_verb_target
 
-    # 1. AMI ihm spontaneous meetings (streaming)
+    # 1. AMI ihm spontaneous meetings (streaming, decode=False avoids torchcodec)
     ami_ds = load_dataset("edinburghcstr/ami", "ihm", split="train", streaming=True)
-    ami_ds = ami_ds.cast_column("audio", Audio(sampling_rate=16000))
+    ami_ds = ami_ds.cast_column("audio", Audio(decode=False))
     ami_clean_n = 0
     ami_verb_n = 0
     for idx, ex in enumerate(ami_ds):
         if ami_clean_n >= ami_clean_target and ami_verb_n >= ami_verb_target:
             break
         raw_text = (ex.get("text") or "").strip()
-        audio = ex["audio"]
-        arr = np.asarray(audio["array"], dtype=np.float32)
-        sr = int(audio["sampling_rate"])
+        try:
+            arr, sr = _decode_hf_audio(ex["audio"], ffmpeg_bin)
+        except Exception:
+            continue
         dur = len(arr) / sr
         if dur < 1.0 or dur > 20.0 or float(np.sqrt(np.mean(arr**2))) < 1e-4:
             audit["rejected_duration"] += 1
@@ -763,9 +799,17 @@ def build_real_rows_hf(
             )
             ami_verb_n += 1
 
-    # 2. Common Voice English (prioritizing Indian-English + general accents)
-    cv_ds = load_dataset("mozilla-foundation/common_voice_17_0", "en", split="train", streaming=True)
-    cv_ds = cv_ds.cast_column("audio", Audio(sampling_rate=16000))
+    # 2. Common Voice English (ungated mirror prioritizing Indian-English + general accents)
+    cv_ds = None
+    for repo in ("fsicoli/common_voice_17_0", "mozilla-foundation/common_voice_17_0"):
+        try:
+            cv_ds = load_dataset(repo, "en", split="train", streaming=True)
+            cv_ds = cv_ds.cast_column("audio", Audio(decode=False))
+            break
+        except Exception as exc:
+            print(f"[warn] could not open {repo}: {exc}", flush=True)
+    if cv_ds is None:
+        return rows
     cv_clean_n = 0
     cv_verb_n = 0
     for idx, ex in enumerate(cv_ds):
@@ -776,12 +820,13 @@ def build_real_rows_hf(
             continue
         accent = (ex.get("accent") or "").lower()
         is_indian = "india" in accent or "south asia" in accent
-        # Prioritize Indian accents for the first 50% of CV clean rows
-        if cv_clean_n < cv_clean_target // 2 and not is_indian and idx < 25000:
+        # Prioritize Indian accents for the first 40% of CV clean rows (bounded scan)
+        if cv_clean_n < int(cv_clean_target * 0.4) and not is_indian and idx < 6000:
             continue
-        audio = ex["audio"]
-        arr = np.asarray(audio["array"], dtype=np.float32)
-        sr = int(audio["sampling_rate"])
+        try:
+            arr, sr = _decode_hf_audio(ex["audio"], ffmpeg_bin)
+        except Exception:
+            continue
         dur = len(arr) / sr
         if dur < 1.0 or dur > 20.0 or float(np.sqrt(np.mean(arr**2))) < 1e-4:
             audit["rejected_duration"] += 1

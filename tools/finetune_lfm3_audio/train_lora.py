@@ -154,13 +154,16 @@ def evaluate_hf_model(
             max_new = prompts.max_tokens_for(len(audio_arr))
 
             t0 = time.perf_counter()
-            gen_ids = model.generate(
+            gen_out = model.generate(
                 **inputs,
                 do_sample=False,
                 max_new_tokens=max_new,
+                suppress_mixed=True,
+                suppress_audio_out=True,
             )
             wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-            new_tokens = gen_ids[0, prompt_len:]
+            seqs = gen_out.sequences if hasattr(gen_out, "sequences") else gen_out
+            new_tokens = seqs[0, prompt_len:]
             raw = processor.decode(new_tokens, skip_special_tokens=True).strip()
             hyp = prompts.post_process(raw, case["style"])
             sc = eval_cleanup.score_case(case, hyp)
@@ -237,10 +240,15 @@ def main() -> int:
         model = model.to("cuda")
 
     before_summary: dict[str, Any] | None = None
+    before_path = args.output_dir / "eval_before.json"
     if args.eval_before_after and eval_rows:
-        before_summary = evaluate_hf_model(
-            model, processor, eval_rows, args.output_dir / "eval_before.json", tag="BEFORE"
-        )
+        if before_path.exists():
+            print(f"Reusing existing BEFORE eval: {before_path}", flush=True)
+            before_summary = json.loads(before_path.read_text(encoding="utf-8")).get("summary")
+        else:
+            before_summary = evaluate_hf_model(
+                model, processor, eval_rows, before_path, tag="BEFORE"
+            )
 
     lora_cfg = LoraConfig(
         r=args.lora_r,
@@ -281,20 +289,22 @@ def main() -> int:
         def __getitem__(self, idx: int) -> dict[str, Any]:
             return self.items[idx]
 
+    steps_per_epoch = max(1, len(train_rows) // max(1, args.batch_size * args.grad_accum))
+    warmup_steps = max(5, int(steps_per_epoch * args.epochs * args.warmup_ratio))
+
     training_args = TrainingArguments(
         output_dir=str(args.output_dir / "checkpoints"),
         num_train_epochs=args.epochs,
         learning_rate=args.lr,
         per_device_train_batch_size=args.batch_size,
         gradient_accumulation_steps=args.grad_accum,
-        warmup_ratio=args.warmup_ratio,
+        warmup_steps=warmup_steps,
         weight_decay=args.weight_decay,
         max_grad_norm=args.max_grad_norm,
         lr_scheduler_type="cosine",
         bf16=True,
         logging_steps=args.logging_steps,
-        save_steps=args.save_steps,
-        save_total_limit=2,
+        save_strategy="no",
         remove_unused_columns=False,
         dataloader_num_workers=2,
         report_to="none",

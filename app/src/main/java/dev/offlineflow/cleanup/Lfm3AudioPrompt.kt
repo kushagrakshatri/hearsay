@@ -6,6 +6,7 @@ package dev.offlineflow.cleanup
  */
 object Lfm3AudioPrompt {
     const val MAX_VOCAB = 40
+    const val MAX_SCREEN_NAMES = 10
 
     const val VERBATIM_SYSTEM = "Perform ASR in English."
 
@@ -53,7 +54,7 @@ object Lfm3AudioPrompt {
      * - [SplitPrompt.staticSystem]: style base rules + saved [dictionary] (up to [MAX_VOCAB] terms,
      *   deduplicated). Independent of [screenNames] so the KV snapshot stays valid across screens.
      * - [SplitPrompt.dynamicSystem]: only additional [screenNames] not already in [dictionary]
-     *   (deduplicated, capped so total vocab <= [MAX_VOCAB]), formatted as
+     *   (deduplicated, capped at [MAX_SCREEN_NAMES] and so total vocab <= [MAX_VOCAB]), formatted as
      *   `"\nOn-screen names: Name1, Name2."` or `""` when empty.
      */
     fun splitSystemPrompt(
@@ -68,7 +69,7 @@ object Lfm3AudioPrompt {
         } else {
             "$base\nThe speaker uses these words and names; spell them exactly like this if spoken: ${dictTerms.joinToString(", ")}."
         }
-        val remaining = (MAX_VOCAB - dictTerms.size).coerceAtLeast(0)
+        val remaining = (MAX_VOCAB - dictTerms.size).coerceIn(0, MAX_SCREEN_NAMES)
         if (remaining == 0 || screenNames.isEmpty()) {
             return SplitPrompt(staticSystem, "")
         }

@@ -229,7 +229,7 @@ object Brain {
                         streaming = (streaming ?: emptyMap()) + linkedMapOf<String, Any>(
                             "prefix_ms" to stats.prefixMs,
                             "prefix_cache_hit" to stats.prefixCacheHit,
-                            "first_token_ms" to stats.firstTokenMs,
+                            "first_word_ms" to stats.firstTokenMs,
                         )
                         val run = dev.offlineflow.llm.RunStats(
                             engine = Lfm3SpeechEngine.STREAMING_BACKEND,

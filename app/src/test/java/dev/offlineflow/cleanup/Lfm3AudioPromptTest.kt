@@ -112,6 +112,14 @@ class Lfm3AudioPromptTest {
         assertEquals("", splitFull.dynamicSystem)
     }
 
+    @Test fun splitSystemPromptCapsExtraScreenNamesAtMaxScreenNames() {
+        val dict = listOf("Kushagra", "Hearsay")
+        val screen = listOf("kushagra") + (1..35).map { "Contact$it" }
+        val split = Lfm3AudioPrompt.splitSystemPrompt(Style.POLISHED, dict, screen)
+        val expected = (1..Lfm3AudioPrompt.MAX_SCREEN_NAMES).joinToString(", ") { "Contact$it" }
+        assertEquals("\nOn-screen names: $expected.", split.dynamicSystem)
+    }
+
     @Test fun cleanPartialStripsLeadingSpaceAndWrappingQuotes() {
         assertEquals("", Lfm3AudioPrompt.cleanPartial("   "))
         assertEquals("", Lfm3AudioPrompt.cleanPartial(" \" "))
