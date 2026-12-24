@@ -65,6 +65,14 @@ class Lfm3AudioEngine private constructor(private var handle: Long) : AutoClosea
     val supportsAudioStream: Boolean
         get() = handle != 0L && nativeSupportsAudioStream(handle)
 
+    /** Active native backend descriptor (e.g. `"cpu"`, `"vulkan (Mali-G715)"`, `"cpu (vulkan init fallback)"`). */
+    val backend: String
+        get() = if (handle == 0L) "cpu" else nativeBackend(handle)
+
+    /** True when the decoder is actively running on Vulkan GPU. */
+    val usingGpu: Boolean
+        get() = backend.startsWith("vulkan")
+
     /**
      * Pre-evaluates and snapshots the cacheable static ChatML system prefix (`<|im_start|>system\n`
      * + [staticSystem]) into RAM so subsequent [streamStart] calls with the same [staticSystem]
@@ -81,13 +89,22 @@ class Lfm3AudioEngine private constructor(private var handle: Long) : AutoClosea
      * Opens a live streaming prefill session (`mtmd_audio_stream`, `n_prompt == 0`), restoring or
      * snapshotting [staticSystem] and appending the dynamic tail ([dynamicSystem] + turn boundary)
      * into KV cache. Cancels any previously open stream first.
+     * Returns a positive monotonic stream ID on success, or `0L` on failure.
      */
-    fun streamStart(staticSystem: String, dynamicSystem: String = "", stepMs: Int = 480): Boolean {
+    fun streamStartId(staticSystem: String, dynamicSystem: String = "", stepMs: Int = 480): Long {
         check(handle != 0L) { "Lfm3AudioEngine is closed" }
         return EngineOverlap.run(EngineOverlap.Engine.SPEECH, audioMs = 0L) {
             nativeStreamStart(handle, staticSystem, dynamicSystem, stepMs)
         }
     }
+
+    /**
+     * Opens a live streaming prefill session (`mtmd_audio_stream`, `n_prompt == 0`), restoring or
+     * snapshotting [staticSystem] and appending the dynamic tail ([dynamicSystem] + turn boundary)
+     * into KV cache. Cancels any previously open stream first.
+     */
+    fun streamStart(staticSystem: String, dynamicSystem: String = "", stepMs: Int = 480): Boolean =
+        streamStartId(staticSystem, dynamicSystem, stepMs) > 0L
 
     /** Backwards-compatible overload delegating with an empty dynamic tail. */
     fun streamStart(systemPrompt: String, stepMs: Int): Boolean =
@@ -131,9 +148,12 @@ class Lfm3AudioEngine private constructor(private var handle: Long) : AutoClosea
         return out
     }
 
-    /** Cancels and frees any active stream, clearing seq 0 memory safely. Idempotent. */
-    fun streamCancel() {
-        if (handle != 0L) nativeStreamCancel(handle)
+    /**
+     * Cancels and frees the active stream, clearing seq 0 memory safely. Idempotent.
+     * When [expectedStreamId] > 0, becomes a no-op if a newer stream is currently active.
+     */
+    fun streamCancel(expectedStreamId: Long = 0L) {
+        if (handle != 0L) nativeStreamCancelIf(handle, expectedStreamId)
     }
 
     /**
@@ -170,34 +190,55 @@ class Lfm3AudioEngine private constructor(private var handle: Long) : AutoClosea
     }
 
     private external fun nativeWarmPrefix(handle: Long, staticSystem: String): Boolean
-    private external fun nativeStreamStart(handle: Long, staticSystem: String, dynamicSystem: String, stepMs: Int): Boolean
+    private external fun nativeStreamStart(handle: Long, staticSystem: String, dynamicSystem: String, stepMs: Int): Long
     private external fun nativeStreamPush(handle: Long, pcm16k: FloatArray): Int
     private external fun nativeStreamFinish(handle: Long, maxTokens: Int, listener: TokenListener?): String?
-    private external fun nativeStreamCancel(handle: Long)
+    private external fun nativeStreamCancelIf(handle: Long, expectedStreamId: Long)
     private external fun nativeTranscribe(handle: Long, systemPrompt: String, pcm: FloatArray, maxTokens: Int, listener: TokenListener?): String
     private external fun nativeLastRun(handle: Long): IntArray
     private external fun nativeLastStreamRun(handle: Long): IntArray
+    private external fun nativeBackend(handle: Long): String
     private external fun nativeSupportsAudioStream(handle: Long): Boolean
     private external fun nativePinned(handle: Long): Int
     private external fun nativeFree(handle: Long)
 
     companion object {
-        init { System.loadLibrary("hearsayllm") }
+        @Volatile private var libLoaded = false
+
+        private fun ensureLoaded() {
+            if (!libLoaded) {
+                System.loadLibrary("hearsayllm")
+                libLoaded = true
+            }
+        }
+
+        /** Returns true when a Vulkan GPU backend device is available in this native build. */
+        fun hasVulkanGpu(): Boolean = try {
+            ensureLoaded()
+            nativeHasVulkanGpu()
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        }
 
         fun load(
             model: File,
             mmproj: File,
             threads: Int = CpuCores.defaultThreads(),
             cpus: IntArray = IntArray(0),
+            useGpu: Boolean = false,
         ): Lfm3AudioEngine {
+            ensureLoaded()
             require(model.exists()) { "Model not found: ${model.path}" }
             require(mmproj.exists()) { "Audio projector not found: ${mmproj.path}" }
-            val h = nativeInit(model.absolutePath, mmproj.absolutePath, threads, cpus)
+            val h = nativeInit(model.absolutePath, mmproj.absolutePath, threads, cpus, useGpu)
             check(h != 0L) { "Failed to load ${model.name} + ${mmproj.name}" }
             return Lfm3AudioEngine(h)
         }
 
         @JvmStatic
-        private external fun nativeInit(modelPath: String, mmprojPath: String, threads: Int, cpus: IntArray): Long
+        private external fun nativeHasVulkanGpu(): Boolean
+
+        @JvmStatic
+        private external fun nativeInit(modelPath: String, mmprojPath: String, threads: Int, cpus: IntArray, useGpu: Boolean): Long
     }
 }

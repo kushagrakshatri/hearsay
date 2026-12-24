@@ -20,9 +20,13 @@
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
 #include <mutex>
 #include <string>
 #include <vector>
+#include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "llama.h"
 #include "mtmd.h"
@@ -36,6 +40,15 @@ namespace {
 
 std::once_flag g_backend_once;
 
+struct FullPrefixEntry {
+    std::string key;
+    llama_pos pos = 0;
+    std::vector<uint8_t> state;
+};
+
+constexpr size_t kMaxPrefixSnapshotBytes = 64u * 1024u * 1024u;
+constexpr size_t kMaxFullPrefixEntries = 4u;
+
 struct Lfm3Audio {
     llama_model *model = nullptr;
     llama_context *ctx = nullptr;
@@ -46,8 +59,13 @@ struct Lfm3Audio {
     int n_ctx = 0;
     int n_batch = 0;
     int n_embd = 0;
+    // Active backend descriptor (e.g. "cpu", "vulkan (Mali-G715)", "vulkan-dec+cpu-enc (Mali-G715)").
+    std::string backend_label = "cpu";
+    bool using_gpu = false;
     // Active streaming prefill session (null when idle).
     mtmd_audio_stream *stream = nullptr;
+    uint64_t stream_seq = 0;
+    uint64_t active_stream_id = 0;
     llama_pos stream_pos = 0;
     int64_t prefix_ms = 0;
     int64_t stream_push_ms = 0;
@@ -64,20 +82,34 @@ struct Lfm3Audio {
     bool pin_on = false;
     cpu_set_t pin;
     std::atomic<int> pin_ok{-1};
-    // Persistent CPU threadpool with strict per-core pinning onto big cores.
+    // Persistent CPU threadpool sharing the big-core mask (non-strict, poll=0 to avoid barrier livelock & busy-spin).
     ggml_threadpool_t threadpool = nullptr;
     decltype(ggml_threadpool_free) *threadpool_free_fn = nullptr;
     // In-RAM prefix snapshot for instant seq 0 restore across dictations with the same system prompt.
     std::string cached_sys;
     llama_pos cached_prefix_pos = 0;
     std::vector<uint8_t> cached_prefix_state;
-    // Level-2 in-RAM full prefix snapshot (static + dynamic tail + user turn boundary).
-    std::string cached_full_key;
-    llama_pos cached_full_pos = 0;
-    std::vector<uint8_t> cached_full_state;
+    // Level-2 in-RAM full prefix LRU cache (static + dynamic tail + user turn boundary), MRU at back.
+    std::vector<FullPrefixEntry> full_prefix_cache;
 };
 
-constexpr size_t kMaxPrefixSnapshotBytes = 64u * 1024u * 1024u;
+ggml_backend_dev_t find_gpu_device() {
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!dev) dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+    return dev;
+}
+
+std::string short_gpu_name(ggml_backend_dev_t dev) {
+    if (!dev) return "gpu";
+    const char *desc = ggml_backend_dev_description(dev);
+    const char *name = (desc && desc[0] != '\0') ? desc : ggml_backend_dev_name(dev);
+    if (!name || name[0] == '\0') return "gpu";
+    std::string s(name);
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.erase(s.begin());
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    if (s.size() > 48) s.resize(48);
+    return s.empty() ? "gpu" : s;
+}
 
 struct ScopedPin {
     cpu_set_t old;
@@ -320,6 +352,11 @@ bool load_or_prefill_static_prefix(Lfm3Audio &e, const std::string &static_sys, 
         e.cached_sys.clear();
         e.cached_prefix_pos = 0;
         e.cached_prefix_state.clear();
+        e.full_prefix_cache.clear();
+    }
+
+    if (static_sys != e.cached_sys) {
+        e.full_prefix_cache.clear();
     }
 
     llama_memory_seq_rm(llama_get_memory(e.ctx), 0, -1, -1);
@@ -373,6 +410,12 @@ std::string make_full_prefix_key(const std::string &static_sys, const std::strin
     return key;
 }
 
+bool key_matches_static(const std::string &key, const std::string &static_sys) {
+    return key.size() > static_sys.size() &&
+           key[static_sys.size()] == '\0' &&
+           key.compare(0, static_sys.size(), static_sys) == 0;
+}
+
 void save_full_prefix_snapshot(Lfm3Audio &e, const std::string &full_key, llama_pos pos) {
     const size_t state_size = llama_state_seq_get_size(e.ctx, 0);
     if (state_size > 0 && state_size <= kMaxPrefixSnapshotBytes) {
@@ -380,14 +423,22 @@ void save_full_prefix_snapshot(Lfm3Audio &e, const std::string &full_key, llama_
         const size_t written = llama_state_seq_get_data(e.ctx, buf.data(), buf.size(), 0);
         if (written > 0) {
             buf.resize(written);
-            e.cached_full_key = full_key;
-            e.cached_full_pos = pos;
-            e.cached_full_state = std::move(buf);
+            for (auto it = e.full_prefix_cache.begin(); it != e.full_prefix_cache.end(); ++it) {
+                if (it->key == full_key) {
+                    e.full_prefix_cache.erase(it);
+                    break;
+                }
+            }
+            while (e.full_prefix_cache.size() >= kMaxFullPrefixEntries) {
+                e.full_prefix_cache.erase(e.full_prefix_cache.begin());
+            }
+            e.full_prefix_cache.push_back(FullPrefixEntry{ full_key, pos, std::move(buf) });
         }
     }
 }
 
 void reset_stream_state(Lfm3Audio *e) {
+    e->active_stream_id = 0;
     e->stream_pos = 0;
     e->prefix_ms = 0;
     e->stream_push_ms = 0;
@@ -419,9 +470,7 @@ void free_engine(Lfm3Audio *e) {
     e->cached_sys.clear();
     e->cached_prefix_pos = 0;
     e->cached_prefix_state.clear();
-    e->cached_full_key.clear();
-    e->cached_full_pos = 0;
-    e->cached_full_state.clear();
+    e->full_prefix_cache.clear();
     if (e->mctx) mtmd_free(e->mctx);
     if (e->batch) llama_batch_ext_free(e->batch);
     if (e->sampler) llama_sampler_free(e->sampler);
@@ -438,9 +487,15 @@ void free_engine(Lfm3Audio *e) {
 
 } // namespace
 
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeHasVulkanGpu(JNIEnv *, jclass) {
+    std::call_once(g_backend_once, [] { llama_backend_init(); });
+    return find_gpu_device() != nullptr ? JNI_TRUE : JNI_FALSE;
+}
+
 extern "C" JNIEXPORT jlong JNICALL
 Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeInit(
-    JNIEnv *env, jclass, jstring jmodel_path, jstring jmmproj_path, jint threads, jintArray jcpus) {
+    JNIEnv *env, jclass, jstring jmodel_path, jstring jmmproj_path, jint threads, jintArray jcpus, jboolean juse_gpu) {
     std::call_once(g_backend_once, [] { llama_backend_init(); });
 
     auto *e = new Lfm3Audio();
@@ -462,30 +517,76 @@ Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeInit(
     }
     ScopedPin pin(*e);
 
-    llama_model_params mp = llama_model_default_params();
-    mp.n_gpu_layers = 0;
-    e->model = llama_model_load_from_file(model_path.c_str(), mp);
-    if (!e->model) {
-        LOGE("model load failed: %s", model_path.c_str());
-        free_engine(e);
-        return 0;
-    }
-    e->vocab = llama_model_get_vocab(e->model);
-    e->n_embd = (int) llama_model_n_embd_inp(e->model);
-
     llama_context_params cp = llama_context_default_params();
-    cp.n_ctx = 2048;
+    cp.n_ctx = 4096;
     cp.n_batch = 512;
     cp.n_ubatch = 512;
     cp.n_seq_max = 1;
     cp.n_threads = threads;
     cp.n_threads_batch = threads;
-    e->ctx = llama_init_from_model(e->model, cp);
-    if (!e->ctx) {
-        LOGE("context init failed");
-        free_engine(e);
-        return 0;
+
+    bool decoder_on_gpu = false;
+    std::string gpu_name;
+    std::string fallback_reason;
+
+    if (juse_gpu == JNI_TRUE) {
+        ggml_backend_dev_t gpu_dev = find_gpu_device();
+        if (gpu_dev != nullptr) {
+            gpu_name = short_gpu_name(gpu_dev);
+            try {
+                llama_model_params mp_gpu = llama_model_default_params();
+                mp_gpu.n_gpu_layers = 99;
+                e->model = llama_model_load_from_file(model_path.c_str(), mp_gpu);
+                if (e->model) {
+                    e->ctx = llama_init_from_model(e->model, cp);
+                    if (e->ctx) {
+                        decoder_on_gpu = true;
+                    } else {
+                        LOGE("GPU context init failed (%s); falling back to CPU", gpu_name.c_str());
+                        llama_model_free(e->model);
+                        e->model = nullptr;
+                        fallback_reason = "cpu (vulkan init fallback)";
+                    }
+                } else {
+                    LOGE("GPU model load failed (%s); falling back to CPU", gpu_name.c_str());
+                    fallback_reason = "cpu (vulkan init fallback)";
+                }
+            } catch (const std::exception &ex) {
+                LOGE("GPU init threw (%s): %s; falling back to CPU", gpu_name.c_str(), ex.what());
+                if (e->ctx) { llama_free(e->ctx); e->ctx = nullptr; }
+                if (e->model) { llama_model_free(e->model); e->model = nullptr; }
+                fallback_reason = "cpu (vulkan init fallback)";
+            } catch (...) {
+                LOGE("GPU init threw unknown exception (%s); falling back to CPU", gpu_name.c_str());
+                if (e->ctx) { llama_free(e->ctx); e->ctx = nullptr; }
+                if (e->model) { llama_model_free(e->model); e->model = nullptr; }
+                fallback_reason = "cpu (vulkan init fallback)";
+            }
+        } else {
+            LOGI("GPU requested but no Vulkan GPU device available; using CPU");
+            fallback_reason = "cpu (no vulkan gpu)";
+        }
     }
+
+    if (!e->model) {
+        llama_model_params mp = llama_model_default_params();
+        mp.n_gpu_layers = 0;
+        e->model = llama_model_load_from_file(model_path.c_str(), mp);
+        if (!e->model) {
+            LOGE("model load failed: %s", model_path.c_str());
+            free_engine(e);
+            return 0;
+        }
+        e->ctx = llama_init_from_model(e->model, cp);
+        if (!e->ctx) {
+            LOGE("context init failed");
+            free_engine(e);
+            return 0;
+        }
+    }
+
+    e->vocab = llama_model_get_vocab(e->model);
+    e->n_embd = (int) llama_model_n_embd_inp(e->model);
     e->n_ctx = (int) llama_n_ctx(e->ctx);
     e->n_batch = (int) cp.n_batch;
 
@@ -495,7 +596,8 @@ Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeInit(
             auto *free_fn = (decltype(ggml_threadpool_free) *) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_free");
             if (new_fn && free_fn) {
                 ggml_threadpool_params tpp = ggml_threadpool_params_default(threads);
-                tpp.strict_cpu = true;
+                tpp.strict_cpu = false;
+                tpp.poll = 0;
                 bool any_cpu = false;
                 for (jint c : cpus) {
                     if (c >= 0 && c < GGML_MAX_N_THREADS) {
@@ -526,12 +628,36 @@ Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeInit(
     e->sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
     llama_sampler_chain_add(e->sampler, llama_sampler_init_greedy());
 
-    mtmd_context_params mtp = mtmd_context_params_default();
-    mtp.use_gpu = false;
-    mtp.print_timings = false;
-    mtp.n_threads = threads;
-    mtp.warmup = false;
-    e->mctx = mtmd_init_from_file(mmproj_path.c_str(), e->model, mtp);
+    bool mmproj_on_gpu = false;
+    if (decoder_on_gpu) {
+        try {
+            mtmd_context_params mtp_gpu = mtmd_context_params_default();
+            mtp_gpu.use_gpu = true;
+            mtp_gpu.print_timings = false;
+            mtp_gpu.n_threads = threads;
+            mtp_gpu.warmup = false;
+            e->mctx = mtmd_init_from_file(mmproj_path.c_str(), e->model, mtp_gpu);
+            if (e->mctx) {
+                mmproj_on_gpu = true;
+            } else {
+                LOGE("mmproj GPU load failed (%s); retrying mmproj on CPU", gpu_name.c_str());
+            }
+        } catch (const std::exception &ex) {
+            LOGE("mmproj GPU init threw (%s): %s; retrying on CPU", gpu_name.c_str(), ex.what());
+            e->mctx = nullptr;
+        } catch (...) {
+            LOGE("mmproj GPU init threw unknown exception (%s); retrying on CPU", gpu_name.c_str());
+            e->mctx = nullptr;
+        }
+    }
+    if (!e->mctx) {
+        mtmd_context_params mtp = mtmd_context_params_default();
+        mtp.use_gpu = false;
+        mtp.print_timings = false;
+        mtp.n_threads = threads;
+        mtp.warmup = false;
+        e->mctx = mtmd_init_from_file(mmproj_path.c_str(), e->model, mtp);
+    }
     if (!e->mctx) {
         LOGE("mmproj load failed: %s", mmproj_path.c_str());
         free_engine(e);
@@ -543,8 +669,17 @@ Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeInit(
         return 0;
     }
 
-    LOGI("lfm3 audio loaded: threads=%d n_ctx=%d n_embd=%d audio_rate=%d stream=%d pinned=%d threadpool=%d",
-         threads, e->n_ctx, e->n_embd, mtmd_get_audio_sample_rate(e->mctx),
+    e->using_gpu = decoder_on_gpu;
+    if (decoder_on_gpu) {
+        e->backend_label = (mmproj_on_gpu ? "vulkan (" : "vulkan-dec+cpu-enc (") + gpu_name + ")";
+    } else if (!fallback_reason.empty()) {
+        e->backend_label = fallback_reason;
+    } else {
+        e->backend_label = "cpu";
+    }
+
+    LOGI("lfm3 audio loaded: backend=%s threads=%d n_ctx=%d n_embd=%d audio_rate=%d stream=%d pinned=%d threadpool=%d",
+         e->backend_label.c_str(), threads, e->n_ctx, e->n_embd, mtmd_get_audio_sample_rate(e->mctx),
          mtmd_support_audio_stream(e->mctx) ? 1 : 0,
          e->pin_on ? (int) e->pin_ok.load() : -1,
          e->threadpool ? 1 : 0);
@@ -560,11 +695,13 @@ Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeWarmPrefix(
     const std::string static_sys = jstr(env, jstatic_system);
     const std::string empty_full_key = make_full_prefix_key(static_sys, "");
     const bool has_static = (static_sys == e->cached_sys && !e->cached_prefix_state.empty());
-    const bool has_full_for_static =
-        !e->cached_full_state.empty() &&
-        e->cached_full_key.size() > static_sys.size() &&
-        e->cached_full_key[static_sys.size()] == '\0' &&
-        e->cached_full_key.compare(0, static_sys.size(), static_sys) == 0;
+    bool has_full_for_static = false;
+    for (const auto &entry : e->full_prefix_cache) {
+        if (!entry.state.empty() && key_matches_static(entry.key, static_sys)) {
+            has_full_for_static = true;
+            break;
+        }
+    }
     if (has_static && has_full_for_static) return JNI_TRUE;
 
     ScopedPin pin(*e);
@@ -579,18 +716,19 @@ Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeWarmPrefix(
     save_full_prefix_snapshot(*e, empty_full_key, pos);
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t0).count();
-    LOGI("warm prefix: cache_hit=%d pos=%d static_bytes=%zu full_bytes=%zu ms=%lld",
+    const size_t full_bytes = e->full_prefix_cache.empty() ? 0u : e->full_prefix_cache.back().state.size();
+    LOGI("warm prefix: cache_hit=%d pos=%d static_bytes=%zu full_entries=%zu full_bytes=%zu ms=%lld",
          cache_hit ? 1 : 0, (int) pos, e->cached_prefix_state.size(),
-         e->cached_full_state.size(), (long long) ms);
+         e->full_prefix_cache.size(), full_bytes, (long long) ms);
     return JNI_TRUE;
 }
 
-extern "C" JNIEXPORT jboolean JNICALL
+extern "C" JNIEXPORT jlong JNICALL
 Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeStreamStart(
     JNIEnv *env, jobject, jlong handle, jstring jstatic_system, jstring jdynamic_system, jint step_ms) {
     auto *e = reinterpret_cast<Lfm3Audio *>(handle);
     if (!e || !e->mctx || !mtmd_support_audio_stream(e->mctx) || e->n_embd <= 0) {
-        return JNI_FALSE;
+        return 0;
     }
 
     const std::string static_sys = jstr(env, jstatic_system);
@@ -607,26 +745,34 @@ Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeStreamStart(
     if (!e->stream) {
         LOGE("mtmd_audio_stream_init failed");
         cancel_stream(e);
-        return JNI_FALSE;
+        return 0;
     }
+    e->active_stream_id = ++e->stream_seq;
 
     const auto t0 = std::chrono::steady_clock::now();
     bool cache_hit = false;
     bool full_hit = false;
-    if (full_key == e->cached_full_key && !e->cached_full_state.empty()) {
-        llama_memory_seq_rm(llama_get_memory(e->ctx), 0, -1, -1);
-        const size_t restored = llama_state_seq_set_data(
-            e->ctx, e->cached_full_state.data(), e->cached_full_state.size(), 0);
-        if (restored > 0) {
-            e->stream_pos = e->cached_full_pos;
-            cache_hit = true;
-            full_hit = true;
-        } else {
-            LOGE("full prefix snapshot restore failed (size=%zu); invalidating cache",
-                 e->cached_full_state.size());
-            e->cached_full_key.clear();
-            e->cached_full_pos = 0;
-            e->cached_full_state.clear();
+    for (size_t i = e->full_prefix_cache.size(); i > 0; --i) {
+        auto it = e->full_prefix_cache.begin() + (ptrdiff_t) (i - 1);
+        if (it->key == full_key && !it->state.empty()) {
+            llama_memory_seq_rm(llama_get_memory(e->ctx), 0, -1, -1);
+            const size_t restored = llama_state_seq_set_data(
+                e->ctx, it->state.data(), it->state.size(), 0);
+            if (restored > 0) {
+                e->stream_pos = it->pos;
+                cache_hit = true;
+                full_hit = true;
+                if (it + 1 != e->full_prefix_cache.end()) {
+                    FullPrefixEntry hit_entry = std::move(*it);
+                    e->full_prefix_cache.erase(it);
+                    e->full_prefix_cache.push_back(std::move(hit_entry));
+                }
+            } else {
+                LOGE("full prefix snapshot restore failed (size=%zu); evicting entry",
+                     it->state.size());
+                e->full_prefix_cache.erase(it);
+            }
+            break;
         }
     }
 
@@ -635,7 +781,7 @@ Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeStreamStart(
             !prefill_dynamic_tail(*e, dynamic_sys, e->stream_pos)) {
             LOGE("stream prefix prefill failed");
             cancel_stream(e);
-            return JNI_FALSE;
+            return 0;
         }
         save_full_prefix_snapshot(*e, full_key, e->stream_pos);
     }
@@ -643,9 +789,10 @@ Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeStreamStart(
     e->prefix_cache_hit = cache_hit ? 1 : 0;
     e->prefix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t0).count();
-    LOGI("stream start: cache_hit=%d full_hit=%d pos=%d prefix_ms=%lld dyn_bytes=%zu",
-         e->prefix_cache_hit, full_hit ? 1 : 0, (int) e->stream_pos, (long long) e->prefix_ms, dynamic_sys.size());
-    return JNI_TRUE;
+    LOGI("stream start: id=%llu cache_hit=%d full_hit=%d lru=%zu pos=%d prefix_ms=%lld dyn_bytes=%zu",
+         (unsigned long long) e->active_stream_id, e->prefix_cache_hit, full_hit ? 1 : 0,
+         e->full_prefix_cache.size(), (int) e->stream_pos, (long long) e->prefix_ms, dynamic_sys.size());
+    return static_cast<jlong>(e->active_stream_id);
 }
 
 extern "C" JNIEXPORT jint JNICALL
@@ -770,6 +917,19 @@ Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeStreamFinish(
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeStreamCancelIf(
+    JNIEnv *, jobject, jlong handle, jlong expected_stream_id) {
+    auto *e = reinterpret_cast<Lfm3Audio *>(handle);
+    if (!e) return;
+    if (expected_stream_id != 0 && e->active_stream_id != static_cast<uint64_t>(expected_stream_id)) {
+        LOGI("stream cancel ignored (stale stream_id=%lld, active=%llu)",
+             (long long) expected_stream_id, (unsigned long long) e->active_stream_id);
+        return;
+    }
+    cancel_stream(e);
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeStreamCancel(JNIEnv *, jobject, jlong handle) {
     auto *e = reinterpret_cast<Lfm3Audio *>(handle);
     if (e) cancel_stream(e);
@@ -845,7 +1005,10 @@ Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeTranscribe(
     int tokens = 0;
     int64_t first_token_ms = -1;
     const auto t_dec = std::chrono::steady_clock::now();
-    greedy_decode(*e, n_past, max_tokens, out, tokens, t_enc, first_token_ms, env, listener);
+    if (!greedy_decode(*e, n_past, max_tokens, out, tokens, t_enc, first_token_ms, env, listener)) {
+        e->last[0] = 0; e->last[1] = 0; e->last[2] = 0; e->last[4] = -1;
+        return env->NewStringUTF("");
+    }
     const int decode_ms = (int) std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t_dec).count();
 
@@ -874,6 +1037,13 @@ Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeLastStreamRun(JNIEnv *env, jobjec
     jintArray a = env->NewIntArray(8);
     if (e && a) env->SetIntArrayRegion(a, 0, 8, e->last_stream);
     return a;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeBackend(JNIEnv *env, jobject, jlong handle) {
+    auto *e = reinterpret_cast<Lfm3Audio *>(handle);
+    if (!e) return env->NewStringUTF("cpu");
+    return to_jstring(env, e->backend_label);
 }
 
 extern "C" JNIEXPORT jboolean JNICALL

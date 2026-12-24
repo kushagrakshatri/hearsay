@@ -61,6 +61,7 @@ class StreamFeed(
     @Volatile private var openMs = -1L
     @Volatile private var finished = false
     @Volatile private var cancelled = false
+    private var consumerExited = false
     private val chunkMs = ArrayList<Long>()
     private var decoder: StreamDecoder? = null
     private val consumer: Job
@@ -71,25 +72,47 @@ class StreamFeed(
     init {
         require(hopSamples > 0) { "hop must be at least one sample" }
         consumer = scope.launch(dispatcher) {
-            if (eagerOpen && !cancelled) {
-                try {
-                    val t0 = clock()
-                    decoder = open()
-                    openMs = clock() - t0
-                } catch (t: Throwable) {
-                    failure = t
+            try {
+                if (eagerOpen && !cancelled) {
+                    try {
+                        val t0 = clock()
+                        decoder = open()
+                        openMs = clock() - t0
+                    } catch (t: Throwable) {
+                        failure = t
+                    }
                 }
-            }
-            for (hop in hops) {
-                if (failure != null) continue
-                try {
-                    val d = decoder ?: run { val t0 = clock(); open().also { decoder = it; openMs = clock() - t0 } }
-                    d.accept(hop)
-                    val ran = d.decodeReady()
-                    synchronized(chunkMs) { ran.forEach { chunkMs += it } }
-                    doneSamples.addAndGet(hop.size.toLong())
-                } catch (t: Throwable) {
-                    failure = t
+                for (first in hops) {
+                    if (cancelled) break
+                    if (failure != null) continue
+                    try {
+                        val d = decoder ?: run { val t0 = clock(); open().also { decoder = it; openMs = clock() - t0 } }
+                        d.accept(first)
+                        var acceptedSamples = first.size.toLong()
+                        var coalesced = 1
+                        while (coalesced < MAX_COALESCE_HOPS && !cancelled) {
+                            val next = hops.tryReceive().getOrNull() ?: break
+                            d.accept(next)
+                            acceptedSamples += next.size.toLong()
+                            coalesced++
+                        }
+                        if (cancelled) break
+                        val ran = d.decodeReady()
+                        synchronized(chunkMs) { ran.forEach { chunkMs += it } }
+                        doneSamples.addAndGet(acceptedSamples)
+                    } catch (t: Throwable) {
+                        failure = t
+                    }
+                }
+            } finally {
+                val shouldClose = synchronized(pending) {
+                    consumerExited = true
+                    cancelled && !closed
+                }
+                if (shouldClose) {
+                    runCatching { decoder?.close() }
+                    decoder = null
+                    closed = true
                 }
             }
         }
@@ -169,13 +192,23 @@ class StreamFeed(
 
     /** Drops the dictation (cancelled, too short, superseded): stops the consumer and frees the decoder. */
     fun cancel() {
+        val alreadyExited: Boolean
         synchronized(pending) {
             if (finished) return
             finished = true
             cancelled = true
             hops.close()
+            alreadyExited = consumerExited
         }
-        scope.launch(dispatcher) { consumer.join(); runCatching { decoder?.close() }; decoder = null; closed = true }
+        if (alreadyExited || consumer.isCompleted) {
+            scope.launch(dispatcher) {
+                if (!closed) {
+                    runCatching { decoder?.close() }
+                    decoder = null
+                    closed = true
+                }
+            }
+        }
     }
 
     private fun ms(samples: Long) = samples * 1000L / sampleRate
@@ -210,6 +243,9 @@ class StreamFeed(
     }
 
     companion object {
+        /** Max queued hops drained into a single [StreamDecoder.decodeReady] batch when catching up on backlog. */
+        const val MAX_COALESCE_HOPS = 16
+
         fun p50(xs: LongArray): Long = if (xs.isEmpty()) 0 else xs.sortedArray()[(xs.size - 1) / 2]
 
         /** Whether the model's own punctuation or capitals came through (Nemotron emits both): a yes/no, no text. */

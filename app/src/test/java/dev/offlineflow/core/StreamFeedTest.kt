@@ -29,6 +29,9 @@ class StreamFeedTest {
         val accepted = ArrayList<Int>()
         var buffered = 0
         var chunksRun = 0
+        var decodeReadyCalls = 0
+        val acceptedPerDecodeReady = ArrayList<Int>()
+        private var acceptedSinceLastDecode = 0
         var finished = 0
         var closed = false
         val thread = ArrayList<String>()
@@ -38,8 +41,12 @@ class StreamFeedTest {
             if (accepted.size == failAt) error("decoder blew up")
             accepted += samples.size
             buffered += samples.size
+            acceptedSinceLastDecode++
         }
         override fun decodeReady(): LongArray {
+            decodeReadyCalls++
+            acceptedPerDecodeReady += acceptedSinceLastDecode
+            acceptedSinceLastDecode = 0
             var out = LongArray(0)
             while (buffered >= chunk) { buffered -= chunk; words += "w$chunksRun"; chunksRun++; out += 7L }
             return out
@@ -138,6 +145,7 @@ class StreamFeedTest {
         val d = FakeDecoder(chunk = 8960)
         val f = feedOf(d)
         f.talk(1200)
+        runBlocking { kotlinx.coroutines.withContext(speech) {} }
         assertTrue(f.busy)
         f.cancel()
         f.talk(1200)
@@ -231,5 +239,133 @@ class StreamFeedTest {
         assertEquals(0, d.accepted.size)
         assertEquals(0, d.finished)
         assertNull(runBlocking { f.finish() })
+    }
+
+    @Test fun coalescesQueuedBacklogHopsUpToMaxCoalesceHops() {
+        val hopSamples = 5120 // 320 ms at 16 kHz
+        val d = FakeDecoder(chunk = hopSamples)
+        val f = StreamFeed(scope, speech, { d }, hopMs = 320)
+
+        // Hold the speech thread so 20 hops build up in the Channel before the consumer wakes.
+        val hold = CountDownLatch(1)
+        val held = CountDownLatch(1)
+        pool.execute { held.countDown(); hold.await(5, TimeUnit.SECONDS) }
+        assertTrue(held.await(5, TimeUnit.SECONDS))
+
+        // 20 full 320 ms hops = 6,400 ms exactly (no partial tail).
+        repeat(20) { f.feed(FloatArray(hopSamples) { 0.1f }) }
+        hold.countDown()
+
+        val r = runBlocking { f.finish() }!!
+        assertEquals(20, d.accepted.size)
+        assertEquals(6400L, r.stats["audio_ms"])
+        assertEquals(20, r.stats["hops"])
+        assertEquals(20, r.stats["chunks_run"])
+        assertEquals((0 until 20).joinToString(" ") { "w$it" }, r.text)
+        // Batch 1 coalesced MAX_COALESCE_HOPS (16), batch 2 coalesced the remaining 4, plus 1 finish decodeReady().
+        assertEquals(listOf(StreamFeed.MAX_COALESCE_HOPS, 4, 0), d.acceptedPerDecodeReady)
+        assertEquals(3, d.decodeReadyCalls)
+        assertTrue(d.closed)
+        assertFalse(f.busy)
+    }
+
+    @Test fun normalRealTimePacingCallsDecodeReadyPerHopWithUnchangedStats() {
+        val hopSamples = 5120 // 320 ms
+        val d = FakeDecoder(chunk = hopSamples)
+        val f = StreamFeed(scope, speech, { d }, hopMs = 320)
+
+        // Feed one 320 ms hop at a time and let the consumer process it before the next arrives.
+        repeat(4) {
+            f.feed(FloatArray(hopSamples) { 0.1f })
+            runBlocking { kotlinx.coroutines.withContext(speech) {} }
+        }
+        val r = runBlocking { f.finish() }!!
+        assertEquals(listOf(1, 1, 1, 1, 0), d.acceptedPerDecodeReady)
+        assertEquals(4, d.chunksRun)
+        assertEquals(1280L, r.stats["audio_ms"])
+        assertEquals(4, r.stats["hops"])
+        assertEquals(4, r.stats["chunks_run"])
+        assertEquals(7L, r.stats["hop_compute_p50_ms"])
+        assertEquals(28L, r.stats["compute_ms"])
+        assertEquals("w0 w1 w2 w3", r.text)
+    }
+
+    @Test fun cancelBeforeNewFeedClosesOldDecoderBeforeNewOpenRuns() {
+        val events = ArrayList<String>()
+        val firstOpened = CountDownLatch(1)
+        val firstDecoder = object : StreamDecoder {
+            override fun accept(samples: FloatArray) {}
+            override fun decodeReady(): LongArray = LongArray(0)
+            override fun finishInput() {}
+            override fun text() = "first"
+            override fun close() { synchronized(events) { events += "close1" } }
+        }
+        val secondDecoder = object : StreamDecoder {
+            var closed = false
+            override fun accept(samples: FloatArray) {}
+            override fun decodeReady(): LongArray = LongArray(0)
+            override fun finishInput() {}
+            override fun text() = "second"
+            override fun close() { closed = true; synchronized(events) { events += "close2" } }
+        }
+
+        val feed1 = StreamFeed(
+            scope = scope,
+            dispatcher = speech,
+            open = {
+                synchronized(events) { events += "open1" }
+                firstOpened.countDown()
+                firstDecoder
+            },
+            hopMs = 320,
+            eagerOpen = true,
+        )
+        assertTrue(firstOpened.await(5, TimeUnit.SECONDS))
+        runBlocking { kotlinx.coroutines.withContext(speech) {} }
+
+        // Back-to-back dictation: cancel old feed and immediately start new eagerOpen feed on the same dispatcher.
+        feed1.cancel()
+        val feed2 = StreamFeed(
+            scope = scope,
+            dispatcher = speech,
+            open = {
+                synchronized(events) { events += "open2" }
+                secondDecoder
+            },
+            hopMs = 320,
+            eagerOpen = true,
+        )
+        runBlocking { kotlinx.coroutines.withContext(speech) {} }
+        runBlocking { kotlinx.coroutines.withContext(speech) {} }
+
+        assertFalse("feed1 cancel must never close feed2's decoder", secondDecoder.closed)
+        assertEquals(listOf("open1", "close1", "open2"), synchronized(events) { events.toList() })
+
+        feed2.feed(FloatArray(5120) { 0.1f })
+        val res = runBlocking { feed2.finish() }!!
+        assertEquals("second", res.text)
+        assertEquals(listOf("open1", "close1", "open2", "close2"), synchronized(events) { events.toList() })
+    }
+
+    @Test fun cancelWhileBacklogQueuedBailsWithoutDecodingRemainingHops() {
+        val hopSamples = 5120
+        val d = FakeDecoder(chunk = hopSamples)
+        val f = StreamFeed(scope, speech, { d }, hopMs = 320, eagerOpen = true)
+        runBlocking { kotlinx.coroutines.withContext(speech) {} }
+
+        val hold = CountDownLatch(1)
+        val held = CountDownLatch(1)
+        pool.execute { held.countDown(); hold.await(5, TimeUnit.SECONDS) }
+        assertTrue(held.await(5, TimeUnit.SECONDS))
+
+        repeat(10) { f.feed(FloatArray(hopSamples) { 0.1f }) }
+        f.cancel()
+        hold.countDown()
+
+        runBlocking { kotlinx.coroutines.withContext(speech) {} }
+        runBlocking { kotlinx.coroutines.withContext(speech) {} }
+        assertTrue(d.closed)
+        assertFalse(f.busy)
+        assertEquals(0, d.decodeReadyCalls)
     }
 }

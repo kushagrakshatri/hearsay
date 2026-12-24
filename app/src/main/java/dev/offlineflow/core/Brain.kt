@@ -53,12 +53,17 @@ object Brain {
     fun engine(models: ModelManager): SpeechEngine {
         val want = models.selected
         val onSherpa = models.speechOnSherpa
-        engine?.let { if (engineModel == want && engineOnSherpa == onSherpa) return it }
+        engine?.let {
+            val gpuMatches = it !is Lfm3SpeechEngine || it.requestedGpu == Lfm3SpeechEngine.effectiveUseGpu()
+            if (engineModel == want && engineOnSherpa == onSherpa && gpuMatches) return it
+        }
         engine?.close(); engine = null; engineModel = null
         val t = Timing.now()
         return Engines.load(models, want).also {
             engine = it; engineModel = want; engineOnSherpa = onSherpa; asrLoadMs = Timing.now() - t
-            Telemetry.step("speech", "speech model loaded", mapOf("model" to want.name, "engine" to (it.backend ?: "whisper"), "ms" to "$asrLoadMs"))
+            val info = linkedMapOf("model" to want.name, "engine" to (it.backend ?: "whisper"), "ms" to "$asrLoadMs")
+            it.setup?.ep?.let { ep -> info["ep"] = ep }
+            Telemetry.step("speech", "speech model loaded", info)
         }
     }
 
