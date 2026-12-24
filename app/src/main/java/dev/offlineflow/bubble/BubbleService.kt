@@ -112,6 +112,7 @@ class BubbleService : AccessibilityService() {
     private var framePosted = false
     private var snap: android.animation.ValueAnimator? = null
     private var lastWhy: String? = null
+    private var checkRetriesUsed = 0
     private val watch = CorrectionWatch()
 
     override fun onServiceConnected() {
@@ -123,31 +124,65 @@ class BubbleService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event?.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) {
+        val type = event?.eventType ?: return
+        val src = runCatching { event.source }.getOrNull()
+
+        if (type == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) {
             // The user typing in the field we just dictated into: note it, learn once they've paused.
-            val w = watch.watching ?: return
-            val src = runCatching { event.source }.getOrNull() ?: return
-            if (src != w || src.isPassword) return
-            // Every change is looked at as it happens, so a fix made right before sending is kept
-            // even though the box is empty by the time the user pauses.
-            watch.observe(w, current(src).first, SystemClock.elapsedRealtime())
-            main.removeCallbacks(learnRunnable)
-            main.postDelayed(learnRunnable, LEARN_AFTER_MS)
+            val w = watch.watching
+            if (w != null && src != null && src == w && !TargetFinder.isPasswordField(AndroidNodeHandle(src))) {
+                // Every change is looked at as it happens, so a fix made right before sending is kept
+                // even though the box is empty by the time the user pauses.
+                watch.observe(w, current(src).first, SystemClock.elapsedRealtime())
+                main.removeCallbacks(learnRunnable)
+                main.postDelayed(learnRunnable, LEARN_AFTER_MS)
+            }
+            val captured = captureLastEditable(src)
+            if (root?.visibility != View.VISIBLE || captured == TargetFinder.CaptureResult.Password) {
+                scheduleCheck(resetRetries = true)
+            }
             return
         }
-        // Remember the last text box the user tapped or focused, for apps that don't report input focus.
-        if (event?.eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED || event?.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
-            runCatching { event.source }.getOrNull()?.let { if (looksEditable(it)) lastEditable = it }
+
+        // Remember the last text box the user tapped, focused, or moved cursor in, for apps that don't report input focus.
+        if (type == AccessibilityEvent.TYPE_VIEW_FOCUSED ||
+            type == AccessibilityEvent.TYPE_VIEW_CLICKED ||
+            type == AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED
+        ) {
+            captureLastEditable(src)
         }
+
         // Coalesce bursts of focus / window events into one check.
-        main.removeCallbacks(checkRunnable)
-        main.postDelayed(checkRunnable, 120)
+        scheduleCheck(resetRetries = true)
     }
 
     override fun onInterrupt() {}
 
     private val checkRunnable = Runnable { check() }
+    private val retryRunnable = Runnable { check() }
     private val learnRunnable = Runnable { learnNow() }
+
+    private fun cancelRetries() {
+        main.removeCallbacks(retryRunnable)
+        checkRetriesUsed = 0
+    }
+
+    private fun scheduleCheck(delayMs: Long = CHECK_DEBOUNCE_MS, resetRetries: Boolean = true) {
+        if (destroyed) return
+        if (resetRetries) cancelRetries()
+        main.removeCallbacks(checkRunnable)
+        main.postDelayed(checkRunnable, delayMs)
+    }
+
+    private fun captureLastEditable(src: AccessibilityNodeInfo?): TargetFinder.CaptureResult<AccessibilityNodeInfo> {
+        val result = TargetFinder.findEditableForCapture(src?.let(::AndroidNodeHandle))
+        when (result) {
+            is TargetFinder.CaptureResult.Editable -> lastEditable = result.node
+            TargetFinder.CaptureResult.Password -> lastEditable = null
+            TargetFinder.CaptureResult.None -> Unit
+        }
+        return result
+    }
 
     /** Compares what we inserted with what the user left there, and learns any fixed names. */
     private fun learnNow() {
@@ -176,7 +211,7 @@ class BubbleService : AccessibilityService() {
         var seen = 0
         fun walk(n: AccessibilityNodeInfo, depth: Int) {
             if (seen++ > 800 || depth > 30) return
-            if (n.isPassword) return
+            if (TargetFinder.isPasswordField(AndroidNodeHandle(n))) return
             if (n.isVisibleToUser) {
                 n.text?.toString()?.takeIf { it.isNotBlank() }?.let { texts += it }
                 n.contentDescription?.toString()?.takeIf { it.isNotBlank() && it.length < 120 }?.let { texts += it }
@@ -190,72 +225,145 @@ class BubbleService : AccessibilityService() {
 
     /** Shows the bubble above the keyboard when there's a field to dictate into, hides it otherwise. */
     private fun check() {
-        if (recorder != null || busy || dragging) return
-        val target = runCatching { target() }.getOrNull()
+        if (destroyed || recorder != null || busy || dragging) return
+        val ime = findImeWindow()
+        val resolved = runCatching { resolveTarget(imeVisible = ime != null) }
+            .getOrDefault(TargetFinder.ResolveResult.none())
+        val target = resolved.target
         if (watch.watching != null && target != watch.watching) learnNow()
-        val ime = runCatching { windows.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } }.getOrNull()
+        val bubbleOn = Prefs.bubbleOn(this)
+        val hearsayIme = hearsayKeyboardActive()
+        val micAllowed = hasMic()
+        val speechReady = models.isReady(models.selected) || CloudClient.speechOn(this)
         val why = when {
             ime == null -> null // no keyboard up: nothing to explain
-            !Prefs.bubbleOn(this) -> "the floating mic is switched off"
-            hearsayKeyboardActive() -> "the Hearsay keyboard is in use, so its own mic shows instead"
-            !hasMic() -> "the microphone isn't allowed yet"
-            !(models.isReady(models.selected) || CloudClient.speechOn(this)) -> "no voice model is downloaded"
+            !bubbleOn -> "the floating mic is switched off"
+            hearsayIme -> "the Hearsay keyboard is in use, so its own mic shows instead"
+            !micAllowed -> "the microphone isn't allowed yet"
+            !speechReady -> "no voice model is downloaded"
             target == null -> "the app didn't report a text box it lets Hearsay type into" +
-                (if (focusIsPassword()) " (it's a password box)" else "")
+                (if (resolved.passwordBlocked) " (it's a password box)" else "")
             else -> ""
         }
         if (why != null) note(why)
-        if (target == null || ime == null || !Prefs.bubbleOn(this) || hearsayKeyboardActive() || !hasMic() ||
-            !(models.isReady(models.selected) || CloudClient.speechOn(this))) {
-            hide(); return
+        val preconditionsMet = bubbleOn && !hearsayIme && micAllowed && speechReady
+        if (target == null || ime == null || !preconditionsMet) {
+            hide()
+            if (preconditionsMet) {
+                val retryDelay = TargetFinder.nextRetryDelayMs(
+                    imeVisible = ime != null,
+                    hasTarget = target != null,
+                    passwordBlocked = resolved.passwordBlocked,
+                    retriesUsed = checkRetriesUsed,
+                    shown = false,
+                )
+                if (retryDelay != null) {
+                    checkRetriesUsed++
+                    main.removeCallbacks(retryRunnable)
+                    main.postDelayed(retryRunnable, retryDelay)
+                } else {
+                    main.removeCallbacks(retryRunnable)
+                }
+            } else {
+                cancelRetries()
+            }
+            return
         }
-        // Some keyboards report a window that starts below their toolbar; their content root doesn't.
-        val r = Rect(); ime.getBoundsInScreen(r)
-        var top = r.top
-        runCatching { ime.root?.let { top = minOf(top, visibleTop(it, resources.displayMetrics.heightPixels)) } }
-        imeTop = top
+        val imeRoot = runCatching { ime.window.root }.getOrNull()?.let(::AndroidNodeHandle)
+        imeTop = TargetFinder.computeImeTop(ime.bounds, imeRoot, resources.displayMetrics.heightPixels)
         show()
         warm(target)
     }
 
-    /** Top of the keyboard's visible content (keys, toolbar), skipping full-height transparent containers. */
-    private fun visibleTop(root: AccessibilityNodeInfo, screenH: Int): Int {
-        var best = Int.MAX_VALUE
-        val c = Rect()
-        fun walk(n: AccessibilityNodeInfo, depth: Int) {
-            n.getBoundsInScreen(c)
-            if (n.isVisibleToUser && c.height() in 1 until screenH / 2 && c.top > screenH * 3 / 10) best = minOf(best, c.top)
-            if (depth < 5) for (i in 0 until minOf(n.childCount, 40)) n.getChild(i)?.let { walk(it, depth + 1) }
+    private data class ImeWindowInfo(
+        val window: AccessibilityWindowInfo,
+        val bounds: TargetFinder.NodeBounds,
+    )
+
+    private fun findImeWindow(): ImeWindowInfo? = runCatching {
+        for (w in windows) {
+            if (w.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
+            val r = Rect()
+            w.getBoundsInScreen(r)
+            val bounds = TargetFinder.NodeBounds(r.left, r.top, r.right, r.bottom)
+            if (TargetFinder.isValidImeBounds(bounds)) return@runCatching ImeWindowInfo(w, bounds)
         }
-        walk(root, 0)
-        return best
+        null
+    }.getOrNull()
+
+    private fun resolveTarget(imeVisible: Boolean): TargetFinder.ResolveResult<AccessibilityNodeInfo> {
+        val directFocus = runCatching { findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }
+            .getOrNull()?.let(::AndroidNodeHandle)
+        val activeRoot = runCatching { rootInActiveWindow }.getOrNull()?.let(::AndroidNodeHandle)
+        val appWindows = runCatching {
+            windows.mapNotNull { w ->
+                if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) return@mapNotNull null
+                val windowRoot = runCatching { w.root }.getOrNull() ?: return@mapNotNull null
+                TargetFinder.AppWindow(
+                    windowId = w.id,
+                    isActive = w.isActive,
+                    root = AndroidNodeHandle(windowRoot),
+                )
+            }
+        }.getOrDefault(emptyList())
+        val last = lastEditable?.let(::AndroidNodeHandle)
+        return TargetFinder.resolve(
+            directInputFocus = directFocus,
+            rootInActiveWindow = activeRoot,
+            appWindows = appWindows,
+            lastEditable = last,
+            imeVisible = imeVisible,
+        )
     }
 
     /**
-     * The focused, editable, non-password field, or null. Some apps (web views, Flutter, custom
-     * editors) don't report input focus to the system, so this also checks each window's own focus
-     * and the text box the user last tapped.
+     * The focused, editable, non-password field, or null. Delegates to [TargetFinder] so Compose,
+     * WebView, Flutter, React Native, dialogs, and classic Views resolve consistently.
      */
-    private fun target(): AccessibilityNodeInfo? {
-        findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.let { n -> if (looksEditable(n)) return n.takeUnless { it.isPassword } }
-        runCatching {
-            for (w in windows) {
-                if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
-                val f = w.root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: continue
-                if (looksEditable(f)) return f.takeUnless { it.isPassword }
-            }
+    private fun target(): AccessibilityNodeInfo? =
+        runCatching { resolveTarget(imeVisible = findImeWindow() != null).target }.getOrNull()
+
+    private fun focusIsPassword(): Boolean =
+        runCatching { resolveTarget(imeVisible = findImeWindow() != null).passwordBlocked }.getOrDefault(false)
+
+    private class AndroidNodeHandle(
+        override val raw: AccessibilityNodeInfo,
+    ) : TargetFinder.NodeHandle<AccessibilityNodeInfo> {
+        override val isEditable: Boolean get() = runCatching { raw.isEditable }.getOrDefault(false)
+        override val isPassword: Boolean get() = runCatching { raw.isPassword }.getOrDefault(false)
+        override val isFocused: Boolean get() = runCatching { raw.isFocused }.getOrDefault(false)
+        override val isAccessibilityFocused: Boolean get() = runCatching { raw.isAccessibilityFocused }.getOrDefault(false)
+        override val isFocusable: Boolean get() = runCatching { raw.isFocusable }.getOrDefault(false)
+        override val isVisibleToUser: Boolean get() = runCatching { raw.isVisibleToUser }.getOrDefault(false)
+        override val className: String? get() = runCatching { raw.className?.toString() }.getOrNull()
+        override val inputType: Int get() = runCatching { raw.inputType }.getOrDefault(TargetFinder.TYPE_NULL)
+        override val textSelectionStart: Int get() = runCatching { raw.textSelectionStart }.getOrDefault(-1)
+        override val windowId: Int get() = runCatching { raw.windowId }.getOrDefault(TargetFinder.UNSET_WINDOW_ID)
+        override val childCount: Int get() = runCatching { raw.childCount }.getOrDefault(0)
+        override val actionIds: Set<Int>
+            get() = runCatching { raw.actionList.mapTo(HashSet()) { it.id } }.getOrDefault(emptySet())
+
+        override fun childAt(index: Int): TargetFinder.NodeHandle<AccessibilityNodeInfo>? =
+            runCatching { raw.getChild(index) }.getOrNull()?.let(::AndroidNodeHandle)
+
+        override fun parent(): TargetFinder.NodeHandle<AccessibilityNodeInfo>? =
+            runCatching { raw.parent }.getOrNull()?.let(::AndroidNodeHandle)
+
+        override fun refresh(): Boolean =
+            runCatching { raw.refresh() }.getOrDefault(false)
+
+        override fun findInputFocus(): TargetFinder.NodeHandle<AccessibilityNodeInfo>? =
+            runCatching { raw.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()?.let(::AndroidNodeHandle)
+
+        override fun bounds(): TargetFinder.NodeBounds {
+            val r = Rect()
+            runCatching { raw.getBoundsInScreen(r) }
+            return TargetFinder.NodeBounds(r.left, r.top, r.right, r.bottom)
         }
-        lastEditable?.let { n ->
-            if (runCatching { n.refresh() }.getOrDefault(false) && n.isFocused && n.isVisibleToUser && looksEditable(n)) return n.takeUnless { it.isPassword }
-        }
-        return null
+
+        override fun sameAs(other: TargetFinder.NodeHandle<AccessibilityNodeInfo>): Boolean =
+            runCatching { raw == other.raw }.getOrDefault(false)
     }
-
-    private fun looksEditable(n: AccessibilityNodeInfo): Boolean =
-        n.isEditable || n.className?.toString()?.endsWith("EditText") == true ||
-            n.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT }
-
-    private fun focusIsPassword() = runCatching { findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.isPassword == true }.getOrDefault(false)
 
     /** Saves why the mic did or didn't show in the app in front, for Settings to explain. */
     private fun note(why: String) {
@@ -314,6 +422,7 @@ class BubbleService : AccessibilityService() {
             place(); runCatching { wm.updateViewLayout(root, params) }
         }
         root?.visibility = View.VISIBLE
+        cancelRetries()
         prepGate()
         reportMicSpot()
     }
@@ -476,7 +585,7 @@ class BubbleService : AccessibilityService() {
 
     /** Glides to the nearer side of the screen after a drag, then saves the spot. */
     private fun snapToEdge() {
-        val p = params ?: run { dragging = false; return }
+        val p = params ?: run { dragging = false; scheduleCheck(); return }
         val w = root?.width ?: 0
         val screenW = resources.displayMetrics.widthPixels
         val margin = dp(8)
@@ -489,6 +598,7 @@ class BubbleService : AccessibilityService() {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
                     dragging = false; snap = null
                     Prefs.setBubblePos(this@BubbleService, p.x, p.y - imeTop)
+                    scheduleCheck()
                 }
             })
             start()
@@ -501,6 +611,7 @@ class BubbleService : AccessibilityService() {
         live?.cancel()
         recorder = null; handsFree = false; live = null
         mic.state = MicButton.State.IDLE; say(null)
+        scheduleCheck()
     }
 
     private fun finish() {
@@ -519,7 +630,9 @@ class BubbleService : AccessibilityService() {
         if (!rec.heardSpeech || audio.size < Recorder.SAMPLE_RATE / 4) {
             liveNow?.cancel()
             mic.state = MicButton.State.IDLE
-            say(if (!rec.heardSpeech) "Didn't catch that" else "Hold the mic while you talk"); return
+            say(if (!rec.heardSpeech) "Didn't catch that" else "Hold the mic while you talk")
+            scheduleCheck()
+            return
         }
         busy = true; mic.state = MicButton.State.BUSY
         say(if (Brain.engineLoaded(models.selected)) "Writing it down\u2026" else "Warming up\u2026", 0)
@@ -552,9 +665,9 @@ class BubbleService : AccessibilityService() {
                     if (streamDone || !previewOk || streamNode == null) return
                     val partial = latestPartial.get() ?: return
                     if (partial.isEmpty()) return
-                    if ("first_token" !in timing.stages && timing.upAt > 0) {
+                    if ("first_word" !in timing.stages && timing.upAt > 0) {
                         val at = firstTokenAt.get()
-                        timing.stages["first_token"] = if (at > 0) at - timing.upAt else (dev.offlineflow.core.Timing.now() - timing.upAt)
+                        timing.stages["first_word"] = if (at > 0) at - timing.upAt else (dev.offlineflow.core.Timing.now() - timing.upAt)
                     }
                     val formatted = if (preStyle == Style.VERBATIM) partial else Continuity.apply(partial, previewBefore)
                     if (previewPut(streamNode, baseText, baseSel, formatted, spaced = true)) {
@@ -569,9 +682,9 @@ class BubbleService : AccessibilityService() {
                 streamDone = true
                 main.removeCallbacks(applyPreview)
                 previewScheduled = false
-                if ("first_token" !in timing.stages && timing.upAt > 0) {
+                if ("first_word" !in timing.stages && timing.upAt > 0) {
                     val at = firstTokenAt.get()
-                    if (at > 0) timing.stages["first_token"] = at - timing.upAt
+                    if (at > 0) timing.stages["first_word"] = at - timing.upAt
                 }
             }
             fun restorePreviewIfNeeded() {
@@ -701,6 +814,7 @@ class BubbleService : AccessibilityService() {
                 restorePreviewIfNeeded()
                 busy = false
                 mic.state = MicButton.State.IDLE
+                scheduleCheck()
             }
         }
     }
@@ -840,6 +954,7 @@ class BubbleService : AccessibilityService() {
     override fun onDestroy() {
         Log.i(TAG, "destroy ${System.identityHashCode(this)}", Throwable("where"))
         destroyed = true
+        checkRetriesUsed = 0
         main.removeCallbacksAndMessages(null)
         snap?.cancel()
         spareGate?.close(); spareGate = null
@@ -853,6 +968,7 @@ class BubbleService : AccessibilityService() {
     companion object {
         private const val TAG = "HearsayBubble"
         private const val TAP_MS = 350L
+        private const val CHECK_DEBOUNCE_MS = 120L
         private const val SIZE_DP = 60
         // Gboard and others report their window top below the suggestion toolbar; clear it by default.
         private const val TOOLBAR_DP = 48
