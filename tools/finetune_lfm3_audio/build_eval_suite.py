@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the deterministic 54-case held-out audio cleanup evaluation suite.
+"""Build the deterministic 62-case held-out audio cleanup evaluation suite.
 
 Generates compact 16 kHz mono WAV files for synthetic stress cases using edge_tts
 + ffmpeg, and references existing real human clips from hearsay-shootout/audio/
@@ -55,7 +55,7 @@ def _pick_distractors(offset: int, count: int = 7) -> list[str]:
 
 
 def build_eval_specs(shootout_dir: Path) -> list[dict[str, Any]]:
-    """Returns the 54 deterministic held-out evaluation cases across 6 buckets."""
+    """Returns the 62 deterministic held-out evaluation cases across 7 buckets."""
     specs: list[dict[str, Any]] = []
 
     # -------------------------------------------------------------------------
@@ -779,7 +779,184 @@ def build_eval_specs(shootout_dir: Path) -> list[dict[str, Any]]:
     for c in real_spontaneous_cases:
         specs.append({"bucket": "real_human_spontaneous", **c})
 
-    assert len(specs) == 54, f"Expected 54 eval cases, got {len(specs)}"
+    # -------------------------------------------------------------------------
+    # Bucket 7: multi_sentence_punct (8 synthetic 10-22s multi-sentence clips)
+    # -------------------------------------------------------------------------
+    multi_sentence_cases = [
+        {
+            "id": "msp_01_staged_commit_questions",
+            "voice": VOICES["in_m"],
+            "style": "POLISHED",
+            "spoken": (
+                "Cool, um, I also pushed a small update, not an update, but the staged commit "
+                "that we had regarding visibility of the icon, and, uh, I'm running the new model "
+                "on Pixel right now. What do you think? How is it going in terms of latency and everything?"
+            ),
+            "target": (
+                "Cool, I also pushed the staged commit that we had regarding visibility of the icon, "
+                "and I'm running the new model on Pixel right now. What do you think? "
+                "How is it going in terms of latency and everything?"
+            ),
+            "dictionary": ["Pixel"],
+            "screen_names": [],
+            "must_remove": ["um", "uh", "small update", "not an update"],
+            "must_keep": ["cool", "staged commit", "visibility", "icon", "pixel", "what do you think", "latency"],
+        },
+        {
+            "id": "msp_02_dinner_soft_corr_subordinate",
+            "voice": VOICES["us_f"],
+            "style": "CASUAL",
+            "spoken": (
+                "Hey, um, I booked dinner at seven, well not seven, seven thirty at that Thai place downtown. "
+                "If you're free after six, we can, like, walk over together before it gets packed. "
+                "Just text me when you head out."
+            ),
+            "target": (
+                "Hey, I booked dinner at 7:30 at that Thai place downtown. "
+                "If you're free after 6, we can walk over together before it gets packed. "
+                "Just text me when you head out"
+            ),
+            "dictionary": [],
+            "screen_names": [],
+            "must_remove": ["um", "like", "well not"],
+            "must_keep": ["hey", "dinner", "7:30", "thai", "after 6", "walk over", "text me"],
+        },
+        {
+            "id": "msp_03_build_oxford_list",
+            "voice": VOICES["in_f"],
+            "style": "POLISHED",
+            "spoken": (
+                "Honestly, uh, the release pipeline feels much smoother this week. "
+                "Once the build finishes, could you grab the crash logs, memory metrics, and cold start timings "
+                "from the Pixel run? You know, I want to compare them against yesterday before we tag the beta."
+            ),
+            "target": (
+                "Honestly, the release pipeline feels much smoother this week. "
+                "Once the build finishes, could you grab the crash logs, memory metrics, and cold start timings "
+                "from the Pixel run? I want to compare them against yesterday before we tag the beta."
+            ),
+            "dictionary": ["Pixel"],
+            "screen_names": [],
+            "must_remove": ["uh", "you know"],
+            "must_keep": [
+                "honestly",
+                "once the build finishes",
+                "crash logs",
+                "memory metrics",
+                "cold start timings",
+                "pixel",
+                "tag the beta",
+            ],
+        },
+        {
+            "id": "msp_04_btw_two_questions_soft_corr",
+            "voice": VOICES["us_m"],
+            "style": "POLISHED",
+            "spoken": (
+                "By the way, um, I checked the playback bug, well not a bug, the audio buffer stall "
+                "on Android this morning. It only happens when the mic reopens quickly. "
+                "Did you see that on your test device too? Should we file a blocker before Friday's cut?"
+            ),
+            "target": (
+                "By the way, I checked the audio buffer stall on Android this morning. "
+                "It only happens when the mic reopens quickly. "
+                "Did you see that on your test device too? Should we file a blocker before Friday's cut?"
+            ),
+            "dictionary": ["Android"],
+            "screen_names": [],
+            "must_remove": ["um", "playback bug", "well not a bug"],
+            "must_keep": ["by the way", "audio buffer stall", "android", "reopens", "test device", "blocker", "friday"],
+        },
+        {
+            "id": "msp_05_subordinate_list_casual",
+            "voice": VOICES["in_m"],
+            "style": "CASUAL",
+            "spoken": (
+                "Yeah, uh, I'm wrapping up my last call right now. "
+                "When you get to the store, grab cilantro, avocados, and sourdough for dinner, "
+                "you know, since we ran out yesterday. Do we still have oat milk? Should I pick up coffee beans too?"
+            ),
+            "target": (
+                "Yeah, I'm wrapping up my last call right now. "
+                "When you get to the store, grab cilantro, avocados, and sourdough for dinner "
+                "since we ran out yesterday. Do we still have oat milk? Should I pick up coffee beans too?"
+            ),
+            "dictionary": [],
+            "screen_names": [],
+            "must_remove": ["uh", "you know"],
+            "must_keep": ["yeah", "last call", "cilantro", "avocados", "sourdough", "oat milk", "coffee beans"],
+        },
+        {
+            "id": "msp_06_actually_soft_corr_email",
+            "voice": VOICES["us_f"],
+            "style": "POLISHED",
+            "spoken": (
+                "Actually, um, I was thinking about sending a full deck, wait no, a one-page summary instead. "
+                "Since the client moved the review to Thursday, we have enough time to tighten the budget numbers, "
+                "the timeline, and the rollout risks. Does that work for you?"
+            ),
+            "target": (
+                "Actually, I was thinking about sending a one-page summary instead. "
+                "Since the client moved the review to Thursday, we have enough time to tighten the budget numbers, "
+                "the timeline, and the rollout risks. Does that work for you?"
+            ),
+            "dictionary": [],
+            "screen_names": [],
+            "must_remove": ["um", "full deck", "wait no"],
+            "must_keep": [
+                "actually",
+                "one-page summary",
+                "thursday",
+                "budget numbers",
+                "timeline",
+                "rollout risks",
+                "does that work",
+            ],
+        },
+        {
+            "id": "msp_07_notes_dict_names_list",
+            "voice": VOICES["in_f"],
+            "style": "POLISHED",
+            "spoken": (
+                "Alright, uh, let's lock the scope for this week's Hearsay milestone. "
+                "Before we kick off the sprint, I'll sync with Kushagra, Mugdha, and the design team "
+                "on the waveform layout. Um, can we also double check whether Whisper fallback is still needed?"
+            ),
+            "target": (
+                "Alright, let's lock the scope for this week's Hearsay milestone. "
+                "Before we kick off the sprint, I'll sync with Kushagra, Mugdha, and the design team "
+                "on the waveform layout. Can we also double check whether Whisper fallback is still needed?"
+            ),
+            "dictionary": ["Hearsay", "Whisper"],
+            "screen_names": ["Kushagra", "Mugdha"],
+            "must_remove": ["uh", "um"],
+            "must_keep": ["alright", "hearsay", "kushagra", "mugdha", "waveform", "whisper"],
+        },
+        {
+            "id": "msp_08_wait_soft_corr_numbers_questions",
+            "voice": VOICES["us_m"],
+            "style": "POLISHED",
+            "spoken": (
+                "Wait, um, I just checked the RunPod invoice from last night. "
+                "We spent three hundred dollars, not three hundred, two hundred forty dollars on GPU credits "
+                "for the whole sweep. If the second run finishes under forty minutes, "
+                "should we export the checkpoint tonight?"
+            ),
+            "target": (
+                "Wait, I just checked the RunPod invoice from last night. "
+                "We spent $240 on GPU credits for the whole sweep. "
+                "If the second run finishes under 40 minutes, should we export the checkpoint tonight?"
+            ),
+            "dictionary": ["RunPod", "GPU"],
+            "screen_names": [],
+            "must_remove": ["um", "three hundred", "300", "not three hundred"],
+            "must_keep": ["wait", "runpod", "invoice", "240", "gpu", "40 minutes", "checkpoint"],
+        },
+    ]
+    for c in multi_sentence_cases:
+        specs.append({"bucket": "multi_sentence_punct", "source": "edge_tts", **c})
+
+    assert len(specs) == 62, f"Expected 62 eval cases, got {len(specs)}"
     return specs
 
 

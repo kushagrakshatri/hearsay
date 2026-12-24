@@ -174,4 +174,62 @@ class StreamFeedTest {
         assertEquals(List(6) { 2560 } + 640, d.accepted)
         assertEquals(7, r.stats["hops"])
     }
+
+    @Test fun eagerOpenInvokesOpenBeforeAnyFeedAndRecordsOpenMs() {
+        val d = FakeDecoder(chunk = 5120)
+        val opened = CountDownLatch(1)
+        var openCalls = 0
+        val now = java.util.concurrent.atomic.AtomicLong(100L)
+        val f = StreamFeed(
+            scope = scope,
+            dispatcher = speech,
+            open = {
+                openCalls++
+                now.addAndGet(25L)
+                opened.countDown()
+                d
+            },
+            hopMs = 320,
+            clock = { now.get() },
+            eagerOpen = true,
+        )
+        assertTrue("open() should run eagerly before any feed()", opened.await(5, TimeUnit.SECONDS))
+        runBlocking { kotlinx.coroutines.withContext(speech) {} }
+        assertEquals(1, openCalls)
+        assertEquals(0, d.accepted.size)
+
+        f.talk(600) // 1 full 320 ms hop (5120) + 280 ms tail (4480)
+        val r = runBlocking { f.finish() }!!
+        assertEquals(1, openCalls)
+        assertEquals(25L, r.stats["open_ms"])
+        assertEquals(listOf(5120, 4480), d.accepted)
+        assertTrue(d.closed)
+        assertFalse(f.busy)
+    }
+
+    @Test fun cancelAfterEagerOpenWithZeroHopsClosesDecoder() {
+        val d = FakeDecoder(chunk = 5120)
+        val opened = CountDownLatch(1)
+        val f = StreamFeed(
+            scope = scope,
+            dispatcher = speech,
+            open = { opened.countDown(); d },
+            hopMs = 320,
+            eagerOpen = true,
+        )
+        assertTrue(opened.await(5, TimeUnit.SECONDS))
+        runBlocking { kotlinx.coroutines.withContext(speech) {} }
+        assertTrue(f.busy)
+        assertFalse(d.closed)
+
+        f.cancel()
+        runBlocking { kotlinx.coroutines.withContext(speech) {} }
+        runBlocking { kotlinx.coroutines.withContext(speech) {} }
+
+        assertTrue(d.closed)
+        assertFalse(f.busy)
+        assertEquals(0, d.accepted.size)
+        assertEquals(0, d.finished)
+        assertNull(runBlocking { f.finish() })
+    }
 }

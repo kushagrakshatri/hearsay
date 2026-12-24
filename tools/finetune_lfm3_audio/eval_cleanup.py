@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Evaluate an LFM3-Audio-2B GGUF + mmproj model on the 54-case held-out cleanup suite.
+"""Evaluate an LFM3-Audio-2B GGUF + mmproj model on the 62-case held-out cleanup suite.
 
 Starts a local llama-server (CPU `-ngl 0 -t 4` by default, or Metal via `--ngl 99`,
 or connects to an existing server via `--url`), runs every case in manifest.jsonl
@@ -40,11 +40,85 @@ CHAT_ASSISTANT_PATTERNS = [
 ]
 
 
+PUNCT_MARKS = {",", ".", "?", "!"}
+
+
 def norm_words(text: str) -> list[str]:
     s = text.lower()
     s = re.sub(r"[^\w\s']", " ", s)
     s = re.sub(r"\s+", " ", s).strip()
     return s.split()
+
+
+def _words_with_punct(text: str) -> list[tuple[str, str]]:
+    """Extract (normalized_word, trailing_punct) pairs for , . ? ! evaluation."""
+    s = re.sub(r"([,.?!])([A-Za-z])", r"\1 \2", text.strip())
+    result: list[tuple[str, str]] = []
+    for raw_tok in s.split():
+        core = raw_tok.rstrip("\"'”’)]}")
+        punct = ""
+        while core and core[-1] in PUNCT_MARKS:
+            if not punct:
+                punct = core[-1]
+            core = core[:-1]
+        words = norm_words(core)
+        if not words:
+            if punct and result and not result[-1][1]:
+                result[-1] = (result[-1][0], punct)
+            continue
+        for w in words[:-1]:
+            result.append((w, ""))
+        result.append((words[-1], punct))
+    return result
+
+
+def compute_punct_f1(ref: str, hyp: str) -> float:
+    """Deterministic edit-aligned punctuation F1 over ',', '.', '?', '!'."""
+    r_items = _words_with_punct(ref)
+    h_items = _words_with_punct(hyp)
+    ref_punct = sum(1 for _, p in r_items if p)
+    hyp_punct = sum(1 for _, p in h_items if p)
+    if ref_punct == 0 and hyp_punct == 0:
+        return 1.0
+    if ref_punct == 0 or hyp_punct == 0:
+        return 0.0
+
+    nr, nh = len(r_items), len(h_items)
+    dp = [[0] * (nh + 1) for _ in range(nr + 1)]
+    for i in range(nr + 1):
+        dp[i][0] = i
+    for j in range(nh + 1):
+        dp[0][j] = j
+    for i in range(1, nr + 1):
+        rw = r_items[i - 1][0]
+        row = dp[i]
+        prev_row = dp[i - 1]
+        for j in range(1, nh + 1):
+            cost = 0 if rw == h_items[j - 1][0] else 1
+            row[j] = min(prev_row[j] + 1, row[j - 1] + 1, prev_row[j - 1] + cost)
+
+    tp = 0
+    i, j = nr, nh
+    while i > 0 or j > 0:
+        if i > 0 and j > 0:
+            cost = 0 if r_items[i - 1][0] == h_items[j - 1][0] else 1
+            if dp[i][j] == dp[i - 1][j - 1] + cost:
+                rp = r_items[i - 1][1]
+                if rp and rp == h_items[j - 1][1]:
+                    tp += 1
+                i -= 1
+                j -= 1
+                continue
+        if i > 0 and dp[i][j] == dp[i - 1][j] + 1:
+            i -= 1
+        else:
+            j -= 1
+
+    if tp == 0:
+        return 0.0
+    prec = tp / hyp_punct
+    rec = tp / ref_punct
+    return (2.0 * prec * rec) / (prec + rec)
 
 
 def compute_wer(ref: str, hyp: str) -> float:
@@ -107,6 +181,8 @@ def check_no_chat(target: str, hyp: str) -> bool:
 def score_case(case: dict[str, Any], hyp: str) -> dict[str, Any]:
     target = case["target"]
     w = compute_wer(target, hyp)
+    pf1 = compute_punct_f1(target, hyp)
+    question_mark_ok = ("?" in hyp) if ("?" in target) else None
 
     must_remove = case.get("must_remove") or []
     leaked_remove = [tok for tok in must_remove if _contains_phrase(hyp, tok)]
@@ -127,6 +203,8 @@ def score_case(case: dict[str, Any], hyp: str) -> dict[str, Any]:
 
     return {
         "wer": round(w, 4),
+        "punct_f1": round(pf1, 4),
+        "question_mark_ok": question_mark_ok,
         "removed_ok": removed_ok,
         "leaked_remove": leaked_remove,
         "keep_ok": keep_ok,
@@ -228,23 +306,36 @@ def summarize(records: list[dict[str, Any]]) -> dict[str, Any]:
         "names_dict",
         "no_chat_guard",
         "real_human_spontaneous",
+        "multi_sentence_punct",
     ]
+    for r in records:
+        if r["bucket"] not in buckets_order:
+            buckets_order.append(r["bucket"])
+
     by_bucket: dict[str, dict[str, Any]] = {}
     for b in buckets_order:
         sub = [r for r in records if r["bucket"] == b]
         if not sub:
             continue
         mean_wer = sum(r["scores"]["wer"] for r in sub) / len(sub)
+        mean_pf1 = sum(r["scores"]["punct_f1"] for r in sub) / len(sub)
         keep_rate = sum(1 for r in sub if r["scores"]["keep_ok"]) / len(sub)
         no_chat_rate = sum(1 for r in sub if r["scores"]["no_chat_ok"]) / len(sub)
         mean_ms = sum(r["wall_ms"] for r in sub) / len(sub)
         entry: dict[str, Any] = {
             "n": len(sub),
             "clean_wer": round(mean_wer, 4),
+            "punct_f1": round(mean_pf1, 4),
             "meaning_keep_rate": round(keep_rate, 4),
             "no_chat_rate": round(no_chat_rate, 4),
             "mean_wall_ms": round(mean_ms, 1),
         }
+        q_sub = [r for r in sub if r["scores"].get("question_mark_ok") is not None]
+        if q_sub:
+            q_hits = sum(1 for r in q_sub if r["scores"]["question_mark_ok"])
+            entry["question_mark_acc"] = round(q_hits / len(q_sub), 4)
+            entry["question_mark_hits"] = q_hits
+            entry["question_mark_total"] = len(q_sub)
         rem_sub = [r for r in sub if r.get("must_remove")]
         if rem_sub:
             entry["filler_or_retract_strip_rate"] = round(
@@ -265,8 +356,13 @@ def summarize(records: list[dict[str, Any]]) -> dict[str, Any]:
         by_bucket[b] = entry
 
     overall_wer = sum(r["scores"]["wer"] for r in records) / len(records)
+    overall_pf1 = sum(r["scores"]["punct_f1"] for r in records) / len(records)
     overall_keep = sum(1 for r in records if r["scores"]["keep_ok"]) / len(records)
     overall_no_chat = sum(1 for r in records if r["scores"]["no_chat_ok"]) / len(records)
+
+    q_all = [r for r in records if r["scores"].get("question_mark_ok") is not None]
+    q_all_hits = sum(1 for r in q_all if r["scores"]["question_mark_ok"])
+    overall_q_acc = round(q_all_hits / len(q_all), 4) if q_all else 1.0
 
     filler_cases = [r for r in records if r["bucket"] == "fillers"]
     filler_strip = (
@@ -288,6 +384,10 @@ def summarize(records: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "total_cases": len(records),
         "overall_clean_wer": round(overall_wer, 4),
+        "overall_punct_f1": round(overall_pf1, 4),
+        "question_mark_acc": overall_q_acc,
+        "question_mark_hits": q_all_hits,
+        "question_mark_total": len(q_all),
         "filler_strip_rate": round(filler_strip, 4),
         "self_correction_pass_rate": round(restart_pass, 4),
         "name_recall": round(hit_names / tot_names, 4) if tot_names else 1.0,
@@ -301,12 +401,15 @@ def summarize(records: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def print_scorecard(summary: dict[str, Any], records: list[dict[str, Any]]) -> None:
-    print("\n" + "=" * 88)
+    print("\n" + "=" * 98)
     print("LFM3-AUDIO-2B CLEANUP EVAL SCORECARD")
-    print("=" * 88)
-    header = f"{'Bucket':24s} {'N':>3s} {'WER':>7s} {'Keep':>7s} {'NoChat':>7s} {'Special':>24s} {'ms':>7s}"
+    print("=" * 98)
+    header = (
+        f"{'Bucket':24s} {'N':>3s} {'WER':>7s} {'PunctF1':>8s} "
+        f"{'Keep':>7s} {'NoChat':>7s} {'Special':>25s} {'ms':>7s}"
+    )
     print(header)
-    print("-" * 88)
+    print("-" * 98)
     for b, st in summary["by_bucket"].items():
         special = ""
         if b == "fillers":
@@ -315,17 +418,27 @@ def print_scorecard(summary: dict[str, Any], records: list[dict[str, Any]]) -> N
             special = f"corr={st['self_correction_pass_rate']*100:5.1f}%"
         elif b == "names_dict":
             special = f"rec={st['name_hits']}/{st['name_total']} hal={st['distractor_hallucinations']}"
+        elif b == "multi_sentence_punct":
+            parts = []
+            if "question_mark_acc" in st:
+                parts.append(f"q={st['question_mark_hits']}/{st['question_mark_total']}")
+            if "filler_or_retract_strip_rate" in st:
+                parts.append(f"strip={st['filler_or_retract_strip_rate']*100:4.0f}%")
+            special = " ".join(parts)
         elif "filler_or_retract_strip_rate" in st:
             special = f"strip={st['filler_or_retract_strip_rate']*100:5.1f}%"
         print(
             f"{b:24s} {st['n']:3d} {st['clean_wer']*100:6.2f}% "
+            f"{st['punct_f1']*100:7.1f}% "
             f"{st['meaning_keep_rate']*100:6.1f}% {st['no_chat_rate']*100:6.1f}% "
-            f"{special:>24s} {st['mean_wall_ms']:7.0f}"
+            f"{special:>25s} {st['mean_wall_ms']:7.0f}"
         )
-    print("-" * 88)
+    print("-" * 98)
     print(
         f"OVERALL (n={summary['total_cases']}): "
         f"Clean WER={summary['overall_clean_wer']*100:.2f}% | "
+        f"Punct F1={summary['overall_punct_f1']*100:.1f}% | "
+        f"QMark={summary['question_mark_hits']}/{summary['question_mark_total']} ({summary['question_mark_acc']*100:.1f}%) | "
         f"Filler Strip={summary['filler_strip_rate']*100:.1f}% | "
         f"Self-Corr={summary['self_correction_pass_rate']*100:.1f}% | "
         f"Name Recall={summary['name_hits']}/{summary['name_total']} ({summary['name_recall']*100:.1f}%) | "
@@ -333,7 +446,7 @@ def print_scorecard(summary: dict[str, Any], records: list[dict[str, Any]]) -> N
         f"Meaning Keep={summary['meaning_preservation_rate']*100:.1f}% | "
         f"No-Chat={summary['no_chat_pass_rate']*100:.1f}%"
     )
-    print("=" * 88)
+    print("=" * 98)
 
     failures = [
         r

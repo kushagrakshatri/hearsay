@@ -71,6 +71,10 @@ struct Lfm3Audio {
     std::string cached_sys;
     llama_pos cached_prefix_pos = 0;
     std::vector<uint8_t> cached_prefix_state;
+    // Level-2 in-RAM full prefix snapshot (static + dynamic tail + user turn boundary).
+    std::string cached_full_key;
+    llama_pos cached_full_pos = 0;
+    std::vector<uint8_t> cached_full_state;
 };
 
 constexpr size_t kMaxPrefixSnapshotBytes = 64u * 1024u * 1024u;
@@ -360,6 +364,29 @@ bool prefill_dynamic_tail(Lfm3Audio &e, const std::string &dynamic_sys, llama_po
     return true;
 }
 
+std::string make_full_prefix_key(const std::string &static_sys, const std::string &dynamic_sys) {
+    std::string key;
+    key.reserve(static_sys.size() + 1 + dynamic_sys.size());
+    key.append(static_sys);
+    key.push_back('\0');
+    key.append(dynamic_sys);
+    return key;
+}
+
+void save_full_prefix_snapshot(Lfm3Audio &e, const std::string &full_key, llama_pos pos) {
+    const size_t state_size = llama_state_seq_get_size(e.ctx, 0);
+    if (state_size > 0 && state_size <= kMaxPrefixSnapshotBytes) {
+        std::vector<uint8_t> buf(state_size);
+        const size_t written = llama_state_seq_get_data(e.ctx, buf.data(), buf.size(), 0);
+        if (written > 0) {
+            buf.resize(written);
+            e.cached_full_key = full_key;
+            e.cached_full_pos = pos;
+            e.cached_full_state = std::move(buf);
+        }
+    }
+}
+
 void reset_stream_state(Lfm3Audio *e) {
     e->stream_pos = 0;
     e->prefix_ms = 0;
@@ -389,6 +416,12 @@ void cancel_stream(Lfm3Audio *e) {
 void free_engine(Lfm3Audio *e) {
     if (!e) return;
     cancel_stream(e);
+    e->cached_sys.clear();
+    e->cached_prefix_pos = 0;
+    e->cached_prefix_state.clear();
+    e->cached_full_key.clear();
+    e->cached_full_pos = 0;
+    e->cached_full_state.clear();
     if (e->mctx) mtmd_free(e->mctx);
     if (e->batch) llama_batch_ext_free(e->batch);
     if (e->sampler) llama_sampler_free(e->sampler);
@@ -525,20 +558,30 @@ Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeWarmPrefix(
     if (!e || !e->ctx || !e->vocab || e->stream != nullptr) return JNI_FALSE;
 
     const std::string static_sys = jstr(env, jstatic_system);
-    if (static_sys == e->cached_sys && !e->cached_prefix_state.empty()) return JNI_TRUE;
+    const std::string empty_full_key = make_full_prefix_key(static_sys, "");
+    const bool has_static = (static_sys == e->cached_sys && !e->cached_prefix_state.empty());
+    const bool has_full_for_static =
+        !e->cached_full_state.empty() &&
+        e->cached_full_key.size() > static_sys.size() &&
+        e->cached_full_key[static_sys.size()] == '\0' &&
+        e->cached_full_key.compare(0, static_sys.size(), static_sys) == 0;
+    if (has_static && has_full_for_static) return JNI_TRUE;
 
     ScopedPin pin(*e);
     const auto t0 = std::chrono::steady_clock::now();
     llama_pos pos = 0;
     bool cache_hit = false;
-    if (!load_or_prefill_static_prefix(*e, static_sys, pos, cache_hit)) {
+    if (!load_or_prefill_static_prefix(*e, static_sys, pos, cache_hit) ||
+        !prefill_dynamic_tail(*e, "", pos)) {
         llama_memory_seq_rm(llama_get_memory(e->ctx), 0, -1, -1);
         return JNI_FALSE;
     }
+    save_full_prefix_snapshot(*e, empty_full_key, pos);
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t0).count();
-    LOGI("warm static prefix: cache_hit=%d pos=%d bytes=%zu ms=%lld",
-         cache_hit ? 1 : 0, (int) pos, e->cached_prefix_state.size(), (long long) ms);
+    LOGI("warm prefix: cache_hit=%d pos=%d static_bytes=%zu full_bytes=%zu ms=%lld",
+         cache_hit ? 1 : 0, (int) pos, e->cached_prefix_state.size(),
+         e->cached_full_state.size(), (long long) ms);
     return JNI_TRUE;
 }
 
@@ -552,6 +595,7 @@ Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeStreamStart(
 
     const std::string static_sys = jstr(env, jstatic_system);
     const std::string dynamic_sys = jstr(env, jdynamic_system);
+    const std::string full_key = make_full_prefix_key(static_sys, dynamic_sys);
     ScopedPin pin(*e);
     cancel_stream(e);
 
@@ -568,17 +612,39 @@ Java_dev_offlineflow_llm_Lfm3AudioEngine_nativeStreamStart(
 
     const auto t0 = std::chrono::steady_clock::now();
     bool cache_hit = false;
-    if (!load_or_prefill_static_prefix(*e, static_sys, e->stream_pos, cache_hit) ||
-        !prefill_dynamic_tail(*e, dynamic_sys, e->stream_pos)) {
-        LOGE("stream prefix prefill failed");
-        cancel_stream(e);
-        return JNI_FALSE;
+    bool full_hit = false;
+    if (full_key == e->cached_full_key && !e->cached_full_state.empty()) {
+        llama_memory_seq_rm(llama_get_memory(e->ctx), 0, -1, -1);
+        const size_t restored = llama_state_seq_set_data(
+            e->ctx, e->cached_full_state.data(), e->cached_full_state.size(), 0);
+        if (restored > 0) {
+            e->stream_pos = e->cached_full_pos;
+            cache_hit = true;
+            full_hit = true;
+        } else {
+            LOGE("full prefix snapshot restore failed (size=%zu); invalidating cache",
+                 e->cached_full_state.size());
+            e->cached_full_key.clear();
+            e->cached_full_pos = 0;
+            e->cached_full_state.clear();
+        }
     }
+
+    if (!full_hit) {
+        if (!load_or_prefill_static_prefix(*e, static_sys, e->stream_pos, cache_hit) ||
+            !prefill_dynamic_tail(*e, dynamic_sys, e->stream_pos)) {
+            LOGE("stream prefix prefill failed");
+            cancel_stream(e);
+            return JNI_FALSE;
+        }
+        save_full_prefix_snapshot(*e, full_key, e->stream_pos);
+    }
+
     e->prefix_cache_hit = cache_hit ? 1 : 0;
     e->prefix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t0).count();
-    LOGI("stream start: cache_hit=%d pos=%d prefix_ms=%lld dyn_bytes=%zu",
-         e->prefix_cache_hit, (int) e->stream_pos, (long long) e->prefix_ms, dynamic_sys.size());
+    LOGI("stream start: cache_hit=%d full_hit=%d pos=%d prefix_ms=%lld dyn_bytes=%zu",
+         e->prefix_cache_hit, full_hit ? 1 : 0, (int) e->stream_pos, (long long) e->prefix_ms, dynamic_sys.size());
     return JNI_TRUE;
 }
 

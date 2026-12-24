@@ -78,15 +78,15 @@ class ModelManager(context: Context) {
          * Runs one whole-utterance pass from 16 kHz PCM directly to cleaned text, skipping the separate cleanup LLM.
          */
         LFM3_AUDIO_2B(
-            "LFM3-Audio 2B Hearsay Cleanup v1 (Liquid AI, LFM Open License) · single-model speech + cleanup",
+            "LFM3-Audio 2B Hearsay Cleanup v2 (Liquid AI, LFM Open License) · single-model speech + cleanup",
             Kind.SPEECH, Engine.LFM3_AUDIO, "lfm3-audio-2b",
             listOf(
-                // Hearsay cleanup fine-tune v1 (Dec 2026: frozen-encoder LoRA r=16, Q4_0).
-                // Base LFM3-Audio-2B-Q4_0.gguf is in SUPERSEDED: deleted on start and upgraded in-place.
+                // Hearsay cleanup fine-tune v2 (Dec 2026: Q4_0).
+                // Base LFM3-Audio-2B-Q4_0.gguf and v1 are in SUPERSEDED: deleted on start and upgraded in-place.
                 Asset(
-                    "hearsay-lfm3-audio-2b-cleanup-v1-Q4_0.gguf",
-                    "https://github.com/kushagrakshatri/hearsay/releases/download/model-hearsay-lfm3-audio-2b-cleanup-v1/hearsay-lfm3-audio-2b-cleanup-v1-Q4_0.gguf",
-                    1_049_618_816, "b87003c7a9bc17a9d9378dafa1b1f0e861ffd873aa16a7f40ef217d072722a2d",
+                    "hearsay-lfm3-audio-2b-cleanup-v2-Q4_0.gguf",
+                    "https://github.com/kushagrakshatri/hearsay/releases/download/model-hearsay-lfm3-audio-2b-cleanup-v2/hearsay-lfm3-audio-2b-cleanup-v2-Q4_0.gguf",
+                    1_049_618_816, "9bc29d00bcd6050f2d6a51a0501b23032bf2f756c0fa1366a946caa3fb18c8b5",
                 ),
                 Asset(
                     "mmproj-LFM3-Audio-2B-Q4_K_M.gguf",
@@ -436,6 +436,7 @@ class ModelManager(context: Context) {
             "hearsay-qwen3-0.6b-cleanup-Q8_0.gguf" to Model.HEARSAY_CLEAN,
             "hearsay-qwen3-0.6b-cleanup-v3-Q8_0.gguf" to Model.HEARSAY_CLEAN_NAMES,
             "LFM3-Audio-2B-Q4_0.gguf" to Model.LFM3_AUDIO_2B,
+            "hearsay-lfm3-audio-2b-cleanup-v1-Q4_0.gguf" to Model.LFM3_AUDIO_2B,
         )
         private const val KEY_UPGRADE = "upgrade_"
         /** One download per model at a time across the app (background upgrade and the download buttons). */

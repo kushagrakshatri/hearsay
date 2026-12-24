@@ -186,7 +186,7 @@ class Lfm3SpeechEngine private constructor(
     companion object {
         const val BACKEND = "LFM3-Audio-2B (llama.cpp)"
         const val STREAMING_BACKEND = "LFM3-Audio-2B (streaming)"
-        const val DEFAULT_HOP_MS = 480
+        const val DEFAULT_HOP_MS = 320
 
         fun load(dir: File): Lfm3SpeechEngine {
             val assets = ModelManager.Model.LFM3_AUDIO_2B.assets

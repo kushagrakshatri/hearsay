@@ -312,7 +312,7 @@ object Brain {
         dev.offlineflow.llm.EngineOverlap.reset()
         synchronized(this) { currentFeed?.cancel(); currentFeed = null }
         if (CloudClient.speechOn(ctx) || !models.isReady(models.selected)) return null
-        // Single-pass audio-to-clean-text (LFM3-Audio-2B): stream 100 ms mic reads in 480 ms hops
+        // Single-pass audio-to-clean-text (LFM3-Audio-2B): stream 100 ms mic reads in 320 ms hops
         // directly into the causal audio encoder + KV cache while speaking; whole-clip is the fallback.
         if (models.selected.singlePassCleanup) {
             val saved = Dictionary.load(ctx)
@@ -334,7 +334,7 @@ object Brain {
                     maxTokens = 1024,
                     hopMs = Lfm3SpeechEngine.DEFAULT_HOP_MS,
                 )
-            }, Lfm3SpeechEngine.DEFAULT_HOP_MS)
+            }, Lfm3SpeechEngine.DEFAULT_HOP_MS, eagerOpen = true)
             synchronized(this) { currentFeed = feed }
             return LiveSpeech(scope, { engine(models).transcribe(it) }, stream = feed, streamInfo = {
                 Triple(Lfm3SpeechEngine.STREAMING_BACKEND, engine?.setup, models.selected.name)

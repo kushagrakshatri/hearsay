@@ -44,6 +44,7 @@ class StreamFeed(
     val hopMs: Int,
     val sampleRate: Int = 16_000,
     private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
+    private val eagerOpen: Boolean = false,
 ) {
     /** The finished transcript and its numbers. */
     class Result(val text: String, val stats: Map<String, Any>)
@@ -59,6 +60,7 @@ class StreamFeed(
     @Volatile private var failure: Throwable? = null
     @Volatile private var openMs = -1L
     @Volatile private var finished = false
+    @Volatile private var cancelled = false
     private val chunkMs = ArrayList<Long>()
     private var decoder: StreamDecoder? = null
     private val consumer: Job
@@ -69,6 +71,15 @@ class StreamFeed(
     init {
         require(hopSamples > 0) { "hop must be at least one sample" }
         consumer = scope.launch(dispatcher) {
+            if (eagerOpen && !cancelled) {
+                try {
+                    val t0 = clock()
+                    decoder = open()
+                    openMs = clock() - t0
+                } catch (t: Throwable) {
+                    failure = t
+                }
+            }
             for (hop in hops) {
                 if (failure != null) continue
                 try {
@@ -161,6 +172,7 @@ class StreamFeed(
         synchronized(pending) {
             if (finished) return
             finished = true
+            cancelled = true
             hops.close()
         }
         scope.launch(dispatcher) { consumer.join(); runCatching { decoder?.close() }; decoder = null; closed = true }

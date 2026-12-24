@@ -35,7 +35,7 @@ class Lfm3StreamDecoderTest {
         private val failFinish: Boolean = false,
         private val rawOutput: String = "Hello world.",
         private val tokenPieces: List<String>? = null,
-        private val rowsPerPush: (Int) -> Int = { n -> if (n >= 7680) 6 else 0 },
+        private val rowsPerPush: (Int) -> Int = { n -> if (n >= 5120) 4 else 0 },
     ) : Lfm3StreamClient {
         var startCalls = 0
         var lastStaticSystem: String? = null
@@ -102,14 +102,14 @@ class Lfm3StreamDecoderTest {
                     dynamicSystem = split.dynamicSystem,
                     style = Style.CASUAL,
                     maxTokens = 1024,
-                    hopMs = 480,
+                    hopMs = Lfm3SpeechEngine.DEFAULT_HOP_MS,
                     clock = { now += 12L; now },
                 )
             },
-            hopMs = 480,
+            hopMs = Lfm3SpeechEngine.DEFAULT_HOP_MS,
         )
 
-        // 1.5 s = 24,000 samples -> three 480 ms hops (7,680 * 3 = 23,040) + 960 sample tail (60 ms)
+        // 1.5 s = 24,000 samples -> four 320 ms hops (5,120 * 4 = 20,480) + 3,520 sample tail (220 ms)
         feed.talkMs(1500)
         val result = runBlocking { feed.finish() }
         assertNotNull(result)
@@ -118,18 +118,19 @@ class Lfm3StreamDecoderTest {
         assertEquals(1, client.startCalls)
         assertEquals(split.staticSystem, client.lastStaticSystem)
         assertEquals(split.dynamicSystem, client.lastDynamicSystem)
-        assertEquals(480, client.lastStepMs)
-        assertEquals(listOf(7680, 7680, 7680, 960), client.pushedSizes)
+        assertEquals(320, Lfm3SpeechEngine.DEFAULT_HOP_MS)
+        assertEquals(320, client.lastStepMs)
+        assertEquals(listOf(5120, 5120, 5120, 5120, 3520), client.pushedSizes)
         assertEquals(1, client.finishCalls)
         assertEquals(Lfm3AudioPrompt.maxTokensFor(24_000), client.lastMaxTokens)
         assertEquals(1, client.cancelCalls)
         assertTrue(client.threads.all { it.startsWith("speech") })
         // Wrapping quotes stripped + trailing period removed for single-sentence CASUAL.
         assertEquals("Emile Claus met Jenny Montigny", result.text)
-        assertEquals(480, result.stats["chunk_ms"])
+        assertEquals(320, result.stats["chunk_ms"])
         assertEquals(1500L, result.stats["audio_ms"])
-        assertEquals(4, result.stats["hops"])
-        assertEquals(3, result.stats["chunks_run"])
+        assertEquals(5, result.stats["hops"])
+        assertEquals(4, result.stats["chunks_run"])
         assertFalse(feed.busy)
     }
 
@@ -139,11 +140,11 @@ class Lfm3StreamDecoderTest {
         val feed = StreamFeed(
             scope = scope,
             dispatcher = speech,
-            open = { Lfm3StreamDecoder(client, "prompt", style = Style.POLISHED, hopMs = 480) },
-            hopMs = 480,
+            open = { Lfm3StreamDecoder(client, "prompt", style = Style.POLISHED, hopMs = Lfm3SpeechEngine.DEFAULT_HOP_MS) },
+            hopMs = Lfm3SpeechEngine.DEFAULT_HOP_MS,
         )
 
-        feed.talkMs(1000) // two 480 ms hops queued
+        feed.talkMs(1000) // three 320 ms hops queued
         assertTrue(feed.busy)
         feed.cancel()
         feed.talkMs(1000) // ignored after cancel
@@ -165,11 +166,11 @@ class Lfm3StreamDecoderTest {
         val feed = StreamFeed(
             scope = scope,
             dispatcher = speech,
-            open = { Lfm3StreamDecoder(client, "prompt", style = Style.POLISHED, hopMs = 480) },
-            hopMs = 480,
+            open = { Lfm3StreamDecoder(client, "prompt", style = Style.POLISHED, hopMs = Lfm3SpeechEngine.DEFAULT_HOP_MS) },
+            hopMs = Lfm3SpeechEngine.DEFAULT_HOP_MS,
         )
 
-        feed.talkMs(300) // 4,800 samples < 7,680 (1 hop)
+        feed.talkMs(300) // 4,800 samples < 5,120 (1 hop)
         val result = runBlocking { feed.finish() }
         assertNotNull(result)
         result!!
@@ -189,8 +190,8 @@ class Lfm3StreamDecoderTest {
         val feed = StreamFeed(
             scope = scope,
             dispatcher = speech,
-            open = { Lfm3StreamDecoder(client, "prompt", style = Style.POLISHED, hopMs = 480) },
-            hopMs = 480,
+            open = { Lfm3StreamDecoder(client, "prompt", style = Style.POLISHED, hopMs = Lfm3SpeechEngine.DEFAULT_HOP_MS) },
+            hopMs = Lfm3SpeechEngine.DEFAULT_HOP_MS,
         )
 
         feed.talkMs(600)
@@ -207,8 +208,8 @@ class Lfm3StreamDecoderTest {
         val feed = StreamFeed(
             scope = scope,
             dispatcher = speech,
-            open = { Lfm3StreamDecoder(client, "prompt", style = Style.POLISHED, hopMs = 480) },
-            hopMs = 480,
+            open = { Lfm3StreamDecoder(client, "prompt", style = Style.POLISHED, hopMs = Lfm3SpeechEngine.DEFAULT_HOP_MS) },
+            hopMs = Lfm3SpeechEngine.DEFAULT_HOP_MS,
         )
 
         feed.talkMs(1500)
@@ -226,8 +227,8 @@ class Lfm3StreamDecoderTest {
         val feed = StreamFeed(
             scope = scope,
             dispatcher = speech,
-            open = { Lfm3StreamDecoder(client, "prompt", style = Style.POLISHED, hopMs = 480) },
-            hopMs = 480,
+            open = { Lfm3StreamDecoder(client, "prompt", style = Style.POLISHED, hopMs = Lfm3SpeechEngine.DEFAULT_HOP_MS) },
+            hopMs = Lfm3SpeechEngine.DEFAULT_HOP_MS,
         )
 
         feed.talkMs(600)
@@ -241,7 +242,7 @@ class Lfm3StreamDecoderTest {
     @Test
     fun directDecoderDrainsUnpushedAudioOnFinishAndCloseIsIdempotent() {
         val client = FakeStreamClient(rawOutput = "Direct clip.")
-        val decoder = Lfm3StreamDecoder(client, "prompt", style = Style.POLISHED, maxTokens = 64, hopMs = 480)
+        val decoder = Lfm3StreamDecoder(client, "prompt", style = Style.POLISHED, maxTokens = 64, hopMs = Lfm3SpeechEngine.DEFAULT_HOP_MS)
 
         decoder.accept(FloatArray(1600))
         decoder.accept(FloatArray(1600))
@@ -264,8 +265,8 @@ class Lfm3StreamDecoderTest {
         val feed = StreamFeed(
             scope = scope,
             dispatcher = speech,
-            open = { Lfm3StreamDecoder(client, "static", "\nOn-screen names: Emile.", Style.POLISHED, hopMs = 480) },
-            hopMs = 480,
+            open = { Lfm3StreamDecoder(client, "static", "\nOn-screen names: Emile.", Style.POLISHED, hopMs = Lfm3SpeechEngine.DEFAULT_HOP_MS) },
+            hopMs = Lfm3SpeechEngine.DEFAULT_HOP_MS,
         )
         val partials = ArrayList<String>()
         feed.talkMs(600)
@@ -284,8 +285,8 @@ class Lfm3StreamDecoderTest {
         val feed = StreamFeed(
             scope = scope,
             dispatcher = speech,
-            open = { Lfm3StreamDecoder(client, "static", style = Style.POLISHED, hopMs = 480) },
-            hopMs = 480,
+            open = { Lfm3StreamDecoder(client, "static", style = Style.POLISHED, hopMs = Lfm3SpeechEngine.DEFAULT_HOP_MS) },
+            hopMs = Lfm3SpeechEngine.DEFAULT_HOP_MS,
         )
         var calls = 0
         feed.talkMs(500)
