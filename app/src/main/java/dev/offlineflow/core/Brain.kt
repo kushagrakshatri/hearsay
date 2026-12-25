@@ -53,10 +53,7 @@ object Brain {
     fun engine(models: ModelManager): SpeechEngine {
         val want = models.selected
         val onSherpa = models.speechOnSherpa
-        engine?.let {
-            val gpuMatches = it !is Lfm3SpeechEngine || it.requestedGpu == Lfm3SpeechEngine.effectiveUseGpu()
-            if (engineModel == want && engineOnSherpa == onSherpa && gpuMatches) return it
-        }
+        engine?.let { if (engineModel == want && engineOnSherpa == onSherpa) return it }
         engine?.close(); engine = null; engineModel = null
         val t = Timing.now()
         return Engines.load(models, want).also {

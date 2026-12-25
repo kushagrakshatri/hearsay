@@ -3,8 +3,6 @@ package dev.offlineflow.asr
 import dev.offlineflow.cleanup.Lfm3AudioPrompt
 import dev.offlineflow.cleanup.Style
 import dev.offlineflow.core.StreamFeed
-import dev.offlineflow.llm.AudioRunStats
-import dev.offlineflow.llm.Lfm3AudioEngine
 import dev.offlineflow.llm.StreamRunStats
 import dev.offlineflow.llm.TokenListener
 import kotlinx.coroutines.CoroutineScope
@@ -30,8 +28,6 @@ class Lfm3StreamDecoderTest {
 
     @After
     fun tearDown() {
-        Lfm3SpeechEngine.useGpu = false
-        Lfm3SpeechEngine.gpuFailedAtRuntime = false
         pool.shutdownNow()
     }
 
@@ -101,66 +97,6 @@ class Lfm3StreamDecoderTest {
             }
             cancelCalls++
             activeStreamId = 0L
-        }
-    }
-
-    private class FakeAudioBackend(
-        override val backend: String,
-        override val pinned: Boolean? = true,
-        private val streamFailAtPush: Int = -1,
-        private val transcribeOutput: String = "Clean output.",
-        private val transcribeThrows: Throwable? = null,
-        private val transcribeEmptyEvalFailure: Boolean = false,
-    ) : Lfm3AudioBackend {
-        override val usingGpu: Boolean get() = backend.startsWith("vulkan")
-        override val supportsAudioStream: Boolean = true
-        override var lastRun: AudioRunStats? = null
-        override var lastStreamRun: StreamRunStats? = null
-        var closed = false
-        var transcribeCalls = 0
-        private var seq = 0L
-        private var active = 0L
-        private var pushes = 0
-
-        override fun warmPrefix(staticSystem: String): Boolean = true
-
-        override fun streamStart(staticSystem: String, dynamicSystem: String, stepMs: Int): Long {
-            active = ++seq
-            pushes = 0
-            return active
-        }
-
-        override fun streamPush(pcm: FloatArray): Int {
-            if (pushes == streamFailAtPush) {
-                active = 0L
-                return -1
-            }
-            pushes++
-            return 4
-        }
-
-        override fun streamFinish(maxTokens: Int, listener: TokenListener?): String {
-            active = 0L
-            return transcribeOutput
-        }
-
-        override fun streamCancel(expectedStreamId: Long) {
-            if (expectedStreamId == 0L || active == expectedStreamId) active = 0L
-        }
-
-        override fun transcribe(systemPrompt: String, pcm: FloatArray, maxTokens: Int, listener: TokenListener?): String {
-            transcribeCalls++
-            transcribeThrows?.let { throw it }
-            if (transcribeEmptyEvalFailure) {
-                lastRun = AudioRunStats(0, 0, 0, pcm.size, -1)
-                return ""
-            }
-            lastRun = AudioRunStats(100, 50, 3, pcm.size, 110)
-            return transcribeOutput
-        }
-
-        override fun close() {
-            closed = true
         }
     }
 
@@ -476,97 +412,5 @@ class Lfm3StreamDecoderTest {
         active.finishInput()
         assertEquals("Still alive.", active.text())
         active.close()
-    }
-
-    @Test
-    fun speechEngineReportsVulkanAndCpuBackendInSetup() {
-        val gpuBackend = FakeAudioBackend(backend = "vulkan (Mali-G715)", pinned = true)
-        val gpuEngine = Lfm3SpeechEngine(gpuBackend, threads = 4, cores = intArrayOf(4, 5, 6, 7), initialGpuIntent = true)
-        assertTrue(gpuEngine.usingGpu)
-        assertEquals("vulkan (Mali-G715)", gpuEngine.setup.ep)
-        assertEquals(4, gpuEngine.setup.threads)
-        assertEquals(listOf(4, 5, 6, 7), gpuEngine.setup.cores)
-        assertEquals(true, gpuEngine.setup.pinned)
-
-        val cpuBackend = FakeAudioBackend(backend = "cpu", pinned = false)
-        val cpuEngine = Lfm3SpeechEngine(cpuBackend, threads = 4, cores = intArrayOf(4, 5, 6, 7), initialGpuIntent = false)
-        assertFalse(cpuEngine.usingGpu)
-        assertEquals("cpu", cpuEngine.setup.ep)
-        assertEquals(false, cpuEngine.setup.pinned)
-
-        val fallbackBackend = FakeAudioBackend(backend = "cpu (vulkan init fallback)", pinned = true)
-        val fallbackEngine = Lfm3SpeechEngine(fallbackBackend, threads = 4, cores = intArrayOf(4, 5, 6, 7), initialGpuIntent = true)
-        assertFalse(fallbackEngine.usingGpu)
-        assertEquals("cpu (vulkan init fallback)", fallbackEngine.setup.ep)
-
-        // JVM unit tests without native libhearsayllm.so safely return false.
-        assertFalse(Lfm3AudioEngine.hasVulkanGpu())
-    }
-
-    @Test
-    fun speechEngineAutoFallsBackToCpuOnRuntimeGpuFailure() {
-        Lfm3SpeechEngine.useGpu = true
-        Lfm3SpeechEngine.gpuFailedAtRuntime = false
-
-        val brokenGpu = FakeAudioBackend(backend = "vulkan (Mali-G715)", streamFailAtPush = 0)
-        val cpuFallback = FakeAudioBackend(backend = "cpu", transcribeOutput = "Recovered on CPU.")
-        var reloadCalls = 0
-        val engine = Lfm3SpeechEngine(
-            audio = brokenGpu,
-            threads = 4,
-            cores = intArrayOf(4, 5, 6, 7),
-            initialGpuIntent = true,
-            reloadCpu = {
-                reloadCalls++
-                cpuFallback
-            },
-        )
-
-        // Streaming push fails on GPU -> marks gpuFailedAtRuntime = true.
-        val decoder = engine.openStream("static", "", Style.POLISHED)
-        decoder.accept(FloatArray(5120) { 0.05f })
-        var threw = false
-        try {
-            decoder.decodeReady()
-        } catch (_: IllegalStateException) {
-            threw = true
-        }
-        decoder.close()
-        assertTrue(threw)
-        assertTrue(Lfm3SpeechEngine.gpuFailedAtRuntime)
-        assertFalse(Lfm3SpeechEngine.effectiveUseGpu())
-
-        // Whole-clip fallback reloads seamlessly on CPU and succeeds.
-        val out = engine.transcribeClean(FloatArray(16_000) { 0.05f }, "sys", 128)
-        assertEquals("Recovered on CPU.", out)
-        assertEquals(1, reloadCalls)
-        assertTrue(brokenGpu.closed)
-        assertFalse(engine.usingGpu)
-        assertEquals("cpu", engine.setup.ep)
-        assertFalse(engine.requestedGpu)
-    }
-
-    @Test
-    fun speechEngineWholeClipRetriesOnCpuWhenGpuTranscribeFails() {
-        Lfm3SpeechEngine.useGpu = true
-        Lfm3SpeechEngine.gpuFailedAtRuntime = false
-
-        val brokenGpu = FakeAudioBackend(backend = "vulkan (Adreno 750)", transcribeEmptyEvalFailure = true)
-        val cpuFallback = FakeAudioBackend(backend = "cpu", transcribeOutput = "Whole clip CPU retry.")
-        val engine = Lfm3SpeechEngine(
-            audio = brokenGpu,
-            threads = 4,
-            cores = intArrayOf(4, 5, 6, 7),
-            initialGpuIntent = true,
-            reloadCpu = { cpuFallback },
-        )
-
-        val out = engine.transcribeClean(FloatArray(16_000) { 0.05f }, "sys", 128)
-        assertEquals("Whole clip CPU retry.", out)
-        assertTrue(Lfm3SpeechEngine.gpuFailedAtRuntime)
-        assertTrue(brokenGpu.closed)
-        assertEquals(1, brokenGpu.transcribeCalls)
-        assertEquals(1, cpuFallback.transcribeCalls)
-        assertEquals("cpu", engine.setup.ep)
     }
 }

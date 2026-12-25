@@ -317,11 +317,6 @@ class SettingsActivity : AppCompatActivity() {
                     switch("Send test logs to developer (testing builds)", Prefs.sendTestLogs(context)) { Prefs.setSendTestLogs(context, it) },
                     ui.hint("Sends crash reports, engine fallbacks and, for each dictation, its timings, what you said and " +
                         "what Hearsay typed, so the developer can fix mistakes. Public builds don't include this."),
-                    switch("LFM3-Audio on GPU (Vulkan, beta)", Prefs.lfm3Gpu(context)) {
-                        Prefs.setLfm3Gpu(context, it)
-                        lifecycleScope.launch { dev.offlineflow.core.Brain.releaseAsr() }
-                    },
-                    ui.hint("Runs LFM3-Audio-2B on the phone's Vulkan GPU instead of CPU (falls back to CPU automatically if unsupported or unstable). Applies at the next dictation."),
                     switch("Sentence-by-sentence live cleanup", Prefs.openTailCleanup(context)) { Prefs.setOpenTailCleanup(context, it) },
                     ui.hint("With Best on the graphics chip: cleans what you've said so far as whole sentences while you " +
                         "talk, instead of each pause on its own, and only writes the words still changing. Off: the old way."),

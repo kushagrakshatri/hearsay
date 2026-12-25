@@ -65,14 +65,6 @@ class Lfm3AudioEngine private constructor(private var handle: Long) : AutoClosea
     val supportsAudioStream: Boolean
         get() = handle != 0L && nativeSupportsAudioStream(handle)
 
-    /** Active native backend descriptor (e.g. `"cpu"`, `"vulkan (Mali-G715)"`, `"cpu (vulkan init fallback)"`). */
-    val backend: String
-        get() = if (handle == 0L) "cpu" else nativeBackend(handle)
-
-    /** True when the decoder is actively running on Vulkan GPU. */
-    val usingGpu: Boolean
-        get() = backend.startsWith("vulkan")
-
     /**
      * Pre-evaluates and snapshots the cacheable static ChatML system prefix (`<|im_start|>system\n`
      * + [staticSystem]) into RAM so subsequent [streamStart] calls with the same [staticSystem]
@@ -197,7 +189,6 @@ class Lfm3AudioEngine private constructor(private var handle: Long) : AutoClosea
     private external fun nativeTranscribe(handle: Long, systemPrompt: String, pcm: FloatArray, maxTokens: Int, listener: TokenListener?): String
     private external fun nativeLastRun(handle: Long): IntArray
     private external fun nativeLastStreamRun(handle: Long): IntArray
-    private external fun nativeBackend(handle: Long): String
     private external fun nativeSupportsAudioStream(handle: Long): Boolean
     private external fun nativePinned(handle: Long): Int
     private external fun nativeFree(handle: Long)
@@ -212,33 +203,21 @@ class Lfm3AudioEngine private constructor(private var handle: Long) : AutoClosea
             }
         }
 
-        /** Returns true when a Vulkan GPU backend device is available in this native build. */
-        fun hasVulkanGpu(): Boolean = try {
-            ensureLoaded()
-            nativeHasVulkanGpu()
-        } catch (_: UnsatisfiedLinkError) {
-            false
-        }
-
         fun load(
             model: File,
             mmproj: File,
             threads: Int = CpuCores.defaultThreads(),
             cpus: IntArray = IntArray(0),
-            useGpu: Boolean = false,
         ): Lfm3AudioEngine {
             ensureLoaded()
             require(model.exists()) { "Model not found: ${model.path}" }
             require(mmproj.exists()) { "Audio projector not found: ${mmproj.path}" }
-            val h = nativeInit(model.absolutePath, mmproj.absolutePath, threads, cpus, useGpu)
+            val h = nativeInit(model.absolutePath, mmproj.absolutePath, threads, cpus)
             check(h != 0L) { "Failed to load ${model.name} + ${mmproj.name}" }
             return Lfm3AudioEngine(h)
         }
 
         @JvmStatic
-        private external fun nativeHasVulkanGpu(): Boolean
-
-        @JvmStatic
-        private external fun nativeInit(modelPath: String, mmprojPath: String, threads: Int, cpus: IntArray, useGpu: Boolean): Long
+        private external fun nativeInit(modelPath: String, mmprojPath: String, threads: Int, cpus: IntArray): Long
     }
 }

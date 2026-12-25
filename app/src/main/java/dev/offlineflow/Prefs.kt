@@ -127,20 +127,11 @@ object Prefs {
     fun encoderEp(c: Context): Int = p(c).getInt("encoder_ep", dev.offlineflow.asr.NativeParakeet.EP_CPU)
     fun setEncoderEp(c: Context, ep: Int) = p(c).edit().putInt("encoder_ep", ep).apply().also { applyEngines(c) }
 
-    /** Testing A/B hook: run LFM3-Audio-2B on Vulkan GPU instead of CPU (auto-falls back to CPU if unsupported/unstable). */
-    fun lfm3Gpu(c: Context): Boolean = p(c).getBoolean("lfm3_gpu", false)
-    fun setLfm3Gpu(c: Context, on: Boolean) {
-        p(c).edit().putBoolean("lfm3_gpu", on).apply()
-        dev.offlineflow.asr.Lfm3SpeechEngine.gpuFailedAtRuntime = false
-        applyEngines(c)
-    }
-
     /** Pushes the engine switches above to the engines (process-wide; they apply at the next model load). */
     fun applyEngines(c: Context) {
         dev.offlineflow.llm.CpuCores.enabled = splitCores(c)
         dev.offlineflow.asr.ParakeetEngine.encoderEp = if (dev.offlineflow.telemetry.Telemetry.available) encoderEp(c)
             else dev.offlineflow.asr.NativeParakeet.EP_CPU
-        dev.offlineflow.asr.Lfm3SpeechEngine.useGpu = lfm3Gpu(c)
     }
 
     /**
