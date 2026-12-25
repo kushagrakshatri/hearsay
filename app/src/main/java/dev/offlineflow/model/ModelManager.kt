@@ -481,12 +481,14 @@ class ModelManager(context: Context) {
         /** Retired picks (untuned LFM2.5 1.2B and MiniCPM5 1B, Nov 2026), deleted on start. */
         private val RETIRED = listOf("LFM2.5-1.2B-Instruct-Q4_K_M.gguf", "MiniCPM5-1B-Q4_K_M.gguf")
         /** Old files of models still offered (old file name to model), replaced by the model's current asset. */
-        private val SUPERSEDED = mapOf(
+        // Lazy: [Model]'s constants call into this companion, so if Model is touched first, an eager map here would
+        // be built while Model's entries are still null (seen in unit tests) and silently match nothing.
+        private val SUPERSEDED by lazy { mapOf(
             "hearsay-qwen3-0.6b-cleanup-Q8_0.gguf" to Model.HEARSAY_CLEAN,
             "hearsay-qwen3-0.6b-cleanup-v3-Q8_0.gguf" to Model.HEARSAY_CLEAN_NAMES,
             "LFM3-Audio-2B-Q4_0.gguf" to Model.LFM3_AUDIO_2B,
             "hearsay-lfm3-audio-2b-cleanup-v1-Q4_0.gguf" to Model.LFM3_AUDIO_2B,
-        )
+        ) }
         private const val KEY_UPGRADE = "upgrade_"
         /** Free space kept beyond an upgrade's own bytes, so the phone isn't left full. */
         const val UPGRADE_MARGIN_BYTES = 300_000_000L
