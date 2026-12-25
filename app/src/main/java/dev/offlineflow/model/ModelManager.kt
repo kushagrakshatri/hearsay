@@ -19,13 +19,22 @@ class ModelManager(context: Context) {
         mkdirs()
         // Retired picks (untuned LFM2.5 1.2B and MiniCPM5 1B, Nov 2026): free their space.
         for (n in RETIRED) { File(this, "llm/$n").delete(); File(this, "llm/$n.part").delete() }
-        // Superseded versions of a model still offered: delete the old file, and if it was fully
-        // downloaded, mark the new version to fetch in the background (see [downloadUpgrades]).
+        // Superseded versions of a model still offered. Their partial downloads are dropped. A fully downloaded old
+        // file is KEPT and keeps the model working (see [usableFile]) until the new version has downloaded and passed
+        // its size + SHA-256 check; only then is it deleted (see [dropSuperseded]). The new version is fetched in the
+        // background (see [downloadUpgrades]). Deleting it first left a phone with no model when the ~1 GB upgrade
+        // was interrupted (Dec 2026).
         for ((n, m) in SUPERSEDED) {
             val rel = if (m.subdir.isEmpty()) n else "${m.subdir}/$n"
             val old = File(this, rel)
-            if (old.exists()) prefs.edit().putBoolean(KEY_UPGRADE + m.name, true).apply()
-            old.delete(); File(old.path + ".part").delete()
+            File(old.path + ".part").delete()
+            if (!old.exists()) continue
+            val current = m.assets.first()
+            if (current.complete(File(old.parentFile, current.name))) {
+                old.delete() // the new version is already here and verified
+            } else {
+                prefs.edit().putBoolean(KEY_UPGRADE + m.name, true).apply()
+            }
         }
     }
     /** Evaluated LLM prompt prefixes, kept so a restarted process doesn't decode them again. */
@@ -332,19 +341,47 @@ class ModelManager(context: Context) {
         .onFailure { dev.offlineflow.telemetry.Telemetry.problem("names retriever failed to load", it, mapOf("model" to m.name)) }.getOrNull()
 
     fun dir(m: Model): File = if (m.subdir.isEmpty()) root else File(root, m.subdir)
+    /** Where [asset]'s current version lives (and downloads to). To load a model, use [usableFile]. */
     fun file(m: Model, asset: Asset = m.assets.first()) = File(dir(m), asset.name)
-    fun isReady(m: Model) = m.assets.all { it.complete(file(m, it)) }
 
-    /** Bytes this model takes on disk, including partial downloads. */
-    fun bytesOnDisk(m: Model): Long = m.assets.sumOf { a ->
-        file(m, a).length() + File(file(m, a).path + ".part").length()
+    /** Kept older versions of [m]'s first asset, newest first (only fully downloaded, verified files are ever named this way). */
+    fun previousFiles(m: Model): List<File> = supersededNames(m).map { File(dir(m), it) }.filter { it.exists() }
+
+    /**
+     * The file to load for [asset]: its current version when complete, else (first asset only) the newest kept older
+     * version, so the model keeps working while its upgrade downloads. Callers check [isReady] first.
+     */
+    fun usableFile(m: Model, asset: Asset = m.assets.first()): File =
+        pickUsable(asset, file(m, asset), if (asset == m.assets.first()) previousFiles(m) else emptyList())
+
+    /** True when every file is on the phone: the current version, or for the first asset a kept older one. */
+    fun isReady(m: Model) = m.assets.all { a ->
+        a.complete(file(m, a)) || (a == m.assets.first() && previousFiles(m).isNotEmpty())
     }
 
-    /** Deletes this model's files (and partial downloads) to free space. */
+    /** True while [m] runs on a kept older version because its upgrade hasn't finished. */
+    fun onPreviousVersion(m: Model) = !m.assets.first().complete(file(m)) && previousFiles(m).isNotEmpty()
+
+    /** Bytes this model takes on disk, including partial downloads and a kept older version. */
+    fun bytesOnDisk(m: Model): Long = m.assets.sumOf { a ->
+        file(m, a).length() + File(file(m, a).path + ".part").length()
+    } + previousFiles(m).sumOf { it.length() }
+
+    /** Deletes this model's files (partial downloads and kept older versions too) to free space. */
     fun delete(m: Model) {
         for (a in m.assets) {
             file(m, a).delete(); File(file(m, a).path + ".part").delete()
             File(file(m, a).path + EncoderPatch.TMP_SUFFIX).delete(); File(file(m, a).path + EncoderPatch.FAILED_SUFFIX).delete()
+        }
+        previousFiles(m).forEach { it.delete() }
+        prefs.edit().remove(KEY_UPGRADE + m.name).apply()
+    }
+
+    /** Deletes [m]'s kept older versions; only call once its current files are all complete and verified. */
+    private fun dropSuperseded(m: Model) {
+        if (!m.assets.all { it.complete(file(m, it)) }) return
+        for (f in previousFiles(m)) {
+            if (f.delete()) dev.offlineflow.telemetry.Telemetry.step("model", "old version removed", mapOf("model" to m.name, "file" to f.name))
         }
     }
 
@@ -356,6 +393,15 @@ class ModelManager(context: Context) {
     fun downloadUpgrades() {
         for (m in Model.entries) {
             if (!prefs.getBoolean(KEY_UPGRADE + m.name, false)) continue
+            // The old version stays until the new one is verified, so this needs room for both. Not enough room: keep
+            // the old version working and try again next start, rather than fail halfway through a ~1 GB download.
+            val need = m.assets.filter { !it.complete(file(m, it)) }.sumOf { it.bytes - File(file(m, it).path + ".part").length() }
+            val free = dir(m).apply { mkdirs() }.usableSpace
+            if (!hasRoomFor(need, free)) {
+                dev.offlineflow.telemetry.Telemetry.step("model", "upgrade skipped, low storage",
+                    mapOf("model" to m.name, "need_mb" to "${need / 1_000_000}", "free_mb" to "${free / 1_000_000}"))
+                continue
+            }
             runCatching { download(m) {} }
                 .onSuccess { prefs.edit().remove(KEY_UPGRADE + m.name).apply() }
                 .onFailure { dev.offlineflow.telemetry.Telemetry.problem("model upgrade download failed", it, mapOf("model" to m.name)) }
@@ -375,6 +421,9 @@ class ModelManager(context: Context) {
             before += a.bytes
             onProgress((before * 100 / total).toInt())
         }
+        // Every current file is here and verified: now (and only now) the old version can go.
+        dropSuperseded(m)
+        prefs.edit().remove(KEY_UPGRADE + m.name).apply()
     }
 
     /**
@@ -432,13 +481,27 @@ class ModelManager(context: Context) {
         /** Retired picks (untuned LFM2.5 1.2B and MiniCPM5 1B, Nov 2026), deleted on start. */
         private val RETIRED = listOf("LFM2.5-1.2B-Instruct-Q4_K_M.gguf", "MiniCPM5-1B-Q4_K_M.gguf")
         /** Old files of models still offered (old file name to model), replaced by the model's current asset. */
-        private val SUPERSEDED = mapOf(
+        // Lazy: [Model]'s constants call into this companion, so if Model is touched first, an eager map here would
+        // be built while Model's entries are still null (seen in unit tests) and silently match nothing.
+        private val SUPERSEDED by lazy { mapOf(
             "hearsay-qwen3-0.6b-cleanup-Q8_0.gguf" to Model.HEARSAY_CLEAN,
             "hearsay-qwen3-0.6b-cleanup-v3-Q8_0.gguf" to Model.HEARSAY_CLEAN_NAMES,
             "LFM3-Audio-2B-Q4_0.gguf" to Model.LFM3_AUDIO_2B,
             "hearsay-lfm3-audio-2b-cleanup-v1-Q4_0.gguf" to Model.LFM3_AUDIO_2B,
-        )
+        ) }
         private const val KEY_UPGRADE = "upgrade_"
+        /** Free space kept beyond an upgrade's own bytes, so the phone isn't left full. */
+        const val UPGRADE_MARGIN_BYTES = 300_000_000L
+
+        /** Old file names of [m]'s first asset, newest first (SUPERSEDED lists them oldest first). */
+        fun supersededNames(m: Model): List<String> = SUPERSEDED.filterValues { it == m }.keys.toList().asReversed()
+
+        /** [current] when complete, else the first existing kept older version, else [current] (not ready). */
+        fun pickUsable(asset: Asset, current: File, previous: List<File>): File =
+            if (asset.complete(current)) current else previous.firstOrNull { it.exists() } ?: current
+
+        /** Whether [free] bytes leave room to download [need] more and still keep [UPGRADE_MARGIN_BYTES] spare. */
+        fun hasRoomFor(need: Long, free: Long): Boolean = need <= 0 || free - need >= UPGRADE_MARGIN_BYTES
         /** One download per model at a time across the app (background upgrade and the download buttons). */
         private val locks = java.util.concurrent.ConcurrentHashMap<Model, Any>()
         private fun lockFor(m: Model): Any = locks.getOrPut(m) { Any() }
