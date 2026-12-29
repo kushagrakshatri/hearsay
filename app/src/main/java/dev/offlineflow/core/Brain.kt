@@ -81,7 +81,7 @@ object Brain {
         cleaner?.close(); cleaner = null; cleanerModel = null
         if (want == failedModel) return RulesCleaner
         fun load(m: ModelManager.Model) = LlmCleaner.load(
-            m, models.file(m), dictionary, models.prefixCacheDir, models.engineCacheDir, models.engineStateDir,
+            m, models.usableFile(m), dictionary, models.prefixCacheDir, models.engineCacheDir, models.engineStateDir,
             retriever = models.retrieverFor(m),
         )
         val loadStart = Timing.now()
@@ -465,7 +465,7 @@ object Brain {
         editor?.takeIf { editorModel == want }?.let { return it }
         editor?.close(); editor = null; editorModel = null
         return runCatching {
-            LlmCleaner.load(want, models.file(want), dictionary, models.prefixCacheDir, models.engineCacheDir, models.engineStateDir)
+            LlmCleaner.load(want, models.usableFile(want), dictionary, models.prefixCacheDir, models.engineCacheDir, models.engineStateDir)
         }.onFailure { Log.e(TAG, "edit model ${want.name} failed to load", it); Telemetry.problem("edit model load failed", it, mapOf("model" to want.name)) }.getOrNull()
             ?.also { editor = it; editorModel = want }
     }
