@@ -705,9 +705,9 @@ class OfflineFlowIME : InputMethodService() {
         val id = watchedId
         watchedId = null
         if (change == null) return
-        id?.let { dev.offlineflow.telemetry.Telemetry.edited(it, change) }
         scope.launch {
             val added = withContext(Dispatchers.IO) { runCatching { Learning.learn(this@OfflineFlowIME, change.typed, change.now) }.getOrDefault(emptyList()) }
+            id?.let { dev.offlineflow.telemetry.Telemetry.edited(it, change, added) }
             if (added.isNotEmpty()) say(Learning.message(added), R.drawable.ic_book)
         }
     }

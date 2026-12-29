@@ -9,6 +9,7 @@ import dev.offlineflow.cleanup.Cleaner
 import dev.offlineflow.cleanup.CleanupStatus
 import dev.offlineflow.cleanup.Dictionary
 import dev.offlineflow.cleanup.Lfm3AudioPrompt
+import dev.offlineflow.cleanup.Lfm3Vocab
 import dev.offlineflow.cleanup.LlmCleaner
 import dev.offlineflow.cleanup.RulesCleaner
 import dev.offlineflow.cleanup.SoundAlike
@@ -221,6 +222,7 @@ object Brain {
             if (streamed != null) {
                 val st = withContext(asr) { (engine as? Lfm3SpeechEngine)?.lastStreamRun }
                 t?.apply {
+                    cleanVocab = lfm3Vocab
                     speechEngine = Lfm3SpeechEngine.STREAMING_BACKEND
                     ranLlm = true
                     cleanModel = models.selected.shortName
@@ -251,6 +253,7 @@ object Brain {
             }
             val saved = Dictionary.load(ctx)
             val systemPrompt = Lfm3AudioPrompt.systemPrompt(style, saved.spellings, names)
+            t?.cleanVocab = Lfm3AudioPrompt.vocabReport(saved.spellings, names, Lfm3AudioPrompt.splitSystemPrompt(style, saved.spellings, names))
             val maxTokens = Lfm3AudioPrompt.maxTokensFor(audio.size)
             val listener = onPartial?.let { cb ->
                 val sb = StringBuilder()
@@ -326,9 +329,14 @@ object Brain {
                 }
             }
             val feed = StreamFeed(scope, asr, {
-                runCatching { namesReady.await(100, java.util.concurrent.TimeUnit.MILLISECONDS) }
+                // Wait for on-screen names before opening the stream: the dynamic tail is baked into
+                // the Level-2 prefix, so names that arrive later cannot be injected. Hops queue meanwhile.
+                runCatching {
+                    namesReady.await(Lfm3Vocab.SCREEN_NAMES_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+                }
                 val eng = engine(models) as Lfm3SpeechEngine
                 val split = Lfm3AudioPrompt.splitSystemPrompt(style, saved.spellings, screen.get())
+                lfm3Vocab = Lfm3AudioPrompt.vocabReport(saved.spellings, screen.get(), split)
                 eng.openStream(
                     staticSystem = split.staticSystem,
                     dynamicSystem = split.dynamicSystem,
@@ -361,6 +369,9 @@ object Brain {
             scope.launch(llm) { cleanAhead(ctx, soFar, style, screen.get()) { self?.finishing != true } }
         }).also { self = it }
     }
+
+    /** What the newest LFM3-Audio stream was told to spell (counts and the on-screen names), for the dictation report. */
+    @Volatile private var lfm3Vocab: Map<String, Any>? = null
 
     /** Live pieces not cleaned ahead since the last [liveSpeech], by reason (testing telemetry: counts only). */
     private val aheadSkips = LinkedHashMap<String, Int>()
@@ -402,8 +413,15 @@ object Brain {
         fun fix(t: String) = screen.apply(saved.apply(t))
         val heard = fix(raw)
         if (style == Style.VERBATIM) return Cleaned(RulesCleaner.verbatim(heard), false, null)
-        // LFM3-Audio-2B already cleaned directly from audio in transcribe(); keep dictionary exact fixes only.
-        if (isSinglePassSpeech(ctx, models)) return Cleaned(heard, true, null)
+        // LFM3-Audio-2B already cleaned from audio with the dictionary / on-screen names in its prompt.
+        // Dictionary exact fixes ran above; SoundAlike catches remaining near-misses ("mug the" → "Mugdha")
+        // that the 1-letter Dictionary.apply pass cannot.
+        if (isSinglePassSpeech(ctx, models)) {
+            val spelled = runCatching {
+                SoundAlike.fix(heard, saved.spellings + names, { Words.isCommon(ctx, it) }, max = 10)
+            }.getOrDefault(heard)
+            return Cleaned(spelled, true, null)
+        }
         var note: String? = null
         suspend fun local() = onLlm(t) {
             when (val c = cleaner(models, saved)) {
