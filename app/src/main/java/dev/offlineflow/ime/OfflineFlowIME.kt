@@ -290,7 +290,9 @@ class OfflineFlowIME : InputMethodService() {
         hasSelection = info != null && info.initialSelStart >= 0 && info.initialSelStart != info.initialSelEnd
         setMic(MicButton.State.IDLE); updateUndo()
         editorPkg = info?.packageName
-        fieldKey?.let { key -> nameCache.put(key, runCatching { namesNearCursor() }.getOrDefault(emptyList())) }
+        fieldKey?.let { key ->
+            nameCache.put(key, runCatching { namesNearCursor() }.getOrDefault(emptyList()), SystemClock.elapsedRealtime())
+        }
         style = Style.forEditor(this, info)
         styleChip.text = style.label
         when {
@@ -405,7 +407,7 @@ class OfflineFlowIME : InputMethodService() {
         // Names already in the field, for the cleanup model's live stretches (Hearsay Clean + names); the text before the
         // cursor doesn't change while the user talks, so the final pass reads the same names.
         val liveNames = kotlinx.coroutines.CompletableDeferred(runCatching { namesNearCursor() }.getOrDefault(emptyList()))
-        val liveNow = Brain.liveSpeech(this, models, scope, style, liveNames, nameCache.get(fieldKey)).also { live = it }
+        val liveNow = Brain.liveSpeech(this, models, scope, style, liveNames, nameCache.get(fieldKey, SystemClock.elapsedRealtime())).also { live = it }
         recorder = Recorder(gate, endSilenceMs = Prefs.pauseMs(this), onSpeechEnd = {
             // Mic thread → main. Only hands-free ends on a pause; holding keeps listening.
             mic.post { if (handsFree) finishDictation() }

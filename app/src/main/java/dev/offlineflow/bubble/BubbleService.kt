@@ -115,8 +115,6 @@ class BubbleService : AccessibilityService() {
     private var lastWhy: String? = null
     private var checkRetriesUsed = 0
     private val nameCache = ScreenNameCache()
-    private var prefetchKey: String? = null
-    private var nameContentChanged = false
     private val watch = CorrectionWatch()
 
     override fun onServiceConnected() {
@@ -154,13 +152,6 @@ class BubbleService : AccessibilityService() {
             type == AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED
         ) {
             captureLastEditable(src)
-        }
-
-        // A new message or a scroll can change the visible names without changing the header sample.
-        if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
-            type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-        ) {
-            nameContentChanged = true
         }
 
         // Coalesce bursts of focus / window events into one check.
@@ -260,7 +251,6 @@ class BubbleService : AccessibilityService() {
         val preconditionsMet = bubbleOn && !hearsayIme && micAllowed && speechReady
         if (target == null || ime == null || !preconditionsMet) {
             nameCache.clear()
-            prefetchKey = null
             hide()
             if (preconditionsMet) {
                 val retryDelay = TargetFinder.nextRetryDelayMs(
@@ -332,23 +322,14 @@ class BubbleService : AccessibilityService() {
     private fun prefetchScreenNames(node: AccessibilityNodeInfo) {
         if (!Prefs.screenContext(this)) {
             nameCache.clear()
-            prefetchKey = null
             return
         }
         val key = screenKey(node)
-        val refresh = ScreenNameCache.shouldPrefetch(
-            cachedKey = prefetchKey,
-            currentKey = key,
-            cachedNamesEmpty = nameCache.get(key).isEmpty(),
-            contentChanged = nameContentChanged,
-        )
-        if (!refresh) return
-        if (key != prefetchKey) nameCache.clear()
-        nameContentChanged = false
-        prefetchKey = key
+        val now = SystemClock.elapsedRealtime()
+        if (!nameCache.tryBeginPrefetch(key, now)) return
         scope.launch(Dispatchers.Default) {
             val names = runCatching { screenNames(node) }.getOrDefault(emptyList())
-            if (prefetchKey == key) nameCache.put(key, names)
+            nameCache.finishPrefetch(key, names, SystemClock.elapsedRealtime())
         }
     }
 
@@ -652,10 +633,12 @@ class BubbleService : AccessibilityService() {
         // Names on screen for the cleanup model's live stretches (Hearsay Clean + names), read off the main thread.
         val targetNode = target()
         val key = targetNode?.let { screenKey(it) }
-        val cached = nameCache.get(key)
+        val cached = nameCache.get(key, SystemClock.elapsedRealtime())
         val liveNames = targetNode?.let { n ->
             scope.async(Dispatchers.Default) {
-                runCatching { screenNames(n) }.getOrDefault(emptyList()).also { if (key != null) nameCache.put(key, it) }
+                runCatching { screenNames(n) }.getOrDefault(emptyList()).also {
+                    if (key != null) nameCache.put(key, it, SystemClock.elapsedRealtime())
+                }
             }
         }
         val liveNow = Brain.liveSpeech(this, models, scope, liveStyle, liveNames, cached).also { live = it }
