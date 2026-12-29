@@ -9,6 +9,7 @@ import dev.offlineflow.cleanup.Cleaner
 import dev.offlineflow.cleanup.CleanupStatus
 import dev.offlineflow.cleanup.Dictionary
 import dev.offlineflow.cleanup.Lfm3AudioPrompt
+import dev.offlineflow.cleanup.Lfm3Vocab
 import dev.offlineflow.cleanup.LlmCleaner
 import dev.offlineflow.cleanup.RulesCleaner
 import dev.offlineflow.cleanup.SoundAlike
@@ -326,7 +327,11 @@ object Brain {
                 }
             }
             val feed = StreamFeed(scope, asr, {
-                runCatching { namesReady.await(100, java.util.concurrent.TimeUnit.MILLISECONDS) }
+                // Wait for on-screen names before opening the stream: the dynamic tail is baked into
+                // the Level-2 prefix, so names that arrive later cannot be injected. Hops queue meanwhile.
+                runCatching {
+                    namesReady.await(Lfm3Vocab.SCREEN_NAMES_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+                }
                 val eng = engine(models) as Lfm3SpeechEngine
                 val split = Lfm3AudioPrompt.splitSystemPrompt(style, saved.spellings, screen.get())
                 eng.openStream(
@@ -402,8 +407,15 @@ object Brain {
         fun fix(t: String) = screen.apply(saved.apply(t))
         val heard = fix(raw)
         if (style == Style.VERBATIM) return Cleaned(RulesCleaner.verbatim(heard), false, null)
-        // LFM3-Audio-2B already cleaned directly from audio in transcribe(); keep dictionary exact fixes only.
-        if (isSinglePassSpeech(ctx, models)) return Cleaned(heard, true, null)
+        // LFM3-Audio-2B already cleaned from audio with the dictionary / on-screen names in its prompt.
+        // Dictionary exact fixes ran above; SoundAlike catches remaining near-misses ("mug the" → "Mugdha")
+        // that the 1-letter Dictionary.apply pass cannot.
+        if (isSinglePassSpeech(ctx, models)) {
+            val spelled = runCatching {
+                SoundAlike.fix(heard, saved.spellings + names, { Words.isCommon(ctx, it) }, max = 10)
+            }.getOrDefault(heard)
+            return Cleaned(spelled, true, null)
+        }
         var note: String? = null
         suspend fun local() = onLlm(t) {
             when (val c = cleaner(models, saved)) {

@@ -61,4 +61,13 @@ class SoundAlikeTest {
     @Test fun fixLeavesSingleEverydayWords() {
         assertEquals("I will send it", SoundAlike.fix("I will send it", listOf("Will"), { it.lowercase() in everyday }))
     }
+
+    @Test fun fixDoesNotOverwriteAnExactCandidateWithANearName() {
+        val names = listOf("Claude", "Claudia")
+        val common = { w: String -> w.lowercase() in everyday }
+        assertEquals("Ask Claude to send it", SoundAlike.fix("Ask Claude to send it", names, common, max = 10))
+        assertEquals("Ask Claudia to send it", SoundAlike.fix("Ask Claudia to send it", names, common, max = 10))
+        assertEquals("hey Mugdha are you coming tonight",
+            SoundAlike.fix("hey mug the are you coming tonight", listOf("Mugdha"), common, max = 10))
+    }
 }

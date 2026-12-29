@@ -69,7 +69,13 @@ object SoundAlike {
                     if (score == Int.MAX_VALUE) continue
                     val everyday = found.subList(i, i + span).all { isCommon(it.value) }
                     if (everyday && (score > 0 || span == 1)) continue
-                    if (best == null || score < best.score) best = Hit(found[i].range.first, found[i + span - 1].range.last + 1, name, score)
+                    val from = found[i].range.first
+                    val to = found[i + span - 1].range.last + 1
+                    // A span that already contains one of the supplied spellings stays put: "Claude"
+                    // must not become on-screen "Claudia" (including a wider "Claude to" match).
+                    val spanText = text.substring(from, to)
+                    if (candidates.any { spelledExactly(spanText, it.trim()) }) continue
+                    if (best == null || score < best.score) best = Hit(from, to, name, score)
                 }
             }
             best?.let { hits += it }
