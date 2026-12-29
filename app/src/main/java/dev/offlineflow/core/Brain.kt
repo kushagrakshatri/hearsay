@@ -222,6 +222,7 @@ object Brain {
             if (streamed != null) {
                 val st = withContext(asr) { (engine as? Lfm3SpeechEngine)?.lastStreamRun }
                 t?.apply {
+                    cleanVocab = lfm3Vocab
                     speechEngine = Lfm3SpeechEngine.STREAMING_BACKEND
                     ranLlm = true
                     cleanModel = models.selected.shortName
@@ -252,6 +253,7 @@ object Brain {
             }
             val saved = Dictionary.load(ctx)
             val systemPrompt = Lfm3AudioPrompt.systemPrompt(style, saved.spellings, names)
+            t?.cleanVocab = Lfm3AudioPrompt.vocabReport(saved.spellings, names, Lfm3AudioPrompt.splitSystemPrompt(style, saved.spellings, names))
             val maxTokens = Lfm3AudioPrompt.maxTokensFor(audio.size)
             val listener = onPartial?.let { cb ->
                 val sb = StringBuilder()
@@ -334,6 +336,7 @@ object Brain {
                 }
                 val eng = engine(models) as Lfm3SpeechEngine
                 val split = Lfm3AudioPrompt.splitSystemPrompt(style, saved.spellings, screen.get())
+                lfm3Vocab = Lfm3AudioPrompt.vocabReport(saved.spellings, screen.get(), split)
                 eng.openStream(
                     staticSystem = split.staticSystem,
                     dynamicSystem = split.dynamicSystem,
@@ -366,6 +369,9 @@ object Brain {
             scope.launch(llm) { cleanAhead(ctx, soFar, style, screen.get()) { self?.finishing != true } }
         }).also { self = it }
     }
+
+    /** What the newest LFM3-Audio stream was told to spell (counts and the on-screen names), for the dictation report. */
+    @Volatile private var lfm3Vocab: Map<String, Any>? = null
 
     /** Live pieces not cleaned ahead since the last [liveSpeech], by reason (testing telemetry: counts only). */
     private val aheadSkips = LinkedHashMap<String, Int>()

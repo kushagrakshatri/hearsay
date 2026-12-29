@@ -33,6 +33,21 @@ object Learner {
     }
 
     private fun judge(old: List<String>, new: List<String>, isCommon: (String) -> Boolean): Learned? {
+        judgeSpan(old, new, isCommon)?.let { return it }
+        // "my heart" -> "Hark": the fix replaced a filler word too. Try the heard words without
+        // leading/trailing everyday words, keeping at least one, and learn from the part that sounds alike.
+        if (old.size in 2..3 && new.size == 1 && !isCommon(new[0])) {
+            for (from in old.indices) for (to in old.size downTo from + 1) {
+                if (to - from == old.size) continue
+                val dropped = old.subList(0, from) + old.subList(to, old.size)
+                if (!dropped.all { isCommon(it) }) continue
+                judgeSpan(old.subList(from, to), new, isCommon)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun judgeSpan(old: List<String>, new: List<String>, isCommon: (String) -> Boolean): Learned? {
         if (old.size > 3 || new.size > 2) return null
         val heard = old.joinToString(" ")
         val written = new.joinToString(" ")
@@ -51,7 +66,8 @@ object Learner {
         if (w.startsWith(h) && w.length - h.length > 3) return null // still typing / added a word
         val limit = maxOf(2, (w.length * 0.4).toInt())
         if (editDistance(h, w) > limit) return null
-        if (h.first() != w.first() && !soundsAlike(h.first(), w.first())) return null
+        if (h.first() != w.first() && !soundsAlike(h.first(), w.first()) && !droppedSilentStart(h, w) &&
+            !sameSoundAfterStart(h, w)) return null
         return Learned(heard, written)
     }
 
@@ -104,6 +120,16 @@ object Learner {
         flush()
         return out
     }
+
+    /** Same sound key past the first letter, with enough of it to mean something ("Kwan" / "Quan"). */
+    private fun sameSoundAfterStart(h: String, w: String): Boolean {
+        val a = SoundAlike.key(h).drop(1); val b = SoundAlike.key(w).drop(1)
+        return a.length >= 2 && a == b
+    }
+
+    /** Speech often loses a soft first sound: "Ark" for "Hark", "Arish" for "Harish". */
+    private fun droppedSilentStart(h: String, w: String): Boolean =
+        w.length >= 3 && w.first() in "hw" && w.drop(1).let { it == h || (it.length >= 4 && editDistance(it, h) <= 1) }
 
     private fun soundsAlike(x: Char, y: Char): Boolean {
         val groups = listOf("ckq", "sz", "fv", "bp", "dt", "gj", "aeiouy", "mn", "wv")

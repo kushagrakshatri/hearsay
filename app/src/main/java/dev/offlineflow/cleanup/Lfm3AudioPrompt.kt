@@ -98,6 +98,24 @@ object Lfm3AudioPrompt {
             Lfm3Vocab.fullCacheKey(split.staticSystem, split.dynamicSystem)
     }
 
+    /**
+     * Testing telemetry ("names_vocab"): how many saved dictionary terms and on-screen names reached
+     * the model for one dictation, and the on-screen names themselves, so a misheard name can be
+     * traced to "not in the prompt" vs "in the prompt but ignored".
+     */
+    fun vocabReport(dictionary: List<String>, screenNames: List<String>, split: SplitPrompt): Map<String, Any> {
+        val dictTerms = Lfm3Vocab.dictionaryTerms(dictionary)
+        val shown = split.dynamicSystem.removePrefix("\nOn-screen names: ").removeSuffix(".")
+            .split(", ").filter { it.isNotBlank() }
+        return linkedMapOf(
+            "dictionary_terms" to dictionary.size,
+            "dictionary_in_prompt" to dictTerms.size,
+            "screen_names_seen" to screenNames.size,
+            "screen_names_in_prompt" to shown.size,
+            "screen_names" to shown.joinToString(", ").take(300),
+        )
+    }
+
     /** Lightweight cleanup for live-streamed partial text (strip leading whitespace / wrapping quote). */
     fun cleanPartial(raw: String): String {
         var t = raw.trimStart()
