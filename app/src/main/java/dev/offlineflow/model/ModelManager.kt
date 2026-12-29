@@ -23,15 +23,18 @@ class ModelManager(context: Context) {
         // file is KEPT and keeps the model working (see [usableFile]) until the new version has downloaded and passed
         // its size + SHA-256 check; only then is it deleted (see [dropSuperseded]). The new version is fetched in the
         // background (see [downloadUpgrades]). Deleting it first left a phone with no model when the ~1 GB upgrade
-        // was interrupted (Dec 2026).
+        // was interrupted (Dec 2026). Size alone is not enough: a same-size corrupt replacement must not evict the
+        // working file. Startup only trusts a stored verification marker (no ~1 GB hash on this path).
         for ((n, m) in SUPERSEDED) {
             val rel = if (m.subdir.isEmpty()) n else "${m.subdir}/$n"
             val old = File(this, rel)
             File(old.path + ".part").delete()
             if (!old.exists()) continue
             val current = m.assets.first()
-            if (current.complete(File(old.parentFile, current.name))) {
-                old.delete() // the new version is already here and verified
+            val currentFile = File(old.parentFile, current.name)
+            if (markerValid(current, currentFile)) {
+                old.delete() // the new version is already here and SHA-256 verified
+                forgetVerified(old)
             } else {
                 prefs.edit().putBoolean(KEY_UPGRADE + m.name, true).apply()
             }
@@ -58,7 +61,12 @@ class ModelManager(context: Context) {
 
     /** [patchedBytes]: size of the same file after an on-phone patch (see [EncoderPatch]), also accepted as ready. */
     data class Asset(val name: String, val url: String, val bytes: Long, val sha256: String, val patchedBytes: Long = -1) {
+        /** Cheap presence check: the file exists at the original or patched size. Does not hash. */
         fun complete(f: File) = f.exists() && (f.length() == bytes || f.length() == patchedBytes)
+
+        /** SHA-256 this file must match: the patched digest after an on-phone patch, otherwise [sha256]. */
+        fun expectedSha256(f: File): String =
+            if (patchedBytes >= 0L && f.length() == patchedBytes) EncoderPatch.PATCHED_SHA else sha256
     }
 
     enum class Model(val label: String, val kind: Kind, val engine: Engine, val subdir: String, val assets: List<Asset>) {
@@ -348,19 +356,20 @@ class ModelManager(context: Context) {
     fun previousFiles(m: Model): List<File> = supersededNames(m).map { File(dir(m), it) }.filter { it.exists() }
 
     /**
-     * The file to load for [asset]: its current version when complete, else (first asset only) the newest kept older
-     * version, so the model keeps working while its upgrade downloads. Callers check [isReady] first.
+     * The file to load for [asset]: its current version when SHA-256 verified, else (first asset only) the newest kept
+     * older version, so the model keeps working while its upgrade downloads. Callers check [isReady] first.
+     * Hashing happens only when the stored marker is missing or stale (see [verified]).
      */
     fun usableFile(m: Model, asset: Asset = m.assets.first()): File =
         pickUsable(asset, file(m, asset), if (asset == m.assets.first()) previousFiles(m) else emptyList())
 
-    /** True when every file is on the phone: the current version, or for the first asset a kept older one. */
+    /** True when every file is on the phone: the current version, or for the first asset a kept older one. Size only. */
     fun isReady(m: Model) = m.assets.all { a ->
         a.complete(file(m, a)) || (a == m.assets.first() && previousFiles(m).isNotEmpty())
     }
 
-    /** True while [m] runs on a kept older version because its upgrade hasn't finished. */
-    fun onPreviousVersion(m: Model) = !m.assets.first().complete(file(m)) && previousFiles(m).isNotEmpty()
+    /** True while [m] runs on a kept older version because its upgrade hasn't finished or isn't verified yet. */
+    fun onPreviousVersion(m: Model) = previousFiles(m).isNotEmpty() && !markerValid(m.assets.first(), file(m))
 
     /** Bytes this model takes on disk, including partial downloads and a kept older version. */
     fun bytesOnDisk(m: Model): Long = m.assets.sumOf { a ->
@@ -370,18 +379,22 @@ class ModelManager(context: Context) {
     /** Deletes this model's files (partial downloads and kept older versions too) to free space. */
     fun delete(m: Model) {
         for (a in m.assets) {
-            file(m, a).delete(); File(file(m, a).path + ".part").delete()
-            File(file(m, a).path + EncoderPatch.TMP_SUFFIX).delete(); File(file(m, a).path + EncoderPatch.FAILED_SUFFIX).delete()
+            val dest = file(m, a)
+            dest.delete(); File(dest.path + ".part").delete(); forgetVerified(dest)
+            File(dest.path + EncoderPatch.TMP_SUFFIX).delete(); File(dest.path + EncoderPatch.FAILED_SUFFIX).delete()
         }
-        previousFiles(m).forEach { it.delete() }
+        previousFiles(m).forEach { it.delete(); forgetVerified(it) }
         prefs.edit().remove(KEY_UPGRADE + m.name).apply()
     }
 
-    /** Deletes [m]'s kept older versions; only call once its current files are all complete and verified. */
+    /** Deletes [m]'s kept older versions; only call once its current files are all SHA-256 verified. */
     private fun dropSuperseded(m: Model) {
-        if (!m.assets.all { it.complete(file(m, it)) }) return
+        if (!m.assets.all { verified(it, file(m, it)) }) return
         for (f in previousFiles(m)) {
-            if (f.delete()) dev.offlineflow.telemetry.Telemetry.step("model", "old version removed", mapOf("model" to m.name, "file" to f.name))
+            if (f.delete()) {
+                forgetVerified(f)
+                dev.offlineflow.telemetry.Telemetry.step("model", "old version removed", mapOf("model" to m.name, "file" to f.name))
+            }
         }
     }
 
@@ -415,13 +428,15 @@ class ModelManager(context: Context) {
         var before = 0L
         for (a in m.assets) {
             val dest = file(m, a)
-            if (!a.complete(dest)) {
+            if (!verified(a, dest)) {
+                // Same-size corrupt leftovers must not skip the download: drop them and fetch again.
+                if (dest.exists()) { dest.delete(); forgetVerified(dest) }
                 withRetry(a) { fetch(a, dest) { got -> onProgress(((before + got) * 100 / total).toInt()) } }
             }
             before += a.bytes
             onProgress((before * 100 / total).toInt())
         }
-        // Every current file is here and verified: now (and only now) the old version can go.
+        // Every current file is here and SHA-256 verified: now (and only now) the old version can go.
         dropSuperseded(m)
         prefs.edit().remove(KEY_UPGRADE + m.name).apply()
     }
@@ -475,6 +490,7 @@ class ModelManager(context: Context) {
             error("${a.name} failed verification, please download again")
         }
         check(part.renameTo(dest)) { "Could not save ${a.name}" }
+        rememberVerified(a, dest)
     }
 
     companion object {
@@ -496,9 +512,64 @@ class ModelManager(context: Context) {
         /** Old file names of [m]'s first asset, newest first (SUPERSEDED lists them oldest first). */
         fun supersededNames(m: Model): List<String> = SUPERSEDED.filterValues { it == m }.keys.toList().asReversed()
 
-        /** [current] when complete, else the first existing kept older version, else [current] (not ready). */
+        /** Sidecar written after a successful SHA-256 check. Invalidated when the file's size or mtime changes. */
+        const val VERIFY_SUFFIX = ".sha256"
+
+        fun verifyMarkerFile(f: File) = File(f.path + VERIFY_SUFFIX)
+
+        /**
+         * True when [f] is size-complete and a stored marker matches its size, mtime and expected hash.
+         * Does not hash. Used on startup and other hot paths.
+         */
+        fun markerValid(asset: Asset, f: File): Boolean {
+            if (!asset.complete(f)) return false
+            val marker = verifyMarkerFile(f)
+            if (!marker.isFile) return false
+            val fields = marker.readLines().mapNotNull { line ->
+                val i = line.indexOf('=')
+                if (i <= 0) null else line.substring(0, i) to line.substring(i + 1)
+            }.toMap()
+            return fields["sha256"] == asset.expectedSha256(f) &&
+                fields["bytes"] == f.length().toString() &&
+                fields["mtime"] == f.lastModified().toString()
+        }
+
+        /** Record that [f] passed SHA-256 against [asset]'s expected hash. */
+        fun rememberVerified(asset: Asset, f: File) {
+            verifyMarkerFile(f).writeText(
+                "sha256=${asset.expectedSha256(f)}\nbytes=${f.length()}\nmtime=${f.lastModified()}\n",
+            )
+        }
+
+        fun forgetVerified(f: File) {
+            verifyMarkerFile(f).delete()
+        }
+
+        /**
+         * True when [f] is the pinned asset. A valid marker skips hashing. A missing or stale marker hashes once
+         * (existing installs have no marker yet) and stores the result. A mismatch forgets the marker and returns false.
+         */
+        fun verified(asset: Asset, f: File, hasher: (File) -> String = { sha256(it) }): Boolean {
+            if (!asset.complete(f)) {
+                forgetVerified(f)
+                return false
+            }
+            if (markerValid(asset, f)) return true
+            val got = hasher(f)
+            if (got != asset.expectedSha256(f)) {
+                forgetVerified(f)
+                return false
+            }
+            rememberVerified(asset, f)
+            return true
+        }
+
+        /**
+         * [current] when SHA-256 verified, else the first existing kept older version, else [current] (not ready).
+         * A same-size file that fails the hash is not trusted over a kept older version.
+         */
         fun pickUsable(asset: Asset, current: File, previous: List<File>): File =
-            if (asset.complete(current)) current else previous.firstOrNull { it.exists() } ?: current
+            if (verified(asset, current)) current else previous.firstOrNull { it.exists() } ?: current
 
         /** Whether [free] bytes leave room to download [need] more and still keep [UPGRADE_MARGIN_BYTES] spare. */
         fun hasRoomFor(need: Long, free: Long): Boolean = need <= 0 || free - need >= UPGRADE_MARGIN_BYTES
