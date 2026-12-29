@@ -105,7 +105,7 @@ object Telemetry {
                 "learned_words" to learned.size.toString()), emptyMap(),
             mapOf("typed" to c.typed.take(DictationReport.TEXT_MAX), "text_now" to c.now.take(DictationReport.TEXT_MAX),
                 "edit_distance" to "${c.distance}", "similarity" to "%.3f".format(java.util.Locale.US, c.similarity),
-                "learned" to learned.joinToString(", ").ifEmpty { "none" }),
+                "learned_words" to learned.size.toString()),
             listOf("dictation", "edited"))
     }
 

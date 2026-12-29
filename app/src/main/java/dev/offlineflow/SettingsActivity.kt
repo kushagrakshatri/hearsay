@@ -221,6 +221,10 @@ class SettingsActivity : AppCompatActivity() {
             addView(switch("Spell names on screen", Prefs.screenContext(context)) { Prefs.setScreenContext(context, it) })
             addView(ui.hint("When you stop talking, Hearsay looks at the names shown in the app (a chat, an email thread) " +
                 "so it spells them the same way. It happens on this phone and nothing is saved."))
+            addView(switch("Fuzzy name respelling after LFM3 (experimental)", Prefs.lfm3SoundAlike(context)) {
+                Prefs.setLfm3SoundAlike(context, it)
+            })
+            addView(ui.hint("Off by default. When on, leftover near-misses of dictionary or on-screen names may be rewritten after LFM3. Exact dictionary spellings are left alone."))
         }
         val recSheet = ui.column().apply {
             addView(switch("Keep recordings", Prefs.keepRecordings(context)) {

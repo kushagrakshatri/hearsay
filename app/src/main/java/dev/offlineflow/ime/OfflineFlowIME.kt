@@ -39,6 +39,7 @@ import dev.offlineflow.cleanup.Cleaner
 import dev.offlineflow.cleanup.Commands
 import dev.offlineflow.cleanup.Continuity
 import dev.offlineflow.cleanup.CorrectionWatch
+import dev.offlineflow.cleanup.ScreenNameCache
 import dev.offlineflow.cleanup.ScreenNames
 import dev.offlineflow.cleanup.Words
 import dev.offlineflow.core.Learning
@@ -77,6 +78,7 @@ class OfflineFlowIME : InputMethodService() {
     private lateinit var styleChip: TextView
     private var style = Style.POLISHED
     private var editorPkg: String? = null
+    private val nameCache = ScreenNameCache()
     private var lastRaw: String? = null
     /** Why the last cloud call fell back to on-device, shown once in the status line. */
     private var cloudNote: String? = null
@@ -288,6 +290,9 @@ class OfflineFlowIME : InputMethodService() {
         hasSelection = info != null && info.initialSelStart >= 0 && info.initialSelStart != info.initialSelEnd
         setMic(MicButton.State.IDLE); updateUndo()
         editorPkg = info?.packageName
+        fieldKey?.let { key ->
+            nameCache.put(key, runCatching { namesNearCursor() }.getOrDefault(emptyList()), SystemClock.elapsedRealtime())
+        }
         style = Style.forEditor(this, info)
         styleChip.text = style.label
         when {
@@ -306,6 +311,7 @@ class OfflineFlowIME : InputMethodService() {
         super.onFinishInputView(finishingInput)
         recorder?.stop(); recorder = null
         live?.cancel(); live = null
+        nameCache.clear()
         handsFree = false
         setMic(MicButton.State.IDLE)
         if (::wave.isInitialized) { wave.visibility = View.INVISIBLE; wave.clear(); status.visibility = View.VISIBLE }
@@ -401,7 +407,7 @@ class OfflineFlowIME : InputMethodService() {
         // Names already in the field, for the cleanup model's live stretches (Hearsay Clean + names); the text before the
         // cursor doesn't change while the user talks, so the final pass reads the same names.
         val liveNames = kotlinx.coroutines.CompletableDeferred(runCatching { namesNearCursor() }.getOrDefault(emptyList()))
-        val liveNow = Brain.liveSpeech(this, models, scope, style, liveNames).also { live = it }
+        val liveNow = Brain.liveSpeech(this, models, scope, style, liveNames, nameCache.get(fieldKey, SystemClock.elapsedRealtime())).also { live = it }
         recorder = Recorder(gate, endSilenceMs = Prefs.pauseMs(this), onSpeechEnd = {
             // Mic thread → main. Only hands-free ends on a pause; holding keeps listening.
             mic.post { if (handsFree) finishDictation() }

@@ -105,11 +105,16 @@ class Lfm3AudioPromptTest {
         val dict = (1..35).map { "Dict$it" }
         val screen = (1..20).map { "Screen$it" }
         val split = Lfm3AudioPrompt.splitSystemPrompt(Style.POLISHED, dict, screen)
-        assertEquals("\nOn-screen names: Screen1, Screen2, Screen3, Screen4, Screen5.", split.dynamicSystem)
+        val dictTerms = Lfm3Vocab.dictionaryTerms(dict)
+        assertEquals(Lfm3AudioPrompt.MAX_DICTIONARY, dictTerms.size)
+        val remaining = (Lfm3AudioPrompt.MAX_VOCAB - dictTerms.size).coerceAtMost(Lfm3AudioPrompt.MAX_SCREEN_NAMES)
+        val extra = Lfm3Vocab.screenNames(screen, dictTerms, remaining)
+        assertEquals("\nOn-screen names: ${extra.joinToString(", ")}.", split.dynamicSystem)
+        assertTrue(extra.isNotEmpty())
 
         val fullDict = (1..45).map { "Dict$it" }
         val splitFull = Lfm3AudioPrompt.splitSystemPrompt(Style.POLISHED, fullDict, screen)
-        assertEquals("", splitFull.dynamicSystem)
+        assertTrue("a full dictionary must still leave room for on-screen names", splitFull.dynamicSystem.isNotEmpty())
     }
 
     @Test fun splitSystemPromptCapsExtraScreenNamesAtMaxScreenNames() {
@@ -151,14 +156,10 @@ class Lfm3AudioPromptTest {
         for (name in listOf("BotArk", "Hark", "AGY", "Mugdha", "BART")) {
             assertTrue(split.staticSystem.contains(name))
         }
-        // Dictionary filled the 40-term cap, so extra screen names stay out of the static prefix.
-        assertEquals("", split.dynamicSystem)
-        val withRoom = Lfm3AudioPrompt.splitSystemPrompt(
-            Style.POLISHED,
-            (1..20).map { "jargon$it" } + listOf("BotArk", "Hark"),
-            listOf("Priya"),
-        )
-        assertEquals("\nOn-screen names: Priya.", withRoom.dynamicSystem)
+        // Dictionary is capped below MAX_VOCAB so on-screen names still reach the dynamic tail.
+        assertEquals("\nOn-screen names: Priya.", split.dynamicSystem)
+        assertTrue(split.staticSystem.contains("spell them exactly like this if spoken:"))
+        assertFalse(split.staticSystem.contains("Priya"))
         assertTrue(split.staticSystem.contains("spell them exactly like this if spoken:"))
         assertTrue(split.staticSystem.contains("filler"))
         assertTrue(split.staticSystem.contains("never answer"))
@@ -172,19 +173,22 @@ class Lfm3AudioPromptTest {
         assertEquals("He said \"hi", Lfm3AudioPrompt.cleanPartial(" He said \"hi"))
     }
 
-    @Test fun vocabReportCountsWhatReachedThePrompt() {
+    @Test fun vocabReportCountsWhatReachedThePromptWithoutNamingScreenNames() {
         val dict = listOf("BotArk", "AGY")
         val screen = listOf("Hark", "botark", "Mugdha")
-        val r = Lfm3AudioPrompt.vocabReport(dict, screen, Lfm3AudioPrompt.splitSystemPrompt(Style.CASUAL, dict, screen))
+        val split = Lfm3AudioPrompt.splitSystemPrompt(Style.CASUAL, dict, screen)
+        val r = Lfm3AudioPrompt.vocabReport(dict, screen, split, screenNamesLate = true)
         assertEquals(2, r["dictionary_in_prompt"])
         assertEquals(3, r["screen_names_seen"])
         assertEquals(2, r["screen_names_in_prompt"])
-        assertEquals("Hark, Mugdha", r["screen_names"])
+        assertEquals(true, r["screen_names_late"])
+        assertFalse(r.containsKey("screen_names"))
+        assertFalse(r.values.any { it is String && (it.contains("Hark") || it.contains("Mugdha")) })
     }
 
     @Test fun vocabReportEmpty() {
         val r = Lfm3AudioPrompt.vocabReport(emptyList(), emptyList(), Lfm3AudioPrompt.splitSystemPrompt(Style.CASUAL))
         assertEquals(0, r["screen_names_in_prompt"])
-        assertEquals("", r["screen_names"])
+        assertFalse(r.containsKey("screen_names"))
     }
 }

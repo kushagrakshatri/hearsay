@@ -41,6 +41,7 @@ import dev.offlineflow.audio.SpeechGate
 import dev.offlineflow.cleanup.Commands
 import dev.offlineflow.cleanup.Continuity
 import dev.offlineflow.cleanup.CorrectionWatch
+import dev.offlineflow.cleanup.ScreenNameCache
 import dev.offlineflow.cleanup.ScreenNames
 import dev.offlineflow.cleanup.Words
 import dev.offlineflow.cleanup.LlmCleaner
@@ -113,6 +114,7 @@ class BubbleService : AccessibilityService() {
     private var snap: android.animation.ValueAnimator? = null
     private var lastWhy: String? = null
     private var checkRetriesUsed = 0
+    private val nameCache = ScreenNameCache()
     private val watch = CorrectionWatch()
 
     override fun onServiceConnected() {
@@ -248,6 +250,7 @@ class BubbleService : AccessibilityService() {
         if (why != null) note(why)
         val preconditionsMet = bubbleOn && !hearsayIme && micAllowed && speechReady
         if (target == null || ime == null || !preconditionsMet) {
+            nameCache.clear()
             hide()
             if (preconditionsMet) {
                 val retryDelay = TargetFinder.nextRetryDelayMs(
@@ -273,6 +276,61 @@ class BubbleService : AccessibilityService() {
         imeTop = TargetFinder.computeImeTop(ime.bounds, imeRoot, resources.displayMetrics.heightPixels)
         show()
         warm(target)
+        prefetchScreenNames(target)
+    }
+
+    /**
+     * Identity of the screen currently on display. Package and window id stay the same when the
+     * user opens another chat in that window, so the title and a short header sample are included.
+     */
+    private fun screenKey(node: AccessibilityNodeInfo): String {
+        val window = runCatching { node.window }.getOrNull()
+        val root = runCatching { window?.root }.getOrNull()
+        return ScreenNameCache.screenKey(
+            packageName = node.packageName?.toString(),
+            windowId = node.windowId,
+            windowTitle = window?.title?.toString(),
+            paneTitle = root?.paneTitle?.toString(),
+            header = headerSample(root),
+        )
+    }
+
+    /** First few short, non-editable labels near the top of the window. Cheap, and skips the composer. */
+    private fun headerSample(root: AccessibilityNodeInfo?): String {
+        if (root == null) return ""
+        val bits = ArrayList<String>(6)
+        fun walk(n: AccessibilityNodeInfo, depth: Int) {
+            if (bits.size >= 6 || depth > 4) return
+            if (!n.isEditable && n.isVisibleToUser) {
+                val text = n.text?.toString()?.trim().orEmpty()
+                val label = when {
+                    text.length in 2..48 -> text
+                    else -> n.contentDescription?.toString()?.trim().orEmpty().takeIf { it.length in 2..48 }.orEmpty()
+                }
+                if (label.isNotEmpty()) bits += label
+            }
+            for (i in 0 until minOf(n.childCount, 12)) {
+                if (bits.size >= 6) return
+                n.getChild(i)?.let { walk(it, depth + 1) }
+            }
+        }
+        walk(root, 0)
+        return bits.joinToString("|")
+    }
+
+    /** Pre-read names when a field is focused so mic press can use last-known names for this screen. */
+    private fun prefetchScreenNames(node: AccessibilityNodeInfo) {
+        if (!Prefs.screenContext(this)) {
+            nameCache.clear()
+            return
+        }
+        val key = screenKey(node)
+        val now = SystemClock.elapsedRealtime()
+        if (!nameCache.tryBeginPrefetch(key, now)) return
+        scope.launch(Dispatchers.Default) {
+            val names = runCatching { screenNames(node) }.getOrDefault(emptyList())
+            nameCache.finishPrefetch(key, names, SystemClock.elapsedRealtime())
+        }
     }
 
     private data class ImeWindowInfo(
@@ -573,8 +631,17 @@ class BubbleService : AccessibilityService() {
         spareGate = null; prepGate()
         val liveStyle = target()?.let { Style.forApp(this, it.packageName?.toString(), it.inputType) } ?: Style.POLISHED
         // Names on screen for the cleanup model's live stretches (Hearsay Clean + names), read off the main thread.
-        val liveNames = target()?.let { n -> scope.async(Dispatchers.Default) { runCatching { screenNames(n) }.getOrDefault(emptyList()) } }
-        val liveNow = Brain.liveSpeech(this, models, scope, liveStyle, liveNames).also { live = it }
+        val targetNode = target()
+        val key = targetNode?.let { screenKey(it) }
+        val cached = nameCache.get(key, SystemClock.elapsedRealtime())
+        val liveNames = targetNode?.let { n ->
+            scope.async(Dispatchers.Default) {
+                runCatching { screenNames(n) }.getOrDefault(emptyList()).also {
+                    if (key != null) nameCache.put(key, it, SystemClock.elapsedRealtime())
+                }
+            }
+        }
+        val liveNow = Brain.liveSpeech(this, models, scope, liveStyle, liveNames, cached).also { live = it }
         recorder = Recorder(gate, endSilenceMs = Prefs.pauseMs(this), onSpeechEnd = {
             mic.post { if (handsFree) finish() }
         }, onLevel = { level -> mic.post { mic.push(level) } },

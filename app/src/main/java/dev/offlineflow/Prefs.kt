@@ -67,6 +67,13 @@ object Prefs {
     fun screenContext(c: Context): Boolean = p(c).getBoolean("screen_context", true)
     fun setScreenContext(c: Context, on: Boolean) = p(c).edit().putBoolean("screen_context", on).apply()
 
+    /**
+     * Single-pass LFM3: fuzzy SoundAlike respelling after decode. Off by default until measured;
+     * dictionary exact/case fixes still run.
+     */
+    fun lfm3SoundAlike(c: Context): Boolean = p(c).getBoolean("lfm3_soundalike", false)
+    fun setLfm3SoundAlike(c: Context, on: Boolean) = p(c).edit().putBoolean("lfm3_soundalike", on).apply()
+
     /** llama.cpp cleanup: draft tokens from the transcript and verify them in one pass (same text, faster). */
     fun fastDecoding(c: Context): Boolean = p(c).getBoolean("fast_decoding", true)
     fun setFastDecoding(c: Context, on: Boolean) = p(c).edit().putBoolean("fast_decoding", on).apply().also { applySpeculation(c) }

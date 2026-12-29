@@ -253,7 +253,9 @@ object Brain {
             }
             val saved = Dictionary.load(ctx)
             val systemPrompt = Lfm3AudioPrompt.systemPrompt(style, saved.spellings, names)
-            t?.cleanVocab = Lfm3AudioPrompt.vocabReport(saved.spellings, names, Lfm3AudioPrompt.splitSystemPrompt(style, saved.spellings, names))
+            t?.cleanVocab = Lfm3AudioPrompt.vocabReport(
+                saved.spellings, names, Lfm3AudioPrompt.splitSystemPrompt(style, saved.spellings, names),
+            )
             val maxTokens = Lfm3AudioPrompt.maxTokensFor(audio.size)
             val listener = onPartial?.let { cb ->
                 val sb = StringBuilder()
@@ -312,6 +314,7 @@ object Brain {
     fun liveSpeech(
         ctx: Context, models: ModelManager, scope: kotlinx.coroutines.CoroutineScope, style: Style = Style.POLISHED,
         names: kotlinx.coroutines.Deferred<List<String>>? = null,
+        cachedNames: List<String> = emptyList(),
     ): LiveSpeech? {
         synchronized(aheadSkips) { aheadSkips.clear() }
         dev.offlineflow.llm.EngineOverlap.reset()
@@ -329,14 +332,28 @@ object Brain {
                 }
             }
             val feed = StreamFeed(scope, asr, {
-                // Wait for on-screen names before opening the stream: the dynamic tail is baked into
-                // the Level-2 prefix, so names that arrive later cannot be injected. Hops queue meanwhile.
-                runCatching {
-                    namesReady.await(Lfm3Vocab.SCREEN_NAMES_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+                // Wait briefly for on-screen names: the dynamic tail is baked into the Level-2 prefix.
+                // No pending read → wait 0. If the fresh read is late, use last-known names for this
+                // same screen only. Audio hops queue until the stream opens.
+                var late = false
+                var fromCache = false
+                if (names != null) {
+                    val arrived = runCatching {
+                        namesReady.await(Lfm3Vocab.SCREEN_NAMES_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    }.getOrDefault(false)
+                    if (!arrived) {
+                        late = true
+                        if (cachedNames.isNotEmpty() && screen.get().isEmpty()) {
+                            screen.set(cachedNames)
+                            fromCache = true
+                        }
+                    }
                 }
                 val eng = engine(models) as Lfm3SpeechEngine
                 val split = Lfm3AudioPrompt.splitSystemPrompt(style, saved.spellings, screen.get())
-                lfm3Vocab = Lfm3AudioPrompt.vocabReport(saved.spellings, screen.get(), split)
+                lfm3Vocab = Lfm3AudioPrompt.vocabReport(
+                    saved.spellings, screen.get(), split, screenNamesLate = late, screenNamesFromCache = fromCache,
+                )
                 eng.openStream(
                     staticSystem = split.staticSystem,
                     dynamicSystem = split.dynamicSystem,
@@ -370,7 +387,7 @@ object Brain {
         }).also { self = it }
     }
 
-    /** What the newest LFM3-Audio stream was told to spell (counts and the on-screen names), for the dictation report. */
+    /** Counts of dictionary / on-screen names that reached the newest LFM3 prompt (no name strings). */
     @Volatile private var lfm3Vocab: Map<String, Any>? = null
 
     /** Live pieces not cleaned ahead since the last [liveSpeech], by reason (testing telemetry: counts only). */
@@ -414,9 +431,11 @@ object Brain {
         val heard = fix(raw)
         if (style == Style.VERBATIM) return Cleaned(RulesCleaner.verbatim(heard), false, null)
         // LFM3-Audio-2B already cleaned from audio with the dictionary / on-screen names in its prompt.
-        // Dictionary exact fixes ran above; SoundAlike catches remaining near-misses ("mug the" → "Mugdha")
-        // that the 1-letter Dictionary.apply pass cannot.
+        // Dictionary exact/case fixes ran above. Fuzzy SoundAlike is off by default until measured:
+        // with the real common-word list, "mug" and "the" are everyday words, so "mug the" is not
+        // rewritten to "Mugdha".
         if (isSinglePassSpeech(ctx, models)) {
+            if (!dev.offlineflow.Prefs.lfm3SoundAlike(ctx)) return Cleaned(heard, true, null)
             val spelled = runCatching {
                 SoundAlike.fix(heard, saved.spellings + names, { Words.isCommon(ctx, it) }, max = 10)
             }.getOrDefault(heard)

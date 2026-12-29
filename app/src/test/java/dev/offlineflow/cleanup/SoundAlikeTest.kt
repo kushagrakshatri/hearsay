@@ -67,7 +67,23 @@ class SoundAlikeTest {
         val common = { w: String -> w.lowercase() in everyday }
         assertEquals("Ask Claude to send it", SoundAlike.fix("Ask Claude to send it", names, common, max = 10))
         assertEquals("Ask Claudia to send it", SoundAlike.fix("Ask Claudia to send it", names, common, max = 10))
-        assertEquals("hey Mugdha are you coming tonight",
-            SoundAlike.fix("hey mug the are you coming tonight", listOf("Mugdha"), common, max = 10))
+    }
+
+    @Test fun realCommonWordsBlockMugTheToMugdha() {
+        // SCOWL common-en.txt contains both "mug" and "the", so the conservative everyday-word
+        // rule leaves "mug the" alone. Prompt injection is what has to spell Mugdha.
+        val common = { w: String -> w.lowercase() in setOf("mug", "the", "hey", "are", "you", "coming", "tonight") }
+        assertEquals(
+            "hey mug the are you coming tonight",
+            SoundAlike.fix("hey mug the are you coming tonight", listOf("Mugdha"), common, max = 10),
+        )
+    }
+
+    @Test fun fixLeavesUnrelatedValidWordsAlone() {
+        val common = { w: String -> w.lowercase() in everyday + setOf("meet", "friday", "please") }
+        assertEquals(
+            "can you send me the slides by friday please",
+            SoundAlike.fix("can you send me the slides by friday please", listOf("Hark", "BART", "Mugdha"), common, max = 10),
+        )
     }
 }

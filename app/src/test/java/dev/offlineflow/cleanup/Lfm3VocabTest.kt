@@ -41,7 +41,7 @@ class Lfm3VocabTest {
         val older = (1..40).map { "jargon$it" }
         val learned = listOf("BotArk", "Hark", "AGY", "Mugdha", "BART")
         val selected = Lfm3Vocab.dictionaryTerms(older + learned)
-        assertEquals(Lfm3AudioPrompt.MAX_VOCAB, selected.size)
+        assertEquals(Lfm3AudioPrompt.MAX_DICTIONARY, selected.size)
         for (name in learned) assertTrue("$name should survive the cap", name in selected)
         assertFalse("oldest lowercase jargon should yield to learned names", "jargon1" in selected)
     }

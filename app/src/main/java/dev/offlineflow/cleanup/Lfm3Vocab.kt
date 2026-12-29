@@ -13,11 +13,11 @@ object Lfm3Vocab {
     const val MAX_TERM_CHARS = 40
 
     /**
-     * How long streaming waits for the floating-mic / IME name read before opening the LFM3 stream.
-     * The previous 100 ms window often expired while the accessibility tree was still being walked,
-     * so the model never saw on-screen names. Audio hops queue until the stream opens.
+     * How long streaming waits for a pending floating-mic / IME name read before opening the LFM3
+     * stream. No pending read means wait 0. If the fresh read is late, last-known names for the
+     * same screen may be used. Audio hops queue until the stream opens.
      */
-    const val SCREEN_NAMES_WAIT_MS = 800L
+    const val SCREEN_NAMES_WAIT_MS = 300L
 
     private val WS = Regex("\\s+")
 
@@ -50,7 +50,7 @@ object Lfm3Vocab {
      * newly corrected "Hark" / "Mugdha" / "BotArk" is not dropped behind older jargon. The selected
      * terms are then sorted case-insensitively so reordering the dictionary does not bust Level-1.
      */
-    fun dictionaryTerms(spellings: List<String>, maxTerms: Int = Lfm3AudioPrompt.MAX_VOCAB): List<String> {
+    fun dictionaryTerms(spellings: List<String>, maxTerms: Int = Lfm3AudioPrompt.MAX_DICTIONARY): List<String> {
         if (maxTerms <= 0) return emptyList()
         val deduped = dedupe(spellings)
         val selected = if (deduped.size <= maxTerms) {
