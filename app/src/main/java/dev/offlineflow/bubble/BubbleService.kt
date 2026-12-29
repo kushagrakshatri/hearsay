@@ -116,6 +116,7 @@ class BubbleService : AccessibilityService() {
     private var checkRetriesUsed = 0
     private val nameCache = ScreenNameCache()
     private var prefetchKey: String? = null
+    private var nameContentChanged = false
     private val watch = CorrectionWatch()
 
     override fun onServiceConnected() {
@@ -153,6 +154,13 @@ class BubbleService : AccessibilityService() {
             type == AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED
         ) {
             captureLastEditable(src)
+        }
+
+        // A new message or a scroll can change the visible names without changing the header sample.
+        if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+            type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        ) {
+            nameContentChanged = true
         }
 
         // Coalesce bursts of focus / window events into one check.
@@ -328,8 +336,15 @@ class BubbleService : AccessibilityService() {
             return
         }
         val key = screenKey(node)
-        if (key == prefetchKey && nameCache.get(key).isNotEmpty()) return
+        val refresh = ScreenNameCache.shouldPrefetch(
+            cachedKey = prefetchKey,
+            currentKey = key,
+            cachedNamesEmpty = nameCache.get(key).isEmpty(),
+            contentChanged = nameContentChanged,
+        )
+        if (!refresh) return
         if (key != prefetchKey) nameCache.clear()
+        nameContentChanged = false
         prefetchKey = key
         scope.launch(Dispatchers.Default) {
             val names = runCatching { screenNames(node) }.getOrDefault(emptyList())

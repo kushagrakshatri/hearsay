@@ -41,4 +41,10 @@ class ScreenNameCacheTest {
         cache.put(before, listOf("Hark"))
         assertTrue(cache.get(after).isEmpty())
     }
+
+    @Test fun contentChangeRefreshesEvenWhenTheScreenKeyIsUnchanged() {
+        val key = ScreenNameCache.screenKey("com.chat", 7, "Hark", "Hark", "Hark|Online")
+        assertTrue(ScreenNameCache.shouldPrefetch(key, key, cachedNamesEmpty = false, contentChanged = true))
+        assertTrue(!ScreenNameCache.shouldPrefetch(key, key, cachedNamesEmpty = false, contentChanged = false))
+    }
 }

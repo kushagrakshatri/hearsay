@@ -45,5 +45,16 @@ class ScreenNameCache {
             paneTitle.orEmpty().trim(),
             header.orEmpty().trim(),
         ).joinToString("|")
+
+        /**
+         * Whether the floating mic should walk the screen again. An unchanged key is not enough:
+         * a new message or a scroll can reveal names the header sample never saw.
+         */
+        fun shouldPrefetch(
+            cachedKey: String?,
+            currentKey: String,
+            cachedNamesEmpty: Boolean,
+            contentChanged: Boolean,
+        ): Boolean = contentChanged || cachedKey != currentKey || cachedNamesEmpty
     }
 }
