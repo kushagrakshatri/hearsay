@@ -10,6 +10,8 @@ class LearnerTest {
         "ask", "about", "it", "call", "now", "push", "to", "today", "i", "think", "their", "there", "here",
         "will", "meet", "you", "at", "the", "cafe", "six", "let's", "do", "restaurant", "seven", "instead",
         "also", "bring", "mark", "said", "hi", "send", "this",
+        "ark", "has", "already", "given", "its", "reply", "what", "does", "mean", "my", "heart", "finished", "by", "way",
+        "is", "running", "changes", "on", "branch", "build", "with", "a", "dan", "ann", "can", "come",
     )
     private val isCommon = { w: String -> w.lowercase() in common }
     private fun learn(a: String, b: String) = Learner.corrections(a, b, isCommon)
@@ -57,4 +59,25 @@ class LearnerTest {
         val (text, _) = Learner.addTo("Github\nHearsay", listOf(Learner.Learned("github", "GitHub")), isCommon)!!
         assertEquals("Hearsay\nGitHub", text)
     }
+
+    // Real test-114 fixes (Dec 26-27, 2026).
+    @Test fun learnsDroppedFirstSound() {
+        val l = learn("Ark has already given its reply", "Hark has already given its reply")
+        assertEquals(listOf(Learner.Learned("Ark", "Hark")), l)
+        assertEquals("Hark", l[0].line(isCommon))
+    }
+
+    @Test fun learnsNameThatSwallowedAWord() {
+        val l = learn("What does it mean my heart finished", "What does it mean Hark finished")
+        assertEquals(listOf(Learner.Learned("heart", "Hark")), l)
+        assertEquals("Hark", l[0].line(isCommon))
+    }
+
+    @Test fun learnsCompoundName() =
+        assertEquals("BotArch -> BotArk", learn("By the way, BotArch is running changes", "By the way, BotArk is running changes")[0].line(isCommon))
+
+    @Test fun learnsSpelledOutAcronym() =
+        assertEquals(listOf(Learner.Learned("I G Y", "AGY")), learn("build with I. G. Y.", "build with AGY."))
+
+    @Test fun ignoresShortLookalikeNames() = assertTrue(learn("Dan can come", "Ann can come").isEmpty())
 }

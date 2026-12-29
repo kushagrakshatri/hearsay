@@ -127,4 +127,20 @@ class Lfm3AudioPromptTest {
         assertEquals("Hello world.", Lfm3AudioPrompt.cleanPartial("\"Hello world.\""))
         assertEquals("He said \"hi", Lfm3AudioPrompt.cleanPartial(" He said \"hi"))
     }
+
+    @Test fun vocabReportCountsWhatReachedThePrompt() {
+        val dict = listOf("BotArk", "AGY")
+        val screen = listOf("Hark", "botark", "Mugdha")
+        val r = Lfm3AudioPrompt.vocabReport(dict, screen, Lfm3AudioPrompt.splitSystemPrompt(Style.CASUAL, dict, screen))
+        assertEquals(2, r["dictionary_in_prompt"])
+        assertEquals(3, r["screen_names_seen"])
+        assertEquals(2, r["screen_names_in_prompt"])
+        assertEquals("Hark, Mugdha", r["screen_names"])
+    }
+
+    @Test fun vocabReportEmpty() {
+        val r = Lfm3AudioPrompt.vocabReport(emptyList(), emptyList(), Lfm3AudioPrompt.splitSystemPrompt(Style.CASUAL))
+        assertEquals(0, r["screen_names_in_prompt"])
+        assertEquals("", r["screen_names"])
+    }
 }

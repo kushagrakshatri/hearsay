@@ -193,9 +193,9 @@ class BubbleService : AccessibilityService() {
         val id = watchedId
         watchedId = null
         if (change == null) return
-        id?.let { dev.offlineflow.telemetry.Telemetry.edited(it, change) }
         scope.launch {
             val added = withContext(Dispatchers.IO) { runCatching { Learning.learn(this@BubbleService, change.typed, change.now) }.getOrDefault(emptyList()) }
+            id?.let { dev.offlineflow.telemetry.Telemetry.edited(it, change, added) }
             if (added.isEmpty()) return@launch
             val msg = Learning.message(added)
             if (root?.visibility == View.VISIBLE) say(msg)
