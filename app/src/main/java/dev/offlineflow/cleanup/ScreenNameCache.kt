@@ -2,7 +2,8 @@ package dev.offlineflow.cleanup
 
 /**
  * In-memory last-known on-screen names for one focused field / window. Names never leave the
- * process and are dropped when the screen key changes, so a chat's names cannot leak into email.
+ * process and are dropped when the screen key changes, so a chat's names cannot leak into email
+ * or into another chat in the same app window.
  */
 class ScreenNameCache {
     @Volatile private var key: String? = null
@@ -22,5 +23,27 @@ class ScreenNameCache {
     @Synchronized fun clear() {
         key = null
         names = emptyList()
+    }
+
+    companion object {
+        /**
+         * Cache key for one visible screen. [packageName] and [windowId] alone are not enough:
+         * two chats in the same app window share those, so the window title, pane title, and a
+         * short header sample are included. Blank parts are kept as empty slots so a missing
+         * title cannot collapse two different headers into the same key.
+         */
+        fun screenKey(
+            packageName: String?,
+            windowId: Int,
+            windowTitle: String? = null,
+            paneTitle: String? = null,
+            header: String? = null,
+        ): String = listOf(
+            packageName.orEmpty(),
+            windowId.toString(),
+            windowTitle.orEmpty().trim(),
+            paneTitle.orEmpty().trim(),
+            header.orEmpty().trim(),
+        ).joinToString("|")
     }
 }
