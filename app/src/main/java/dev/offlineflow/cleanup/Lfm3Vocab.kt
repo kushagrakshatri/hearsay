@@ -13,9 +13,9 @@ object Lfm3Vocab {
     const val MAX_TERM_CHARS = 40
 
     /**
-     * How long streaming waits for the floating-mic / IME name read before opening the LFM3 stream.
-     * The previous 100 ms window often expired while the accessibility tree was still being walked,
-     * so the model never saw on-screen names. Audio hops queue until the stream opens.
+     * How long streaming waits for a pending floating-mic / IME name read before opening the LFM3
+     * stream. No pending read means wait 0. If the fresh read is late, last-known names for the
+     * same screen may be used. Audio hops queue until the stream opens.
      */
     const val SCREEN_NAMES_WAIT_MS = 300L
 

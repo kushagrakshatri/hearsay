@@ -185,4 +185,10 @@ class Lfm3AudioPromptTest {
         assertFalse(r.containsKey("screen_names"))
         assertFalse(r.values.any { it is String && (it.contains("Hark") || it.contains("Mugdha")) })
     }
+
+    @Test fun vocabReportEmpty() {
+        val r = Lfm3AudioPrompt.vocabReport(emptyList(), emptyList(), Lfm3AudioPrompt.splitSystemPrompt(Style.CASUAL))
+        assertEquals(0, r["screen_names_in_prompt"])
+        assertFalse(r.containsKey("screen_names"))
+    }
 }
