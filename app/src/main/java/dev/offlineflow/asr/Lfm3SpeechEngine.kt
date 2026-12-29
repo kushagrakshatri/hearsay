@@ -8,7 +8,6 @@ import dev.offlineflow.llm.CpuCores
 import dev.offlineflow.llm.Lfm3AudioEngine
 import dev.offlineflow.llm.StreamRunStats
 import dev.offlineflow.llm.TokenListener
-import dev.offlineflow.model.ModelManager
 import java.io.File
 
 /**
@@ -192,10 +191,8 @@ class Lfm3SpeechEngine private constructor(
         const val STREAMING_BACKEND = "LFM3-Audio-2B (streaming)"
         const val DEFAULT_HOP_MS = 320
 
-        fun load(dir: File): Lfm3SpeechEngine {
-            val assets = ModelManager.Model.LFM3_AUDIO_2B.assets
-            val model = File(dir, assets[0].name)
-            val mmproj = File(dir, assets[1].name)
+        /** [model]: the backbone GGUF (current, or a kept older version mid-upgrade; see ModelManager.usableFile). */
+        fun load(model: File, mmproj: File): Lfm3SpeechEngine {
             val big = CpuCores.bigCores
             val threads = if (big.isNotEmpty()) big.size else CpuCores.defaultThreads()
             val cpus = if (big.isNotEmpty()) big.toIntArray() else IntArray(0)
