@@ -77,7 +77,7 @@ class LearnerTest {
         assertEquals("BotArch -> BotArk", learn("By the way, BotArch is running changes", "By the way, BotArk is running changes")[0].line(isCommon))
 
     @Test fun learnsSpelledOutAcronym() =
-        assertEquals(listOf(Learner.Learned("I G Y", "AGY")), learn("build with I. G. Y.", "build with AGY."))
+        assertEquals(listOf(Learner.Learned("I G Y", "AGY")), learn("You are not going to send it, you are going to build with I. G. Y.", "You are not going to send it, you are going to build with AGY."))
 
     @Test fun ignoresShortLookalikeNames() = assertTrue(learn("Dan can come", "Ann can come").isEmpty())
 }
