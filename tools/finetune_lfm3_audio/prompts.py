@@ -14,6 +14,8 @@ from typing import Iterable, Sequence
 
 MAX_VOCAB = 40
 MAX_SCREEN_NAMES = 10
+MIN_TERM_CHARS = 2
+MAX_TERM_CHARS = 40
 
 VERBATIM_SYSTEM = "Perform ASR in English."
 
@@ -93,6 +95,77 @@ def merge_vocab(
     return list(chosen.values())[:max_terms]
 
 
+def _normalize(raw: str) -> str | None:
+    clean = _WS_RE.sub(" ", raw.strip())
+    if len(clean) < MIN_TERM_CHARS or len(clean) > MAX_TERM_CHARS:
+        return None
+    if not any(ch.isalnum() for ch in clean):
+        return None
+    return clean
+
+
+def _dedupe(terms: Sequence[str] | Iterable[str]) -> list[str]:
+    chosen: dict[str, str] = {}
+    for raw in terms:
+        clean = _normalize(raw)
+        if clean is None:
+            continue
+        key = clean.lower()
+        prev = chosen.get(key)
+        if prev is None or _casing_score(clean) > _casing_score(prev):
+            chosen[key] = clean
+    return list(chosen.values())
+
+
+def _priority(term: str, index: int) -> int:
+    score = index
+    has_upper = any(ch.isupper() for ch in term)
+    has_lower = any(ch.islower() for ch in term)
+    if has_upper and has_lower:
+        score += 1_000
+    elif has_upper:
+        score += 800
+    if any(ch.isdigit() for ch in term):
+        score += 200
+    if "-" in term or " " in term:
+        score += 50
+    return score
+
+
+def _stable_sort(terms: list[str]) -> list[str]:
+    return sorted(terms, key=lambda t: (t.lower(), t))
+
+
+def dictionary_terms(spellings: Sequence[str], max_terms: int = MAX_VOCAB) -> list[str]:
+    """Mirrors Lfm3Vocab.dictionaryTerms."""
+    if max_terms <= 0:
+        return []
+    deduped = _dedupe(spellings)
+    if len(deduped) <= max_terms:
+        selected = deduped
+    else:
+        ranked = sorted(
+            enumerate(deduped),
+            key=lambda item: (_priority(item[1], item[0]), item[0]),
+            reverse=True,
+        )
+        selected = [term for _, term in ranked[:max_terms]]
+    return _stable_sort(selected)
+
+
+def screen_name_terms(
+    names: Sequence[str],
+    dictionary: Sequence[str] = (),
+    max_names: int = MAX_SCREEN_NAMES,
+) -> list[str]:
+    """Mirrors Lfm3Vocab.screenNames."""
+    if max_names <= 0:
+        return []
+    dict_keys = {t.lower() for t in dictionary}
+    extra = [name for name in _dedupe(names) if name.lower() not in dict_keys][:max_names]
+    return _stable_sort(extra)
+
+
 def system_prompt(
     style: Style | str,
     dictionary: Sequence[str] = (),
@@ -100,7 +173,10 @@ def system_prompt(
 ) -> str:
     """Mirrors Lfm3AudioPrompt.systemPrompt (whole-clip fallback format)."""
     base = _base_for(style)
-    terms = merge_vocab(dictionary, screen_names, MAX_VOCAB)
+    dict_terms = dictionary_terms(dictionary)
+    remaining = max(0, min(MAX_VOCAB - len(dict_terms), MAX_SCREEN_NAMES))
+    extra_names = screen_name_terms(screen_names, dict_terms, remaining)
+    terms = dict_terms + extra_names
     if not terms:
         return base
     return (
@@ -122,7 +198,7 @@ def split_system_prompt(
       '\\nOn-screen names: Name1, Name2.' or '' when empty.
     """
     base = _base_for(style)
-    dict_terms = merge_vocab(dictionary, (), MAX_VOCAB)
+    dict_terms = dictionary_terms(dictionary)
     if not dict_terms:
         static_system = base
     else:
@@ -133,12 +209,7 @@ def split_system_prompt(
     remaining = max(0, min(MAX_VOCAB - len(dict_terms), MAX_SCREEN_NAMES))
     if remaining == 0 or not screen_names:
         return static_system, ""
-    dict_keys = {t.lower() for t in dict_terms}
-    extra_names = [
-        name
-        for name in merge_vocab(screen_names, (), 10**9)
-        if name.lower() not in dict_keys
-    ][:remaining]
+    extra_names = screen_name_terms(screen_names, dict_terms, remaining)
     if not extra_names:
         return static_system, ""
     dynamic_system = f"\nOn-screen names: {', '.join(extra_names)}."
@@ -195,9 +266,17 @@ def verify_kotlin_parity(kt_path: Path | None = None) -> None:
             / "app/src/main/java/dev/offlineflow/cleanup/Lfm3AudioPrompt.kt"
         )
     src = kt_path.read_text(encoding="utf-8")
+    vocab_src = (
+        Path(__file__).resolve().parents[2]
+        / "app/src/main/java/dev/offlineflow/cleanup/Lfm3Vocab.kt"
+    ).read_text(encoding="utf-8")
 
     # Verify constants exist verbatim in Kotlin source
     assert f"const val MAX_VOCAB = {MAX_VOCAB}" in src, "MAX_VOCAB mismatch"
+    assert f"const val MIN_TERM_CHARS = {MIN_TERM_CHARS}" in vocab_src, "MIN_TERM_CHARS mismatch"
+    assert f"const val MAX_TERM_CHARS = {MAX_TERM_CHARS}" in vocab_src, "MAX_TERM_CHARS mismatch"
+    assert "Lfm3Vocab.dictionaryTerms(dictionary)" in src, "split/system prompt must collect dictionary terms"
+    assert "Lfm3Vocab.screenNames(screenNames, dictTerms" in src, "split/system prompt must collect screen names"
     assert f"const val MAX_SCREEN_NAMES = {MAX_SCREEN_NAMES}" in src, "MAX_SCREEN_NAMES mismatch"
     assert f'const val VERBATIM_SYSTEM = "{VERBATIM_SYSTEM}"' in src, "VERBATIM_SYSTEM mismatch"
     assert f'private const val CASUAL_NOTE = "{CASUAL_NOTE}"' in src, "CASUAL_NOTE mismatch"
@@ -234,14 +313,16 @@ def verify_kotlin_parity(kt_path: Path | None = None) -> None:
         POLISHED, ["Kushagra", "Hearsay", "GitHub"], ["Sutter", "Splitwise"]
     )
     assert static_a == system_prompt(POLISHED, ["Kushagra", "Hearsay", "GitHub"])
-    assert dyn_a == "\nOn-screen names: Sutter, Splitwise."
+    assert dyn_a == "\nOn-screen names: Splitwise, Sutter."
 
     static_cap, dyn_cap = split_system_prompt(
         POLISHED,
         ["Kushagra", "Hearsay"],
         ["kushagra"] + [f"Contact{i}" for i in range(1, 36)],
     )
-    expected_contacts = ", ".join(f"Contact{i}" for i in range(1, MAX_SCREEN_NAMES + 1))
+    expected_contacts = ", ".join(
+        sorted((f"Contact{i}" for i in range(1, MAX_SCREEN_NAMES + 1)), key=lambda t: (t.lower(), t))
+    )
     assert dyn_cap == f"\nOn-screen names: {expected_contacts}."
     assert full_system_prompt(
         POLISHED,

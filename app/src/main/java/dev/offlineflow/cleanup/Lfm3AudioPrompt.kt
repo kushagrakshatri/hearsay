@@ -36,7 +36,8 @@ object Lfm3AudioPrompt {
 
     /**
      * Builds the LFM3-Audio system prompt for [style], appending up to [MAX_VOCAB] deduplicated
-     * dictionary terms and on-screen names when non-empty.
+     * dictionary terms and on-screen names when non-empty. Whole-clip fallback uses this single
+     * sentence; streaming uses [splitSystemPrompt] so the dictionary prefix stays cacheable.
      */
     fun systemPrompt(
         style: Style,
@@ -44,7 +45,10 @@ object Lfm3AudioPrompt {
         screenNames: List<String> = emptyList(),
     ): String {
         val base = baseFor(style)
-        val terms = mergeVocab(dictionary, screenNames)
+        val dictTerms = Lfm3Vocab.dictionaryTerms(dictionary)
+        val remaining = (MAX_VOCAB - dictTerms.size).coerceIn(0, MAX_SCREEN_NAMES)
+        val extraNames = Lfm3Vocab.screenNames(screenNames, dictTerms, remaining)
+        val terms = dictTerms + extraNames
         if (terms.isEmpty()) return base
         return "$base\nThe speaker uses these words and names; spell them exactly like this if spoken: ${terms.joinToString(", ")}."
     }
@@ -52,7 +56,8 @@ object Lfm3AudioPrompt {
     /**
      * Splits the system prompt into:
      * - [SplitPrompt.staticSystem]: style base rules + saved [dictionary] (up to [MAX_VOCAB] terms,
-     *   deduplicated). Independent of [screenNames] so the KV snapshot stays valid across screens.
+     *   normalized, deduplicated, sorted). Independent of [screenNames] so the KV snapshot stays
+     *   valid across screens.
      * - [SplitPrompt.dynamicSystem]: only additional [screenNames] not already in [dictionary]
      *   (deduplicated, capped at [MAX_SCREEN_NAMES] and so total vocab <= [MAX_VOCAB]), formatted as
      *   `"\nOn-screen names: Name1, Name2."` or `""` when empty.
@@ -63,7 +68,7 @@ object Lfm3AudioPrompt {
         screenNames: List<String> = emptyList(),
     ): SplitPrompt {
         val base = baseFor(style)
-        val dictTerms = mergeVocab(dictionary, emptyList(), MAX_VOCAB)
+        val dictTerms = Lfm3Vocab.dictionaryTerms(dictionary)
         val staticSystem = if (dictTerms.isEmpty()) {
             base
         } else {
@@ -73,16 +78,24 @@ object Lfm3AudioPrompt {
         if (remaining == 0 || screenNames.isEmpty()) {
             return SplitPrompt(staticSystem, "")
         }
-        val dictKeys = dictTerms.mapTo(HashSet(dictTerms.size * 2)) { it.lowercase() }
-        val extraNames = mergeVocab(screenNames, emptyList(), Int.MAX_VALUE)
-            .filter { it.lowercase() !in dictKeys }
-            .take(remaining)
+        val extraNames = Lfm3Vocab.screenNames(screenNames, dictTerms, remaining)
         val dynamicSystem = if (extraNames.isEmpty()) {
             ""
         } else {
             "\nOn-screen names: ${extraNames.joinToString(", ")}."
         }
         return SplitPrompt(staticSystem, dynamicSystem)
+    }
+
+    /** Level-1 / Level-2 prefix-cache keys for the split prompt of this style + vocabulary. */
+    fun prefixCacheKeys(
+        style: Style,
+        dictionary: List<String> = emptyList(),
+        screenNames: List<String> = emptyList(),
+    ): Pair<String, String> {
+        val split = splitSystemPrompt(style, dictionary, screenNames)
+        return Lfm3Vocab.staticCacheKey(split.staticSystem) to
+            Lfm3Vocab.fullCacheKey(split.staticSystem, split.dynamicSystem)
     }
 
     /** Lightweight cleanup for live-streamed partial text (strip leading whitespace / wrapping quote). */
@@ -115,22 +128,11 @@ object Lfm3AudioPrompt {
             val prev = chosen[key]
             if (prev == null) {
                 chosen[key] = clean
-            } else if (casingScore(clean) > casingScore(prev)) {
+            } else if (Lfm3Vocab.casingScore(clean) > Lfm3Vocab.casingScore(prev)) {
                 chosen[key] = clean
             }
         }
         return chosen.values.take(maxTerms)
-    }
-
-    /** Prefers mixed/exact casing (e.g. "GitHub", "Kushagra") over all-lowercase ("github"). */
-    private fun casingScore(s: String): Int {
-        val hasUpper = s.any { it.isUpperCase() }
-        val hasLower = s.any { it.isLowerCase() }
-        return when {
-            hasUpper && hasLower -> 2
-            hasUpper -> 1
-            else -> 0
-        }
     }
 
     /** Light post-pass matching Hearsay's style conventions (strip wrapping quotes; drop trailing period on short casual line). */
