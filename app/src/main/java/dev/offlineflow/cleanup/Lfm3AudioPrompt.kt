@@ -6,6 +6,8 @@ package dev.offlineflow.cleanup
  */
 object Lfm3AudioPrompt {
     const val MAX_VOCAB = 40
+    /** Dictionary terms kept in the static Level-1 prefix, leaving room for on-screen names. */
+    const val MAX_DICTIONARY = 32
     const val MAX_SCREEN_NAMES = 10
 
     const val VERBATIM_SYSTEM = "Perform ASR in English."
@@ -45,7 +47,7 @@ object Lfm3AudioPrompt {
         screenNames: List<String> = emptyList(),
     ): String {
         val base = baseFor(style)
-        val dictTerms = Lfm3Vocab.dictionaryTerms(dictionary)
+        val dictTerms = Lfm3Vocab.dictionaryTerms(dictionary, MAX_DICTIONARY)
         val remaining = (MAX_VOCAB - dictTerms.size).coerceIn(0, MAX_SCREEN_NAMES)
         val extraNames = Lfm3Vocab.screenNames(screenNames, dictTerms, remaining)
         val terms = dictTerms + extraNames
@@ -68,7 +70,7 @@ object Lfm3AudioPrompt {
         screenNames: List<String> = emptyList(),
     ): SplitPrompt {
         val base = baseFor(style)
-        val dictTerms = Lfm3Vocab.dictionaryTerms(dictionary)
+        val dictTerms = Lfm3Vocab.dictionaryTerms(dictionary, MAX_DICTIONARY)
         val staticSystem = if (dictTerms.isEmpty()) {
             base
         } else {
@@ -85,6 +87,35 @@ object Lfm3AudioPrompt {
             "\nOn-screen names: ${extraNames.joinToString(", ")}."
         }
         return SplitPrompt(staticSystem, dynamicSystem)
+    }
+
+    /**
+     * Testing telemetry ("names_vocab"): counts of dictionary terms and on-screen names that reached
+     * the prompt. Uses the same [Lfm3Vocab] selection as [splitSystemPrompt]. Never includes the
+     * actual on-screen names.
+     */
+    fun vocabReport(
+        dictionary: List<String>,
+        screenNames: List<String>,
+        split: SplitPrompt,
+        screenNamesLate: Boolean = false,
+        screenNamesFromCache: Boolean = false,
+    ): Map<String, Any> {
+        val dictTerms = Lfm3Vocab.dictionaryTerms(dictionary, MAX_DICTIONARY)
+        val extra = Lfm3Vocab.screenNames(
+            screenNames,
+            dictTerms,
+            (MAX_VOCAB - dictTerms.size).coerceIn(0, MAX_SCREEN_NAMES),
+        )
+        val shown = if (split.dynamicSystem.isEmpty()) 0 else extra.size
+        return linkedMapOf(
+            "dictionary_terms" to dictionary.size,
+            "dictionary_in_prompt" to dictTerms.size,
+            "screen_names_seen" to screenNames.size,
+            "screen_names_in_prompt" to shown,
+            "screen_names_late" to screenNamesLate,
+            "screen_names_from_cache" to screenNamesFromCache,
+        )
     }
 
     /** Level-1 / Level-2 prefix-cache keys for the split prompt of this style + vocabulary. */

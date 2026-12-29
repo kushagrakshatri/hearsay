@@ -1,0 +1,22 @@
+c1_en-IN.wav|base|  By the way, I think BotArc is running changes on the branch already   
+c1_en-IN.wav|vocab|  By the way, I think BotArk is running changes on the branch already   
+c1_en-US.wav|base|  By the way, I think BadArc is running changes on the branch already   
+c1_en-US.wav|vocab|  By the way, I think BotArk is running changes on the branch already   
+c2_en-IN.wav|base|  There's a bug. Arv has already given its reply because I got a notification from the app   
+c2_en-IN.wav|vocab|  There's a bug. Hermes has already given its reply because I got a notification from the app   
+c2_en-US.wav|base|  There's a bug. Park has already given its reply because I got a notification from the app   
+c2_en-US.wav|vocab|  There's a bug. Hark has already given its reply because I got a notification from the app   
+c3_en-IN.wav|base|  What does it mean that Hark finished without a result?   
+c3_en-IN.wav|vocab|  What does it mean that Hark finished without a result?   
+c4_en-IN.wav|base|  You're not going to send the brief to Harms, you're going to build with AGI   
+c4_en-IN.wav|vocab|  You're not going to send the brief to Hermes, you're going to build with AGY   
+c4_en-US.wav|base|  You're not gonna send the brief to Hermes, you're gonna build with AGY   
+c4_en-US.wav|vocab|  You're not gonna send the brief to Hermes, you're gonna build with AGY   
+c5_en-IN.wav|base|  Mukta is taking Bart from Pleasanton to come to San Jose   
+c5_en-IN.wav|vocab|  Mugdha is taking BART from Pleasanton to come to San Jose   
+c5_en-US.wav|base|  Mudda is taking Bart from Pleasanton to come to San Jose   
+c5_en-US.wav|vocab|  Mugda is taking Bart from Pleasanton to come to San Jose   
+c6_en-IN.wav|base|  Should I ask Mugda to get off Bart so we can grab coffee?   
+c6_en-IN.wav|vocab|  Should I ask Mugdha to get off Bart so we can grab coffee?   
+c6_en-US.wav|base|  Should I ask Mudda to get off Bart so we can grab coffee   
+c6_en-US.wav|vocab|  Should I ask Mugdha to get off Bart so we can grab coffee   

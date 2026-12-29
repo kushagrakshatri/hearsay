@@ -99,11 +99,13 @@ object Telemetry {
      * The user fixed the words Hearsay typed (see CorrectionWatch: an emptied or sent box, or
      * unrelated new text, never counts). [c] is a training label: typed → text_now.
      */
-    fun edited(id: String?, c: dev.offlineflow.cleanup.Correction) = post {
+    fun edited(id: String?, c: dev.offlineflow.cleanup.Correction, learned: List<String> = emptyList()) = post {
         Backend.event("dictation edited", Level.INFO, null,
-            mapOf("dictation_id" to (id ?: "unknown"), "follow_up" to "edited", "edit_distance" to "${c.distance}"), emptyMap(),
+            mapOf("dictation_id" to (id ?: "unknown"), "follow_up" to "edited", "edit_distance" to "${c.distance}",
+                "learned_words" to learned.size.toString()), emptyMap(),
             mapOf("typed" to c.typed.take(DictationReport.TEXT_MAX), "text_now" to c.now.take(DictationReport.TEXT_MAX),
-                "edit_distance" to "${c.distance}", "similarity" to "%.3f".format(java.util.Locale.US, c.similarity)),
+                "edit_distance" to "${c.distance}", "similarity" to "%.3f".format(java.util.Locale.US, c.similarity),
+                "learned_words" to learned.size.toString()),
             listOf("dictation", "edited"))
     }
 

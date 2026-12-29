@@ -41,6 +41,7 @@ import dev.offlineflow.audio.SpeechGate
 import dev.offlineflow.cleanup.Commands
 import dev.offlineflow.cleanup.Continuity
 import dev.offlineflow.cleanup.CorrectionWatch
+import dev.offlineflow.cleanup.ScreenNameCache
 import dev.offlineflow.cleanup.ScreenNames
 import dev.offlineflow.cleanup.Words
 import dev.offlineflow.cleanup.LlmCleaner
@@ -113,6 +114,8 @@ class BubbleService : AccessibilityService() {
     private var snap: android.animation.ValueAnimator? = null
     private var lastWhy: String? = null
     private var checkRetriesUsed = 0
+    private val nameCache = ScreenNameCache()
+    private var prefetchKey: String? = null
     private val watch = CorrectionWatch()
 
     override fun onServiceConnected() {
@@ -193,9 +196,9 @@ class BubbleService : AccessibilityService() {
         val id = watchedId
         watchedId = null
         if (change == null) return
-        id?.let { dev.offlineflow.telemetry.Telemetry.edited(it, change) }
         scope.launch {
             val added = withContext(Dispatchers.IO) { runCatching { Learning.learn(this@BubbleService, change.typed, change.now) }.getOrDefault(emptyList()) }
+            id?.let { dev.offlineflow.telemetry.Telemetry.edited(it, change, added) }
             if (added.isEmpty()) return@launch
             val msg = Learning.message(added)
             if (root?.visibility == View.VISIBLE) say(msg)
@@ -248,6 +251,8 @@ class BubbleService : AccessibilityService() {
         if (why != null) note(why)
         val preconditionsMet = bubbleOn && !hearsayIme && micAllowed && speechReady
         if (target == null || ime == null || !preconditionsMet) {
+            nameCache.clear()
+            prefetchKey = null
             hide()
             if (preconditionsMet) {
                 val retryDelay = TargetFinder.nextRetryDelayMs(
@@ -273,6 +278,26 @@ class BubbleService : AccessibilityService() {
         imeTop = TargetFinder.computeImeTop(ime.bounds, imeRoot, resources.displayMetrics.heightPixels)
         show()
         warm(target)
+        prefetchScreenNames(target)
+    }
+
+    private fun screenKey(node: AccessibilityNodeInfo): String =
+        "${node.packageName}|${node.windowId}"
+
+    /** Pre-read names when a field is focused so mic press can use last-known names for this screen. */
+    private fun prefetchScreenNames(node: AccessibilityNodeInfo) {
+        if (!Prefs.screenContext(this)) {
+            nameCache.clear()
+            prefetchKey = null
+            return
+        }
+        val key = screenKey(node)
+        if (key == prefetchKey && nameCache.get(key).isNotEmpty()) return
+        prefetchKey = key
+        scope.launch(Dispatchers.Default) {
+            val names = runCatching { screenNames(node) }.getOrDefault(emptyList())
+            if (prefetchKey == key) nameCache.put(key, names)
+        }
     }
 
     private data class ImeWindowInfo(
@@ -573,8 +598,15 @@ class BubbleService : AccessibilityService() {
         spareGate = null; prepGate()
         val liveStyle = target()?.let { Style.forApp(this, it.packageName?.toString(), it.inputType) } ?: Style.POLISHED
         // Names on screen for the cleanup model's live stretches (Hearsay Clean + names), read off the main thread.
-        val liveNames = target()?.let { n -> scope.async(Dispatchers.Default) { runCatching { screenNames(n) }.getOrDefault(emptyList()) } }
-        val liveNow = Brain.liveSpeech(this, models, scope, liveStyle, liveNames).also { live = it }
+        val targetNode = target()
+        val key = targetNode?.let { screenKey(it) }
+        val cached = nameCache.get(key)
+        val liveNames = targetNode?.let { n ->
+            scope.async(Dispatchers.Default) {
+                runCatching { screenNames(n) }.getOrDefault(emptyList()).also { if (key != null) nameCache.put(key, it) }
+            }
+        }
+        val liveNow = Brain.liveSpeech(this, models, scope, liveStyle, liveNames, cached).also { live = it }
         recorder = Recorder(gate, endSilenceMs = Prefs.pauseMs(this), onSpeechEnd = {
             mic.post { if (handsFree) finish() }
         }, onLevel = { level -> mic.post { mic.push(level) } },

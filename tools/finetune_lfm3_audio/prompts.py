@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 MAX_VOCAB = 40
+MAX_DICTIONARY = 32
 MAX_SCREEN_NAMES = 10
 MIN_TERM_CHARS = 2
 MAX_TERM_CHARS = 40
@@ -136,7 +137,7 @@ def _stable_sort(terms: list[str]) -> list[str]:
     return sorted(terms, key=lambda t: (t.lower(), t))
 
 
-def dictionary_terms(spellings: Sequence[str], max_terms: int = MAX_VOCAB) -> list[str]:
+def dictionary_terms(spellings: Sequence[str], max_terms: int = MAX_DICTIONARY) -> list[str]:
     """Mirrors Lfm3Vocab.dictionaryTerms."""
     if max_terms <= 0:
         return []
@@ -173,7 +174,7 @@ def system_prompt(
 ) -> str:
     """Mirrors Lfm3AudioPrompt.systemPrompt (whole-clip fallback format)."""
     base = _base_for(style)
-    dict_terms = dictionary_terms(dictionary)
+    dict_terms = dictionary_terms(dictionary, MAX_DICTIONARY)
     remaining = max(0, min(MAX_VOCAB - len(dict_terms), MAX_SCREEN_NAMES))
     extra_names = screen_name_terms(screen_names, dict_terms, remaining)
     terms = dict_terms + extra_names
@@ -198,7 +199,7 @@ def split_system_prompt(
       '\\nOn-screen names: Name1, Name2.' or '' when empty.
     """
     base = _base_for(style)
-    dict_terms = dictionary_terms(dictionary)
+    dict_terms = dictionary_terms(dictionary, MAX_DICTIONARY)
     if not dict_terms:
         static_system = base
     else:
@@ -273,9 +274,10 @@ def verify_kotlin_parity(kt_path: Path | None = None) -> None:
 
     # Verify constants exist verbatim in Kotlin source
     assert f"const val MAX_VOCAB = {MAX_VOCAB}" in src, "MAX_VOCAB mismatch"
+    assert f"const val MAX_DICTIONARY = {MAX_DICTIONARY}" in src, "MAX_DICTIONARY mismatch"
     assert f"const val MIN_TERM_CHARS = {MIN_TERM_CHARS}" in vocab_src, "MIN_TERM_CHARS mismatch"
     assert f"const val MAX_TERM_CHARS = {MAX_TERM_CHARS}" in vocab_src, "MAX_TERM_CHARS mismatch"
-    assert "Lfm3Vocab.dictionaryTerms(dictionary)" in src, "split/system prompt must collect dictionary terms"
+    assert "Lfm3Vocab.dictionaryTerms(dictionary, MAX_DICTIONARY)" in src, "split/system prompt must collect dictionary terms"
     assert "Lfm3Vocab.screenNames(screenNames, dictTerms" in src, "split/system prompt must collect screen names"
     assert f"const val MAX_SCREEN_NAMES = {MAX_SCREEN_NAMES}" in src, "MAX_SCREEN_NAMES mismatch"
     assert f'const val VERBATIM_SYSTEM = "{VERBATIM_SYSTEM}"' in src, "VERBATIM_SYSTEM mismatch"
@@ -335,7 +337,13 @@ def verify_kotlin_parity(kt_path: Path | None = None) -> None:
         [f"Dict{i}" for i in range(1, 36)],
         [f"Screen{i}" for i in range(1, 21)],
     )
-    assert dyn_rem == "\nOn-screen names: Screen1, Screen2, Screen3, Screen4, Screen5."
+    extra = screen_name_terms(
+        [f"Screen{i}" for i in range(1, 21)],
+        dictionary_terms([f"Dict{i}" for i in range(1, 36)]),
+        min(MAX_VOCAB - MAX_DICTIONARY, MAX_SCREEN_NAMES),
+    )
+    assert dyn_rem == f"\nOn-screen names: {', '.join(extra)}."
+    assert extra, "a 35-term dictionary must still leave dedicated on-screen name slots"
 
     assert post_process('"See you at 6."', CASUAL) == "See you at 6"
     assert post_process('"See you at 6."', POLISHED) == "See you at 6."
