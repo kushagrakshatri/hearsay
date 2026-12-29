@@ -534,11 +534,16 @@ class ModelManager(context: Context) {
                 fields["mtime"] == f.lastModified().toString()
         }
 
-        /** Record that [f] passed SHA-256 against [asset]'s expected hash. */
+        /**
+         * Record that [f] passed SHA-256 against [asset]'s expected hash. Best-effort: a full disk must not
+         * make an otherwise verified model unloadable. The next load hashes again if the marker is missing.
+         */
         fun rememberVerified(asset: Asset, f: File) {
-            verifyMarkerFile(f).writeText(
-                "sha256=${asset.expectedSha256(f)}\nbytes=${f.length()}\nmtime=${f.lastModified()}\n",
-            )
+            runCatching {
+                verifyMarkerFile(f).writeText(
+                    "sha256=${asset.expectedSha256(f)}\nbytes=${f.length()}\nmtime=${f.lastModified()}\n",
+                )
+            }
         }
 
         fun forgetVerified(f: File) {

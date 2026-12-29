@@ -95,6 +95,19 @@ class ModelUpgradeSafetyTest {
         } finally { tmp.deleteRecursively() }
     }
 
+    @Test fun verifiedFileStillTrustedWhenMarkerCannotBeWritten() {
+        val tmp = Files.createTempDirectory("upgrade-marker-fail").toFile()
+        try {
+            val (small, good) = smallAsset()
+            val current = File(tmp, small.name).apply { writeBytes(good) }
+            // Marker path occupied by a directory: writeText fails, but the hash still matches.
+            assertTrue(ModelManager.verifyMarkerFile(current).mkdirs())
+            assertTrue(ModelManager.verified(small, current))
+            assertFalse(ModelManager.markerValid(small, current))
+            assertEquals(current, ModelManager.pickUsable(small, current, emptyList()))
+        } finally { tmp.deleteRecursively() }
+    }
+
     @Test fun markerInvalidatesWhenTheFileChanges() {
         val tmp = Files.createTempDirectory("upgrade-marker").toFile()
         try {
