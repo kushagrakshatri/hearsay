@@ -17,7 +17,7 @@ class Lfm3ModelMetadataTest {
         assertEquals("lfm3-audio-2b", m.subdir)
         assertTrue(m.singlePassCleanup)
         assertEquals(
-            "LFM3-Audio 2B Hearsay Cleanup v2 (Liquid AI, LFM Open License) · single-model speech + cleanup",
+            "LFM3-Audio 2B Hearsay Cleanup v4 (Liquid AI, LFM Open License) · single-model speech + cleanup",
             m.label,
         )
         assertTrue(m.label.contains("LFM Open License"))
@@ -26,13 +26,13 @@ class Lfm3ModelMetadataTest {
         assertEquals(2, m.assets.size)
 
         val backbone = m.assets[0]
-        assertEquals("hearsay-lfm3-audio-2b-cleanup-v2-Q4_0.gguf", backbone.name)
+        assertEquals("hearsay-lfm3-audio-2b-cleanup-v4-Q4_0.gguf", backbone.name)
         assertEquals(
-            "https://github.com/kushagrakshatri/hearsay/releases/download/model-hearsay-lfm3-audio-2b-cleanup-v2/hearsay-lfm3-audio-2b-cleanup-v2-Q4_0.gguf",
+            "https://github.com/kushagrakshatri/hearsay/releases/download/model-hearsay-lfm3-audio-2b-cleanup-v4/hearsay-lfm3-audio-2b-cleanup-v4-Q4_0.gguf",
             backbone.url,
         )
         assertEquals(1_049_618_816L, backbone.bytes)
-        assertEquals("9bc29d00bcd6050f2d6a51a0501b23032bf2f756c0fa1366a946caa3fb18c8b5", backbone.sha256)
+        assertEquals("04163f9193f4e56ea4dd14ec98b430f4947d883941b2664cf79dfe8e52ca5c89", backbone.sha256)
 
         val mmproj = m.assets[1]
         assertEquals("mmproj-LFM3-Audio-2B-Q4_K_M.gguf", mmproj.name)

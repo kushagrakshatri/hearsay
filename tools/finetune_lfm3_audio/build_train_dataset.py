@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""Production audio-to-clean-text training dataset builder for LFM3-Audio-2B LoRA.
+"""Production audio-to-clean-text training dataset builder for LFM3-Audio-2B LoRA (v3).
 
-Builds up to ~10,000 zero-noise audio -> clean-text training rows:
-  - ~18.5% real human spontaneous/accented speech (AMI ihm >= 18% + Common Voice Indian/general)
-    with deterministic filler stripping + strict meaning/negation preservation gates.
-  - ~73.5% diverse 8-voice edge_tts synthetic cleanup pairs covering multi-sentence
-    conversational punctuation & soft self-corrections (~25.5%), dictionary & on-screen
-    name biasing with distractors (16%), fillers (8%), restarts (7%), spoken numbers/digits (7%),
-    no-chat questions/imperatives (6%), and casual vs polished style (4%).
-  - ~8% verbatim ASR anchor rows ("Perform ASR in English.") on real human audio so
-    acoustic hearing never regresses.
+Builds ~4,000 (default) zero-noise audio -> clean-text training rows with a 48% real / 52% synthetic balance:
+  - 34% real human spontaneous/accented speech (50% AMI ihm + 50% Common Voice 17.0 English,
+    prioritizing Indian/South Asian accents for 50% of CV rows, plus real-audio proper-noun
+    biasing on ~35% of CV clean rows and negative distractors on ~15% of CV clean rows).
+  - 14% verbatim ASR anchor rows ("Perform ASR in English.") on real human audio (50% AMI +
+    50% Common Voice with 50% Indian-English priority) so acoustic hearing never regresses.
+  - 52% diverse 8-voice edge_tts synthetic cleanup pairs:
+    names_dict (14.0%, including hyphenated & mixed-case brand/tech names),
+    restarts (11.0%, ~50% explicit cues + ~50% unmarked conversational mid-sentence pivots),
+    multi_sentence_punct (11.0%), fillers (6.0%), numbers_digits (4.0%),
+    no_chat_guard (3.5%), and casual_vs_polished (2.5%).
+  - Optional `--user-recordings-zip` ingestion (70% `real_user_clean` train / 30% held-out
+    `user_eval_manifest.jsonl` guarded against train leakage).
 
-Supports fast local smoke testing (`--sample 24` or `--dry-run`) without downloading
+Supports fast local smoke testing (`--sample 20` or `--dry-run`) without downloading
 multi-GB datasets onto the Mac mini, and full generation on RunPod (`--real-source hf`).
 """
 
@@ -21,19 +25,39 @@ import argparse
 import asyncio
 import hashlib
 import json
+import os
 import random
 import re
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Any
 
-import edge_tts
-import numpy as np
-import pyarrow as pa
-import pyarrow.parquet as pq
-import soundfile as sf
+try:
+    import edge_tts
+except ImportError:
+    edge_tts = None  # type: ignore[assignment]
+
+try:
+    import numpy as np
+except ImportError:
+    np = None  # type: ignore[assignment]
+
+try:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+except ImportError:
+    pa = None  # type: ignore[assignment]
+    pq = None  # type: ignore[assignment]
+
+try:
+    import soundfile as sf
+except ImportError:
+    sf = None  # type: ignore[assignment]
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -42,8 +66,14 @@ if str(SCRIPT_DIR) not in sys.path:
 import prompts  # noqa: E402
 
 DEFAULT_EVAL_MANIFEST = SCRIPT_DIR / "eval_data/manifest.jsonl"
-DEFAULT_SHOOTOUT_JSON = Path("/Users/kushagrakshatri/hearsay-shootout/parakeet_results.json")
+DEFAULT_SHOOTOUT_JSON = Path("/Users/kushagrakshatri/hearsay-shootout/audio_manifest.json")
+FALLBACK_SHOOTOUT_JSON = Path("/Users/kushagrakshatri/hearsay-shootout/parakeet_results.json")
 FFMPEG_BIN = "/opt/homebrew/bin/ffmpeg"
+DEFAULT_TEACHER_URL = "https://inference-api.nousresearch.com/v1/chat/completions"
+DEFAULT_TEACHER_MODEL = "anthropic/claude-sonnet-5.6"
+DEFAULT_TEACHER_API_KEY_ENV = "OPENAI_API_KEY"
+_INTERNAL_PUNCT_RE = re.compile(r"[.,?!;:]")
+_FULL_CLAUSE_DISCARD_RE = re.compile(r"\b(?:scratch that|never mind|forget that)\b", re.I)
 
 TRAIN_VOICES = [
     "en-IN-PrabhatNeural",
@@ -142,7 +172,206 @@ def deterministic_clean_spontaneous(raw_ref: str, style: str = "POLISHED") -> st
     return prompts.post_process(s, style)
 
 
+def has_adequate_internal_punctuation(text: str, min_words: int = 15) -> bool:
+    """Punctuation-quality guard: rejects >min_words outputs with zero internal [.,?!;:]."""
+    s = (text or "").strip()
+    if len(s.split()) <= min_words:
+        return True
+    body = s[:-1] if len(s) > 1 else ""
+    return _INTERNAL_PUNCT_RE.search(body) is not None
+
+
+def normalize_teacher_url(url: str) -> str:
+    """Normalizes an OpenAI-compatible base or completions URL to .../chat/completions."""
+    u = (url or "").strip().rstrip("/")
+    if not u:
+        return DEFAULT_TEACHER_URL
+    if u.endswith("/chat/completions"):
+        return u
+    if u.endswith("/v1"):
+        return u + "/chat/completions"
+    return u + "/v1/chat/completions"
+
+
+def build_teacher_system_prompt(style: str = "POLISHED") -> str:
+    """Strict teacher prompt for restoring punctuation & cleaning spontaneous AMI transcripts."""
+    style_norm = (style or "POLISHED").strip().upper()
+    style_rule = (
+        "Use complete sentences with polished, natural punctuation."
+        if style_norm != "CASUAL"
+        else "Keep natural casual texting tone while preserving internal commas, sentence splits, and question marks."
+    )
+    return (
+        "You are a strict speech-transcript cleaner for training a dictation model.\n"
+        "Given a raw spontaneous English transcript (often ALL-CAPS with zero punctuation):\n"
+        "1. Restore natural punctuation (commas, periods, question marks), sentence boundaries, and proper capitalization.\n"
+        "2. Remove spoken fillers (um, uh, uhm, er, erm, you know, and 'like', 'I mean', 'sort of', 'kind of' when used as spoken fillers) and stutters or word repetitions.\n"
+        "3. Resolve obvious mid-sentence restarts cleanly.\n"
+        "4. NEVER invent words, NEVER answer questions, NEVER add commentary, and NEVER drop negations or factual content.\n"
+        f"5. {style_rule}\n"
+        "Output ONLY the cleaned transcript text with no surrounding quotes or explanations."
+    )
+
+
+class TeacherCleanupClient:
+    """OpenAI-compatible HTTP teacher cleanup client with JSONL caching and strict quality guards."""
+
+    def __init__(
+        self,
+        url: str = DEFAULT_TEACHER_URL,
+        model: str = DEFAULT_TEACHER_MODEL,
+        api_key: str = "",
+        cache_path: Path | None = None,
+        timeout_sec: float = 45.0,
+    ) -> None:
+        self.url = normalize_teacher_url(url)
+        self.model = model
+        self.api_key = api_key
+        self.cache_path = cache_path
+        self.timeout_sec = timeout_sec
+        self._cache: dict[tuple[str, str], str] = {}
+        self.api_calls = 0
+        self.cache_hits = 0
+        if self.cache_path is not None and self.cache_path.exists():
+            self._load_cache()
+
+    def _load_cache(self) -> None:
+        assert self.cache_path is not None
+        for line in self.cache_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            raw_t = rec.get("raw_text")
+            style = rec.get("style")
+            cleaned_t = rec.get("cleaned_text")
+            if isinstance(raw_t, str) and isinstance(style, str) and isinstance(cleaned_t, str):
+                self._cache[(raw_t, style)] = cleaned_t
+
+    def _save_cache_entry(self, raw_text: str, style: str, cleaned_text: str) -> None:
+        if self.cache_path is None:
+            return
+        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "raw_text": raw_text,
+            "style": style,
+            "cleaned_text": cleaned_text,
+            "model": self.model,
+        }
+        with self.cache_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            f.flush()
+
+    def _call_api(self, raw_text: str, style: str, retry_for_punct: bool = False) -> str:
+        user_msg = f"Raw transcript:\n{raw_text}"
+        if retry_for_punct:
+            user_msg += (
+                "\n\nIMPORTANT: This utterance is over 15 words long. Restore natural internal "
+                "punctuation (commas, periods, or question marks) between clauses and sentences "
+                "without inventing or dropping any factual words."
+            )
+        payload = {
+            "model": self.model,
+            "temperature": 0.0,
+            "messages": [
+                {"role": "system", "content": build_teacher_system_prompt(style)},
+                {"role": "user", "content": user_msg},
+            ],
+        }
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        req = urllib.request.Request(
+            self.url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        self.api_calls += 1
+        with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+            body = resp.read().decode("utf-8")
+        data = json.loads(body)
+        content = (data["choices"][0]["message"].get("content") or "").strip()
+        return prompts.post_process(content, style)
+
+    def clean(
+        self,
+        raw_text: str,
+        style: str = "POLISHED",
+        audit: dict[str, Any] | None = None,
+    ) -> tuple[str | None, str]:
+        """Cleans `raw_text` via cache or HTTP teacher, enforcing meaning & punctuation guards."""
+        style_norm = (style or "POLISHED").strip().upper()
+        cache_key = (raw_text, style_norm)
+        if cache_key in self._cache:
+            cached = self._cache[cache_key]
+            ok_mp, mp_reason = passes_meaning_preservation(raw_text, cached)
+            if ok_mp and has_adequate_internal_punctuation(cached):
+                self.cache_hits += 1
+                return cached, "cache_hit"
+
+        try:
+            cleaned = self._call_api(raw_text, style_norm, retry_for_punct=False)
+        except Exception as exc:
+            if audit is not None:
+                audit["rejected_teacher_error"] = audit.get("rejected_teacher_error", 0) + 1
+            return None, f"teacher_error:{type(exc).__name__}"
+
+        ok_mp, mp_reason = passes_meaning_preservation(raw_text, cleaned)
+        if not ok_mp:
+            if audit is not None:
+                audit["rejected_teacher_meaning"] = audit.get("rejected_teacher_meaning", 0) + 1
+            return None, f"rejected_teacher_meaning:{mp_reason}"
+
+        if not has_adequate_internal_punctuation(cleaned):
+            # Retry once with explicit internal-punctuation reminder
+            try:
+                cleaned_retry = self._call_api(raw_text, style_norm, retry_for_punct=True)
+            except Exception as exc:
+                if audit is not None:
+                    audit["rejected_teacher_no_punct"] = audit.get("rejected_teacher_no_punct", 0) + 1
+                return None, f"rejected_teacher_no_punct:{type(exc).__name__}"
+            ok_mp2, mp_reason2 = passes_meaning_preservation(raw_text, cleaned_retry)
+            if not ok_mp2:
+                if audit is not None:
+                    audit["rejected_teacher_meaning"] = audit.get("rejected_teacher_meaning", 0) + 1
+                return None, f"rejected_teacher_meaning:{mp_reason2}"
+            if not has_adequate_internal_punctuation(cleaned_retry):
+                if audit is not None:
+                    audit["rejected_teacher_no_punct"] = audit.get("rejected_teacher_no_punct", 0) + 1
+                return None, "rejected_teacher_no_punct"
+            cleaned = cleaned_retry
+
+        self._cache[cache_key] = cleaned
+        self._save_cache_entry(raw_text, style_norm, cleaned)
+        return cleaned, "ok"
+
+
 _REPAIR_ONLY_NEGATIONS = {"no", "not"}
+_POLARITY_NEGATIONS = {
+    "no",
+    "not",
+    "never",
+    "don't",
+    "doesn't",
+    "didn't",
+    "won't",
+    "can't",
+    "cannot",
+    "haven't",
+    "hasn't",
+    "hadn't",
+    "isn't",
+    "aren't",
+    "wasn't",
+    "weren't",
+    "shouldn't",
+    "wouldn't",
+    "couldn't",
+    "mustn't",
+}
 
 
 def passes_meaning_preservation(
@@ -150,32 +379,57 @@ def passes_meaning_preservation(
     clean_text: str,
     allow_restart: bool = False,
 ) -> tuple[bool, str]:
-    """Strict gate ensuring cleaning never drops meaning words or negations.
+    """Strict gate ensuring cleaning never drops meaning words/negations or hallucinates content.
 
     When `allow_restart=True` (restarts and soft self-corrections), retracted
     false-start words and repair-marker negations ('no', 'not') may be removed
     while real negations ('don't', 'won't', 'never', etc.) remain protected.
     """
-    raw_w = norm_words(raw_text)
+    ref_text = raw_text
+    if allow_restart:
+        matches = list(_FULL_CLAUSE_DISCARD_RE.finditer(raw_text))
+        if matches:
+            tail = raw_text[matches[-1].end():].strip(" ,.;:-")
+            if len(norm_words(tail)) >= 2:
+                ref_text = tail
+
+    raw_w = norm_words(ref_text)
     clean_w = norm_words(clean_text)
     if len(clean_w) < 2:
         return False, "too_short"
     min_len_ratio = 0.25 if allow_restart else 0.45
     if len(clean_w) < len(raw_w) * min_len_ratio:
         return False, "excessive_drop"
-    raw_neg = negations_in(raw_text)
+    if len(clean_w) > max(int(len(raw_w) * 1.35) + 2, len(raw_w) + 4):
+        return False, "excessive_addition"
+    raw_neg_all = negations_in(ref_text)
+    raw_neg = raw_neg_all - _REPAIR_ONLY_NEGATIONS if allow_restart else raw_neg_all
     clean_neg = negations_in(clean_text)
-    if allow_restart:
-        raw_neg = raw_neg - _REPAIR_ONLY_NEGATIONS
-    if not raw_neg.issubset(clean_neg):
-        return False, f"dropped_negation:{sorted(raw_neg - clean_neg)}"
-    raw_c = content_words(raw_text)
+    dropped_neg = raw_neg - clean_neg
+    if dropped_neg:
+        # Allow collapsing stuttered/restarted negations (e.g. "we don't we're not" -> "We're not")
+        # when raw has >= 2 negations, every dropped negation is a core polarity negation,
+        # and clean still preserves at least one core polarity negation.
+        preserved_polarity = (
+            len(raw_neg_all) >= 2
+            and len(clean_neg) >= 1
+            and dropped_neg.issubset(_POLARITY_NEGATIONS)
+            and bool(clean_neg & _POLARITY_NEGATIONS)
+        )
+        if not preserved_polarity:
+            return False, f"dropped_negation:{sorted(dropped_neg)}"
+    raw_c = content_words(ref_text)
     clean_c = content_words(clean_text)
     if raw_c:
         retained = len(raw_c & clean_c) / len(raw_c)
         min_ret = 0.40 if allow_restart else 0.85
         if retained < min_ret:
             return False, f"low_content_retention:{retained:.2f}"
+    if clean_c:
+        novel_c = clean_c - raw_c
+        precision = len(raw_c & clean_c) / len(clean_c)
+        if len(novel_c) >= 2 and precision < 0.80:
+            return False, f"hallucinated_content:{sorted(novel_c)[:5]}"
     return True, "ok"
 
 
@@ -206,6 +460,22 @@ class EvalOverlapGuard:
                     self.eval_audio_paths.add(str(p.resolve()))
                     self.eval_audio_names.add(p.name)
 
+    def add_text(self, text: str) -> None:
+        if not text:
+            return
+        nt = norm_text(text)
+        if not nt:
+            return
+        self.eval_texts.add(nt)
+        ws = set(nt.split())
+        if len(ws) >= 4:
+            self.eval_word_sets.append(ws)
+
+    def add_audio(self, path: str | Path) -> None:
+        p = Path(path)
+        self.eval_audio_paths.add(str(p.resolve()))
+        self.eval_audio_names.add(p.name)
+
     def overlaps_audio(self, path: str | Path) -> bool:
         p = Path(path)
         return str(p.resolve()) in self.eval_audio_paths or p.name in self.eval_audio_names
@@ -221,6 +491,115 @@ class EvalOverlapGuard:
                 if union and (len(ws & ews) / union) >= 0.85:
                     return True
         return False
+
+
+_PROPER_NOUN_IGNORE = {
+    "i", "i'm", "i've", "i'll", "i'd", "i'ma",
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    "mon", "tue", "tues", "wed", "thu", "thur", "thurs", "fri", "sat", "sun",
+    "january", "february", "march", "april", "may", "june", "july",
+    "august", "september", "october", "november", "december",
+    "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+    "ok", "okay", "am", "pm", "tv", "mr", "mrs", "ms", "dr", "prof", "st", "jr", "sr",
+}
+
+
+def _extract_proper_nouns(sentence: str) -> list[str]:
+    """Extracts mid-sentence capitalized tokens/multi-word proper nouns.
+
+    Ignores sentence-initial tokens (index 0 and immediately after . ! ?),
+    pronoun 'I' and its contractions ('I'm', 'I've', 'I'll', 'I'd'), and days/months.
+    """
+    text = (sentence or "").strip()
+    if not text or text.isupper():
+        return []
+    raw_tokens = text.split()
+    if len(raw_tokens) < 2:
+        return []
+
+    found: list[str] = []
+    cur_span: list[str] = []
+    at_sentence_start = True
+
+    def flush_span() -> None:
+        if cur_span:
+            phrase = " ".join(cur_span)
+            found.append(phrase)
+            cur_span.clear()
+
+    for idx, raw_tok in enumerate(raw_tokens):
+        had_leading_quote_or_punct = bool(re.match(r'^["\'“‘(\[]+', raw_tok))
+        ends_sentence = bool(re.search(r'[.!?]["\'”’)\]]*$', raw_tok))
+        has_break_punct = bool(re.search(r'[,.;:!?()\[\]{}"“”]$', raw_tok))
+
+        core = re.sub(r'^[^A-Za-z0-9]+|[^A-Za-z0-9]+$', '', raw_tok)
+        # Strip trailing possessive 's / ’s
+        core = re.sub(r"['’]s$", "", core)
+
+        is_cap = (
+            idx > 0
+            and not at_sentence_start
+            and len(core) >= 2
+            and core[0].isupper()
+            and any(ch.isalpha() for ch in core)
+            and core.lower() not in _PROPER_NOUN_IGNORE
+            and not (core.isupper() and len(core) > 5)
+        )
+
+        if is_cap:
+            if had_leading_quote_or_punct and cur_span:
+                flush_span()
+            cur_span.append(core)
+            if has_break_punct or len(cur_span) >= 4:
+                flush_span()
+        else:
+            flush_span()
+
+        at_sentence_start = ends_sentence
+
+    flush_span()
+
+    # Deduplicate case-insensitively while preserving first occurrence
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for name in found:
+        key = name.lower()
+        if key not in seen and key in text.lower():
+            seen.add(key)
+            deduped.append(name)
+    return deduped
+
+
+def _split_names_and_distractors(
+    rng: random.Random,
+    real_names: list[str],
+    distractors: list[str],
+) -> tuple[list[str], list[str]]:
+    """Splits real proper nouns and distractors across dictionary and screen_names like Android."""
+    dictionary: list[str] = []
+    screen_names: list[str] = []
+
+    names_copy = list(real_names)
+    rng.shuffle(names_copy)
+    if len(names_copy) == 1:
+        if rng.random() < 0.5:
+            dictionary.append(names_copy[0])
+        else:
+            screen_names.append(names_copy[0])
+    elif len(names_copy) >= 2:
+        split_at = max(1, len(names_copy) // 2)
+        dictionary.extend(names_copy[:split_at])
+        screen_names.extend(names_copy[split_at:])
+
+    dist_copy = list(distractors)
+    rng.shuffle(dist_copy)
+    d_split = len(dist_copy) // 2
+    dictionary.extend(dist_copy[:d_split])
+    screen_names.extend(dist_copy[d_split:])
+
+    rng.shuffle(dictionary)
+    rng.shuffle(screen_names)
+    return dictionary, screen_names
 
 
 # -----------------------------------------------------------------------------
@@ -242,6 +621,15 @@ _TECH_TERMS = [
     "Docker", "SQLite", "DuckDB", "Redis", "Prometheus", "Grafana",
 ]
 
+# Hyphenated, mixed-case, and multi-word brand/tech terms that must keep exact spelling
+_BRAND_HYPHEN_TERMS = [
+    "Even-G2", "LFM3-Audio", "LiteRT-LM", "Qwen3-0.6B", "Mac mini",
+    "Wispr Flow", "RunPod", "GPT-4o", "Claude-3.7", "Llama-3.2",
+    "Whisper-v3", "USB-C", "Wi-Fi", "Next.js", "PyTorch-2.5",
+    "Android-15", "Pixel-9", "ONNX-Runtime", "Hugging Face", "OpenAI",
+    "DeepSeek-R1", "Gemini-2.5", "Parakeet-TDT", "Q4_K_M",
+]
+
 _CITIES = [
     "Fremont", "Sunnyvale", "Cupertino", "Milpitas", "Dublin", "Livermore",
     "Palo Alto", "Mountain View", "Oakland", "Seattle", "Bengaluru", "Pune",
@@ -253,6 +641,35 @@ _DISTRACTORS = [
     "Kinesis", "Airflow", "Srinivas", "Prashanth", "Varanasi", "Nagpur",
     "Kafka", "Envoy", "Istio", "Pulumi", "Celery", "Milvus", "Qdrant",
     "LangGraph", "Bharath", "Deepika", "Gaurav", "Harshita",
+    "Meenakshi", "Chandigarh", "Trivandrum", "Datadog", "Snowflake",
+    "Temporal", "Bazel", "Buildkite", "SvelteKit", "Tailwind",
+]
+
+# Action phrases for unmarked conversational mid-sentence pivots (short old action, rich new action)
+_PIVOT_OLD_ACTIONS = [
+    "waiting around",
+    "patching it tonight",
+    "emailing the whole list",
+    "rewriting the config",
+    "changing the layout",
+    "splitting the branch",
+    "running the slow build",
+    "booking a taxi",
+    "pushing it early",
+    "merging that draft",
+]
+
+_PIVOT_NEW_ACTIONS = [
+    "deploy the {topic} fix to {env} before {day1}",
+    "review the {topic} numbers with {person} before {day1}",
+    "run the {tech} benchmark in {env} with {person}",
+    "keep the {topic} rollout on {env} until {day2}",
+    "send {person} the {tech} summary before {day1}",
+    "test {tech} against {tech2} in {env} first",
+    "meet {person} near {city} after the {topic} review",
+    "ship the {topic} update to {env} right after lunch",
+    "share the {topic} notes with {person} on {day1}",
+    "verify the {tech} logs on {env} before {day2}",
 ]
 
 _FILLER_CLAUSES = [
@@ -773,27 +1190,28 @@ def make_synthetic_specs(
 ) -> list[dict[str, Any]]:
     """Generates `count` diverse, zero-noise synthetic cleanup pairs."""
     rng = random.Random(seed)
-    # Synthetic shares matching overall dataset targets (73.5% synthetic total):
-    # multi_sentence_punct ~25.5%, names_dict 16%, fillers 8%, restarts 7%,
-    # numbers_digits 7%, no_chat_guard 6%, casual_vs_polished 4%.
+    # Rebalanced v4 synthetic shares (52.0 total weight -> 52% of full dataset):
+    # names_dict 13.5, restarts 11.0, multi_sentence_punct 11.0,
+    # fillers 5.5, numbers_digits 5.0, no_chat_guard 3.5, casual_vs_polished 2.5.
     categories = [
-        "multi_sentence_punct",
         "names_dict",
-        "fillers",
         "restarts",
+        "multi_sentence_punct",
+        "fillers",
         "numbers_digits",
         "no_chat_guard",
         "casual_vs_polished",
     ]
-    weights = [25.5, 16.0, 8.0, 7.0, 7.0, 6.0, 4.0]
+    weights = [13.5, 11.0, 11.0, 5.5, 5.0, 3.5, 2.5]
     cat_schedule = _allocate_quotas(count, categories, weights)
     rng.shuffle(cat_schedule)
 
     specs: list[dict[str, Any]] = []
     seen_targets: set[str] = set()
     sched_idx = 0
+    restart_counter = 0
     attempts = 0
-    max_attempts = max(count * 30, 600)
+    max_attempts = max(count * 35, 800)
 
     while len(specs) < count and attempts < max_attempts:
         attempts += 1
@@ -805,6 +1223,8 @@ def make_synthetic_specs(
         person2 = rng.choice([p for p in _PEOPLE if p != person])
         tech = rng.choice(_TECH_TERMS)
         tech2 = rng.choice([t for t in _TECH_TERMS if t != tech])
+        brand = rng.choice(_BRAND_HYPHEN_TERMS)
+        brand2 = rng.choice([b for b in _BRAND_HYPHEN_TERMS if b != brand])
         city = rng.choice(_CITIES)
         city2 = rng.choice([c for c in _CITIES if c != city])
         topic = rng.choice(_TOPICS)
@@ -816,9 +1236,11 @@ def make_synthetic_specs(
         screen_names: list[str] = []
         must_remove: list[str] = []
         must_keep: list[str] = []
+        exact_keep: list[str] = []
         distractors: list[str] = []
         has_soft_corr = False
         tts_rate = "+0%"
+        sub_category = cat
 
         if cat == "multi_sentence_punct":
             (
@@ -861,53 +1283,171 @@ def make_synthetic_specs(
             must_keep = [w for w in [person, city, topic.split()[0]] if w.lower() in target.lower()]
 
         elif cat == "restarts":
-            variant = rng.randint(0, 4)
-            marker = rng.choice(["actually no", "wait no", "sorry", "I mean", "scratch that", "no wait"])
-            if variant == 0:
-                h1, h2 = rng.choice([(2, 4), (3, 5), (9, 11), (10, 1)])
-                m2 = rng.choice(["00", "15", "30", "45"])
-                t2 = f"{h2}:{m2}"
-                spoken = f"Let's move the standup to {day1} at {h1}, {marker}, make it {day2} at {t2}."
-                target = prompts.post_process(f"Let's move the standup to {day2} at {t2}.", style)
-                must_remove = [day1, marker]
-                must_keep = [day2, t2]
-            elif variant == 1:
-                spoken = f"Assign the {topic} ticket to {person}, {marker}, {person2}, before lunch."
-                target = prompts.post_process(f"Assign the {topic} ticket to {person2} before lunch.", style)
-                screen_names = [person, person2]
-                must_remove = [person, marker]
-                must_keep = [person2, "ticket"]
-            elif variant == 2:
-                spoken = f"We should deploy on {tech}, {marker}, let's keep it on {tech2} for now."
-                target = prompts.post_process(f"Let's keep it on {tech2} for now.", style)
-                dictionary = [tech, tech2]
-                must_remove = [tech, marker]
-                must_keep = [tech2]
-            elif variant == 3:
-                amt1 = rng.choice([120, 250, 400, 600])
-                amt2 = amt1 + rng.choice([50, 75, 150, 200])
-                spoken = f"Cap the monthly spend at {amt1} dollars, {marker}, make that {amt2} dollars."
-                target = prompts.post_process(f"Cap the monthly spend at ${amt2}.", style)
-                must_remove = [str(amt1), marker]
-                must_keep = [str(amt2), "spend"]
+            # ~50% explicit restarts, ~50% unmarked conversational mid-sentence pivots
+            use_unmarked = (restart_counter % 2 == 1)
+            if not use_unmarked:
+                sub_category = "restarts_explicit"
+                variant = rng.randint(0, 7)
+                marker = rng.choice(["actually no", "wait no", "sorry", "I mean", "scratch that", "no wait"])
+                if variant == 0:
+                    h1, h2 = rng.choice([(2, 4), (3, 5), (9, 11), (10, 1), (8, 10), (1, 3)])
+                    m2 = rng.choice(["00", "15", "30", "45"])
+                    t2 = f"{h2}:{m2}"
+                    spoken = f"Let's move the {topic} sync to {day1} at {h1}, {marker}, make it {day2} at {t2}."
+                    target = prompts.post_process(f"Let's move the {topic} sync to {day2} at {t2}.", style)
+                    must_remove = [day1, marker]
+                    must_keep = [day2, t2]
+                elif variant == 1:
+                    # Inline person slot-correction WITHOUT trailing comma after cue ("X, sorry Y,")
+                    cue = rng.choice(["sorry", "I mean"])
+                    spoken = f"Send the {topic} notes to {person}, {cue} {person2}, before {day1}."
+                    target = prompts.post_process(f"Send the {topic} notes to {person2} before {day1}.", style)
+                    screen_names = [person, person2]
+                    must_remove = [person, cue]
+                    must_keep = [person2, "notes"]
+                elif variant == 2:
+                    # Inline day/date slot-correction WITHOUT trailing comma after cue
+                    if rng.random() < 0.5:
+                        month = rng.choice(["April", "May", "June", "July", "August", "October", "November"])
+                        d1, d2 = rng.choice(
+                            [("4th", "6th"), ("8th", "14th"), ("11th", "15th"), ("17th", "19th"), ("21st", "24th")]
+                        )
+                        spoken = f"Reserve the {topic} venue for {month} {d1}, I mean {month} {d2}, in the afternoon."
+                        target = prompts.post_process(
+                            f"Reserve the {topic} venue for {month} {d2} in the afternoon.", style
+                        )
+                        must_remove = [d1, "I mean"]
+                        must_keep = [month, d2, "afternoon"]
+                    else:
+                        cue = rng.choice(["I mean", "sorry"])
+                        spoken = f"Schedule the {topic} review for {day1}, {cue} {day2}, right after lunch."
+                        target = prompts.post_process(
+                            f"Schedule the {topic} review for {day2} right after lunch.", style
+                        )
+                        must_remove = [day1, cue]
+                        must_keep = [day2, "lunch"]
+                elif variant == 3:
+                    # Full-clause discard with "wait no, scratch that" -> drops first clause completely
+                    spoken = f"I think we should use {tech}, wait no, scratch that, let's go with {tech2}."
+                    target = prompts.post_process(f"Let's go with {tech2}.", style)
+                    dictionary = [tech, tech2]
+                    must_remove = [tech, "wait no", "scratch that"]
+                    must_keep = [tech2]
+                elif variant == 4:
+                    # Full-clause discard with "scratch that" / "never mind" in engineering/planning contexts
+                    if rng.random() < 0.5:
+                        spoken = (
+                            f"We could deploy the {topic} on {tech}, wait no, scratch that, "
+                            f"let's run it on {tech2} in {env}."
+                        )
+                        target = prompts.post_process(f"Let's run it on {tech2} in {env}.", style)
+                        dictionary = [tech, tech2]
+                        must_remove = [tech, "wait no", "scratch that"]
+                        must_keep = [tech2, env]
+                    else:
+                        spoken = (
+                            f"Push the {topic} review to {day1}, wait never mind, "
+                            f"keep it on {day2} for {person}."
+                        )
+                        target = prompts.post_process(f"Keep it on {day2} for {person}.", style)
+                        screen_names = [person]
+                        must_remove = [day1, "never mind"]
+                        must_keep = [day2, person]
+                elif variant == 5:
+                    amt1 = rng.choice([120, 180, 250, 320, 400, 600])
+                    amt2 = amt1 + rng.choice([40, 50, 75, 125, 150, 200])
+                    spoken = f"Cap the {topic} spend at {amt1} dollars, {marker}, make that {amt2} dollars for {person}."
+                    target = prompts.post_process(f"Cap the {topic} spend at ${amt2} for {person}.", style)
+                    screen_names = [person]
+                    must_remove = [str(amt1), marker]
+                    must_keep = [str(amt2), "spend"]
+                elif variant == 6:
+                    spoken = f"Book the {topic} review in {city}, {marker}, let's do {city2} on {day1} instead."
+                    target = prompts.post_process(f"Let's do the {topic} review in {city2} on {day1} instead.", style)
+                    dictionary = [city, city2]
+                    must_remove = [city, marker]
+                    must_keep = [city2, "instead"]
+                else:
+                    # Inline "sorry" slot-fix for recipient/location without comma after "sorry"
+                    spoken = f"Assign the {topic} ticket to {person}, sorry {person2}, before {day1}."
+                    target = prompts.post_process(f"Assign the {topic} ticket to {person2} before {day1}.", style)
+                    screen_names = [person, person2]
+                    must_remove = [person, "sorry"]
+                    must_keep = [person2, "ticket"]
             else:
-                spoken = f"Book the offsite in {city}, {marker}, let's do {city2} instead."
-                target = prompts.post_process(f"Let's do the offsite in {city2} instead.", style)
-                dictionary = [city, city2]
-                must_remove = [city, marker]
-                must_keep = [city2, "instead"]
+                sub_category = "restarts_unmarked"
+                variant = rng.randint(0, 6)
+                ctx_p = dict(
+                    person=person, person2=person2, tech=tech, tech2=tech2,
+                    city=city, city2=city2, topic=topic, env=env, day1=day1, day2=day2,
+                )
+                old_action = rng.choice(_PIVOT_OLD_ACTIONS)
+                new_action = rng.choice(_PIVOT_NEW_ACTIONS).format(**ctx_p)
+                if variant == 0:
+                    spoken = f"Instead of {old_action}, yeah you're right, let's {new_action}."
+                    target = prompts.post_process(f"Yeah, you're right, let's {new_action}.", style)
+                    must_remove = ["instead of"]
+                    must_keep = ["right"]
+                elif variant == 1:
+                    spoken = f"Can we... let's actually {new_action} instead."
+                    target = prompts.post_process(f"Let's actually {new_action} instead.", style)
+                    must_remove = ["can we"]
+                    must_keep = ["instead"]
+                elif variant == 2:
+                    spoken = f"I was going to {old_action}, well actually let's just {new_action}."
+                    target = prompts.post_process(f"Let's just {new_action}.", style)
+                    must_remove = ["was going to"]
+                    must_keep = ["just"]
+                elif variant == 3:
+                    spoken = f"Send {person} the... put the {topic} update in {env} before {day1} first."
+                    target = prompts.post_process(f"Put the {topic} update in {env} before {day1} first.", style)
+                    screen_names = [person]
+                    must_remove = [person]
+                    must_keep = [env, day1, "first"]
+                elif variant == 4:
+                    spoken = f"Let's check {tech} on... no, let's run {tech2} through {env} for the {topic} first."
+                    target = prompts.post_process(f"Let's run {tech2} through {env} for the {topic} first.", style)
+                    dictionary = [tech, tech2]
+                    must_remove = [tech]
+                    must_keep = [tech2, env]
+                elif variant == 5:
+                    spoken = f"Wait, if we... okay, let's ship the {topic} update to {person} before {day1}."
+                    target = prompts.post_process(f"Okay, let's ship the {topic} update to {person} before {day1}.", style)
+                    screen_names = [person]
+                    must_remove = ["wait"]
+                    must_keep = [person, day1]
+                else:
+                    spoken = f"Should I ping {person2} about... let's just post the {tech} metrics in {env} for {person} on {day1}."
+                    target = prompts.post_process(
+                        f"Let's just post the {tech} metrics in {env} for {person} on {day1}.", style
+                    )
+                    dictionary = [tech]
+                    screen_names = [person, person2]
+                    must_remove = [person2]
+                    must_keep = [tech, person, env]
+                if not dictionary and tech in target:
+                    dictionary = [tech]
+                if not screen_names and person in target:
+                    screen_names = [person]
+
+            ok_mp, _ = passes_meaning_preservation(spoken, target, allow_restart=True)
+            if not ok_mp:
+                continue
 
         elif cat == "numbers_digits":
-            variant = rng.randint(0, 4)
+            variant = rng.randint(0, 5)
             if variant == 0:
                 num_pairs = [
-                    ("two oh eight", "208"), ("three fourteen", "314"),
-                    ("four oh five", "405"), ("five twenty two", "522"),
-                    ("one eighty seven", "187"), ("six forty nine", "649"),
+                    ("one oh four", "104"), ("one oh seven", "107"),
+                    ("two oh eight", "208"), ("three oh nine", "309"),
+                    ("three fourteen", "314"), ("four oh five", "405"),
+                    ("five twenty two", "522"), ("one eighty seven", "187"),
+                    ("six forty nine", "649"),
                 ]
                 sp_num, dg_num = rng.choice(num_pairs)
-                spoken = f"Verify build {sp_num} before tagging {env}."
-                target = prompts.post_process(f"Verify build {dg_num} before tagging {env}.", style)
+                spoken = f"Verify build {sp_num} for {person} before tagging {env} on {day1}."
+                target = prompts.post_process(f"Verify build {dg_num} for {person} before tagging {env} on {day1}.", style)
+                screen_names = [person]
                 must_keep = ["build", dg_num]
             elif variant == 1:
                 time_pairs = [
@@ -916,8 +1456,8 @@ def make_synthetic_specs(
                     ("eleven thirty AM", "11:30 AM"),
                 ]
                 sp_t, dg_t = rng.choice(time_pairs)
-                spoken = f"Can we sync with {person} at {sp_t} on {day1}?"
-                target = f"Can we sync with {person} at {dg_t} on {day1}?"
+                spoken = f"Can we sync with {person} about the {topic} at {sp_t} on {day1}?"
+                target = f"Can we sync with {person} about the {topic} at {dg_t} on {day1}?"
                 screen_names = [person]
                 must_keep = [person, dg_t]
             elif variant == 2:
@@ -928,8 +1468,9 @@ def make_synthetic_specs(
                     ("ninety nine dollars and ninety five cents", "$99.95"),
                 ]
                 sp_p, dg_p = rng.choice(price_pairs)
-                spoken = f"Expense {sp_p} for the team lunch in {city}."
-                target = prompts.post_process(f"Expense {dg_p} for the team lunch in {city}.", style)
+                spoken = f"Expense {sp_p} for the {person} team lunch in {city} on {day1}."
+                target = prompts.post_process(f"Expense {dg_p} for the {person} team lunch in {city} on {day1}.", style)
+                screen_names = [person]
                 must_keep = [dg_p.lstrip("$"), city]
             elif variant == 3:
                 room_pairs = [
@@ -939,10 +1480,11 @@ def make_synthetic_specs(
                     ("five dash eight three zero", "5-830"),
                 ]
                 sp_r, dg_r = rng.choice(room_pairs)
-                spoken = f"We moved the interview to conference room {sp_r}."
-                target = prompts.post_process(f"We moved the interview to conference room {dg_r}.", style)
+                spoken = f"We moved {person}'s {topic} review to conference room {sp_r} on {day1}."
+                target = prompts.post_process(f"We moved {person}'s {topic} review to conference room {dg_r} on {day1}.", style)
+                screen_names = [person]
                 must_keep = ["room", dg_r]
-            else:
+            elif variant == 4:
                 pct_pairs = [
                     ("ninety four percent", "94%"),
                     ("seventy eight percent", "78%"),
@@ -950,36 +1492,146 @@ def make_synthetic_specs(
                     ("sixty two percent", "62%"),
                 ]
                 sp_pct, dg_pct = rng.choice(pct_pairs)
-                spoken = f"Cache hit rate climbed to {sp_pct} after the {tech} tweak."
-                target = prompts.post_process(f"Cache hit rate climbed to {dg_pct} after the {tech} tweak.", style)
+                spoken = f"Cache hit rate climbed to {sp_pct} after {person}'s {tech} tweak in {env}."
+                target = prompts.post_process(
+                    f"Cache hit rate climbed to {dg_pct} after {person}'s {tech} tweak in {env}.", style
+                )
                 dictionary = [tech]
+                screen_names = [person]
                 must_keep = [dg_pct, tech]
+            else:
+                # Spoken multi-digit weights & measurements ("one fifty nine pounds" -> "159 pounds")
+                if rng.random() < 0.65:
+                    wt_pairs = [
+                        ("one fifty nine pounds", "159 pounds", "159"),
+                        ("one sixty four pounds", "164 pounds", "164"),
+                        ("one forty two pounds", "142 pounds", "142"),
+                        ("one seventy eight pounds", "178 pounds", "178"),
+                        ("one eighty five pounds", "185 pounds", "185"),
+                    ]
+                    sp_m, dg_m, dg_tok = rng.choice(wt_pairs)
+                    spoken = f"The clinic logged {person}'s weight at {sp_m} during the {day1} checkup in {city}."
+                    target = prompts.post_process(
+                        f"The clinic logged {person}'s weight at {dg_m} during the {day1} checkup in {city}.", style
+                    )
+                    screen_names = [person]
+                    must_keep = [person, dg_tok, "pounds"]
+                else:
+                    ms_pairs = [
+                        ("two fifteen milliseconds", "215 milliseconds", "215"),
+                        ("three forty milliseconds", "340 milliseconds", "340"),
+                        ("one twenty eight milliseconds", "128 milliseconds", "128"),
+                        ("four sixty five milliseconds", "465 milliseconds", "465"),
+                    ]
+                    sp_m, dg_m, dg_tok = rng.choice(ms_pairs)
+                    spoken = f"Latency for the {topic} dropped to {sp_m} in {env} after {person}'s {tech} patch."
+                    target = prompts.post_process(
+                        f"Latency for the {topic} dropped to {dg_m} in {env} after {person}'s {tech} patch.", style
+                    )
+                    dictionary = [tech]
+                    screen_names = [person]
+                    must_keep = [person, dg_tok, tech]
 
         elif cat == "names_dict":
             filler = rng.choice(["um", "uh", ""])
             mid = f", {filler}, " if filler else " "
-            spoken = (
-                f"Ask {person} to check {tech} and {tech2}{mid}"
-                f"before the {city} launch on {day1}."
-            )
-            target = prompts.post_process(
-                f"Ask {person} to check {tech} and {tech2} before the {city} launch on {day1}.",
-                style,
-            )
-            distractors = _pick_disjoint_distractors(rng, target, count=6)
-            dictionary = [tech, tech2] + distractors[:3]
-            screen_names = [person, city] + distractors[3:]
-            rng.shuffle(dictionary)
-            rng.shuffle(screen_names)
-            must_remove = [filler] if filler else []
-            must_keep = [person, tech, tech2, city]
+            # >=55% exercise hyphenated / mixed-case / multi-word brand terms with exact spelling
+            r_nd = rng.random()
+            if r_nd < 0.12:
+                # Negative-distractor-only row: none of the dictionary/screen_names appear in speech
+                sub_category = "names_dict_neg"
+                spoken = f"Remind me to finish the {topic} checklist{mid}before the {env} deploy on {day1}."
+                target = prompts.post_process(
+                    f"Remind me to finish the {topic} checklist before the {env} deploy on {day1}.", style
+                )
+                distractors = _pick_disjoint_distractors(rng, target, count=6)
+                dictionary, screen_names = _split_names_and_distractors(rng, [], distractors)
+                must_remove = [filler] if filler else []
+                must_keep = [env, day1]
+            elif r_nd < 0.68:
+                sub_category = "names_dict_brand"
+                tpl_idx = rng.randint(0, 4)
+                if tpl_idx == 0:
+                    spoken = (
+                        f"Ask {person} to benchmark {brand} against {brand2}{mid}"
+                        f"for the {topic} on {day1}."
+                    )
+                    target = prompts.post_process(
+                        f"Ask {person} to benchmark {brand} against {brand2} for the {topic} on {day1}.",
+                        style,
+                    )
+                    used_names = [brand, brand2, person]
+                    exact_keep = [brand, brand2, person]
+                elif tpl_idx == 1:
+                    spoken = (
+                        f"Did {person} test {brand} with {tech}{mid}"
+                        f"before pushing to {env}?"
+                    )
+                    target = f"Did {person} test {brand} with {tech} before pushing to {env}?"
+                    used_names = [brand, tech, person]
+                    exact_keep = [brand, tech, person]
+                elif tpl_idx == 2:
+                    spoken = (
+                        f"We're testing {brand} alongside {brand2}{mid}"
+                        f"to profile the {topic} in {city}."
+                    )
+                    target = prompts.post_process(
+                        f"We're testing {brand} alongside {brand2} to profile the {topic} in {city}.",
+                        style,
+                    )
+                    used_names = [brand, brand2, city]
+                    exact_keep = [brand, brand2, city]
+                elif tpl_idx == 3:
+                    spoken = (
+                        f"Tell {person} that {brand} fixed the {topic} bug{mid}"
+                        f"and we'll tag {env} on {day1}."
+                    )
+                    target = prompts.post_process(
+                        f"Tell {person} that {brand} fixed the {topic} bug and we'll tag {env} on {day1}.",
+                        style,
+                    )
+                    used_names = [brand, person]
+                    exact_keep = [brand, person]
+                else:
+                    spoken = (
+                        f"Compare {brand} and {tech}{mid}"
+                        f"with {person} before the {city} demo on {day1}."
+                    )
+                    target = prompts.post_process(
+                        f"Compare {brand} and {tech} with {person} before the {city} demo on {day1}.",
+                        style,
+                    )
+                    used_names = [brand, tech, person, city]
+                    exact_keep = [brand, tech, person, city]
+                distractors = _pick_disjoint_distractors(rng, target, count=5)
+                dictionary, screen_names = _split_names_and_distractors(rng, used_names, distractors)
+                must_remove = [filler] if filler else []
+                must_keep = list(used_names)
+            else:
+                sub_category = "names_dict_standard"
+                spoken = (
+                    f"Ask {person} to check {tech} and {tech2}{mid}"
+                    f"before the {city} launch on {day1}."
+                )
+                target = prompts.post_process(
+                    f"Ask {person} to check {tech} and {tech2} before the {city} launch on {day1}.",
+                    style,
+                )
+                distractors = _pick_disjoint_distractors(rng, target, count=6)
+                dictionary = [tech, tech2] + distractors[:3]
+                screen_names = [person, city] + distractors[3:]
+                rng.shuffle(dictionary)
+                rng.shuffle(screen_names)
+                must_remove = [filler] if filler else []
+                must_keep = [person, tech, tech2, city]
+                exact_keep = [person, tech, tech2, city]
 
         elif cat == "casual_vs_polished":
             style = "CASUAL" if (len(specs) % 2 == 0) else "POLISHED"
             if style == "CASUAL":
-                spoken = f"Hey {person}, um, running ten minutes late to {city}, grab coffee without me."
+                spoken = f"Hey {person}, um, running ten minutes late to {city} for the {topic}, grab coffee without me."
                 target = prompts.post_process(
-                    f"Hey {person}, running 10 minutes late to {city}, grab coffee without me.",
+                    f"Hey {person}, running 10 minutes late to {city} for the {topic}, grab coffee without me.",
                     "CASUAL",
                 )
                 must_remove = ["um"]
@@ -1021,13 +1673,20 @@ def make_synthetic_specs(
         if any(d.lower() in target.lower() for d in distractors):
             continue
 
+        # Ensure must_remove tokens truly never appear in target
+        must_remove = [
+            tok for tok in dict.fromkeys(must_remove)
+            if tok and not re.search(r"(?<![a-z0-9])" + re.escape(tok.lower()) + r"(?![a-z0-9])", target.lower())
+        ]
+
         sys_prompt = prompts.full_system_prompt(style, dictionary=dictionary, screen_names=screen_names)
-        uid_src = f"{cat}:{voice}:{spoken}" if tts_rate == "+0%" else f"{cat}:{voice}:{tts_rate}:{spoken}"
+        uid_src = f"{sub_category}:{voice}:{spoken}" if tts_rate == "+0%" else f"{sub_category}:{voice}:{tts_rate}:{spoken}"
         uid = hashlib.sha1(uid_src.encode("utf-8")).hexdigest()[:10]
         specs.append(
             {
-                "id": f"synth_{cat}_{len(specs)+1:05d}_{uid}",
+                "id": f"synth_{sub_category}_{len(specs)+1:05d}_{uid}",
                 "category": cat,
+                "sub_category": sub_category,
                 "source": "edge_tts",
                 "voice": voice,
                 "rate": tts_rate,
@@ -1039,10 +1698,13 @@ def make_synthetic_specs(
                 "distractors": distractors,
                 "must_remove": must_remove,
                 "must_keep": must_keep,
+                "exact_keep": exact_keep,
                 "has_soft_correction": has_soft_corr,
                 "system_prompt": sys_prompt,
             }
         )
+        if cat == "restarts":
+            restart_counter += 1
         sched_idx += 1
     return specs
 
@@ -1093,6 +1755,240 @@ def _convert_file_to_flac_16k(src_audio: Path, out_flac: Path, ffmpeg_bin: str) 
     return round(info.duration, 2)
 
 
+def _convert_file_to_wav_16k(src_audio: Path, out_wav: Path, ffmpeg_bin: str) -> float:
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            str(src_audio),
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-sample_fmt",
+            "s16",
+            str(out_wav),
+        ],
+        check=True,
+    )
+    info = sf.info(str(out_wav))
+    return round(info.duration, 2)
+
+
+def _normalize_user_style(raw_style: Any) -> str:
+    s = str(raw_style or "POLISHED").strip().upper()
+    if s in ("VERBATIM", "CASUAL", "POLISHED"):
+        return s
+    return "POLISHED"
+
+
+def load_user_recordings_zip(
+    zip_path: Path,
+    out_dir: Path,
+    out_audio_dir: Path,
+    overlap_guard: EvalOverlapGuard,
+    ffmpeg_bin: str,
+    dry_run: bool,
+    seed: int,
+    audit: dict[str, Any],
+) -> tuple[list[dict[str, Any]], int]:
+    """Ingests a Hearsay recordings export zip (`exportLabeled` or paired audio+json/txt).
+
+    Deterministically splits 70% into `real_user_clean` training rows (16 kHz mono FLAC)
+    and 30% into held-out `out_dir / "user_eval_manifest.jsonl"`, registering all held-out
+    eval texts/audio with `overlap_guard` so user eval clips never leak into training.
+    """
+    if not zip_path.exists():
+        raise FileNotFoundError(f"--user-recordings-zip not found: {zip_path}")
+
+    supported_exts = {".wav", ".flac", ".m4a"}
+    clips: list[dict[str, Any]] = []
+
+    with tempfile.TemporaryDirectory(prefix="hearsay_user_zip_") as tmpdir_str:
+        tmpdir = Path(tmpdir_str)
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            zf.extractall(tmpdir)
+
+        # Prefer Hearsay RecordingStore.exportLabeled() layout (`manifest.jsonl` + `clips/<id>.wav`)
+        manifest_candidates = sorted(tmpdir.rglob("manifest.jsonl"))
+        if manifest_candidates:
+            mf = manifest_candidates[0]
+            base_dir = mf.parent
+            for idx, line in enumerate(mf.read_text(encoding="utf-8").splitlines()):
+                if not line.strip():
+                    continue
+                rec = json.loads(line)
+                gold = (rec.get("gold") or rec.get("target") or rec.get("text") or "").strip()
+                if not gold:
+                    continue
+                rel_audio = rec.get("audio") or rec.get("wav") or ""
+                audio_file = (base_dir / rel_audio) if rel_audio else None
+                if audio_file is None or not audio_file.exists():
+                    cid_probe = str(rec.get("id") or f"clip_{idx:04d}")
+                    found_matches = [
+                        p for p in base_dir.rglob(f"{cid_probe}.*") if p.suffix.lower() in supported_exts
+                    ]
+                    audio_file = found_matches[0] if found_matches else None
+                if audio_file is None or not audio_file.exists():
+                    continue
+                meta = rec.get("meta") if isinstance(rec.get("meta"), dict) else {}
+                style = _normalize_user_style(rec.get("style") or meta.get("style"))
+                cid = str(rec.get("id") or audio_file.stem)
+                raw_asr = (rec.get("raw_asr") or rec.get("raw") or gold).strip()
+                dur_ms = rec.get("audio_ms")
+                dur_sec = round(float(dur_ms) / 1000.0, 2) if dur_ms else None
+                clips.append(
+                    {
+                        "id": cid,
+                        "audio_file": audio_file,
+                        "target": prompts.post_process(gold, style),
+                        "raw": raw_asr,
+                        "style": style,
+                        "dur_sec": dur_sec,
+                        "dictionary": list(rec.get("dictionary") or meta.get("dictionary") or []),
+                        "screen_names": list(rec.get("screen_names") or meta.get("screen_names") or []),
+                    }
+                )
+        else:
+            # Fallback: scan paired <stem>.(wav|flac|m4a) + <stem>.(json|txt)
+            audio_files = sorted(
+                p for p in tmpdir.rglob("*") if p.is_file() and p.suffix.lower() in supported_exts
+            )
+            for audio_file in audio_files:
+                json_sidecar = audio_file.with_suffix(".json")
+                txt_sidecar = audio_file.with_suffix(".txt")
+                gold = ""
+                raw_asr = ""
+                style = "POLISHED"
+                dur_sec = None
+                dictionary: list[str] = []
+                screen_names: list[str] = []
+                cid = audio_file.stem
+                if json_sidecar.exists():
+                    rec = json.loads(json_sidecar.read_text(encoding="utf-8"))
+                    gold = (rec.get("gold") or rec.get("target") or rec.get("text") or rec.get("transcript") or "").strip()
+                    raw_asr = (rec.get("raw_asr") or rec.get("raw") or gold).strip()
+                    meta = rec.get("meta") if isinstance(rec.get("meta"), dict) else {}
+                    style = _normalize_user_style(rec.get("style") or meta.get("style"))
+                    cid = str(rec.get("id") or cid)
+                    if rec.get("audio_ms"):
+                        dur_sec = round(float(rec["audio_ms"]) / 1000.0, 2)
+                    dictionary = list(rec.get("dictionary") or meta.get("dictionary") or [])
+                    screen_names = list(rec.get("screen_names") or meta.get("screen_names") or [])
+                elif txt_sidecar.exists():
+                    gold = txt_sidecar.read_text(encoding="utf-8").strip()
+                    raw_asr = gold
+                if not gold:
+                    continue
+                clips.append(
+                    {
+                        "id": cid,
+                        "audio_file": audio_file,
+                        "target": prompts.post_process(gold, style),
+                        "raw": raw_asr,
+                        "style": style,
+                        "dur_sec": dur_sec,
+                        "dictionary": dictionary,
+                        "screen_names": screen_names,
+                    }
+                )
+
+        if not clips:
+            return [], 0
+
+        # Deterministic 70% train / 30% held-out eval split
+        clips.sort(key=lambda c: c["id"])
+        rng = random.Random(seed)
+        rng.shuffle(clips)
+        eval_n = max(1, round(len(clips) * 0.30)) if len(clips) >= 2 else 0
+        eval_clips = clips[:eval_n]
+        train_clips = clips[eval_n:]
+
+        # Materialize held-out 30% eval clips FIRST and register them in EvalOverlapGuard
+        user_eval_dir = out_dir / "user_eval_audio"
+        user_eval_manifest = out_dir / "user_eval_manifest.jsonl"
+        eval_records: list[dict[str, Any]] = []
+        for c in eval_clips:
+            eid = f"user_eval_{c['id']}"
+            wav_path = user_eval_dir / f"{eid}.wav"
+            if dry_run:
+                dur = float(c["dur_sec"]) if c["dur_sec"] else round(max(1.2, len(c["target"].split()) * 0.4), 2)
+            else:
+                dur = _convert_file_to_wav_16k(c["audio_file"], wav_path, ffmpeg_bin)
+            overlap_guard.add_text(c["target"])
+            overlap_guard.add_text(c["raw"])
+            overlap_guard.add_audio(wav_path)
+            names = list(c["dictionary"]) + list(c["screen_names"])
+            if not names:
+                names = _extract_proper_nouns(c["target"])
+            eval_records.append(
+                {
+                    "id": eid,
+                    "bucket": "user_recordings",
+                    "source": "user_recordings_zip",
+                    "wav": str(wav_path),
+                    "dur": dur,
+                    "style": c["style"],
+                    "spoken": c["raw"],
+                    "target": c["target"],
+                    "ref": c["target"],
+                    "dictionary": c["dictionary"],
+                    "screen_names": c["screen_names"],
+                    "names": names,
+                    "target_names": [n for n in names if n in c["target"]],
+                    "distractors": [],
+                    "must_remove": [],
+                    "must_keep": [],
+                }
+            )
+        if eval_records:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            with user_eval_manifest.open("w", encoding="utf-8") as f:
+                for rec in eval_records:
+                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+        # Materialize 70% train clips as 16k mono FLAC
+        train_rows: list[dict[str, Any]] = []
+        for c in train_clips:
+            if overlap_guard.overlaps_text(c["target"]):
+                audit["rejected_eval_overlap"] += 1
+                continue
+            rid = f"user_clean_{c['id']}"
+            flac_path = out_audio_dir / f"{rid}.flac"
+            if dry_run:
+                dur = float(c["dur_sec"]) if c["dur_sec"] else round(max(1.2, len(c["target"].split()) * 0.4), 2)
+            else:
+                dur = _convert_file_to_flac_16k(c["audio_file"], flac_path, ffmpeg_bin)
+            if dur < 0.5 or dur > 25.0:
+                audit["rejected_duration"] += 1
+                continue
+            sys_prompt = prompts.full_system_prompt(
+                c["style"], dictionary=c["dictionary"], screen_names=c["screen_names"]
+            )
+            train_rows.append(
+                {
+                    "id": rid,
+                    "category": "real_user_clean",
+                    "sub_category": "real_user_clean",
+                    "source": "user_recordings_zip",
+                    "voice": "human_user",
+                    "style": c["style"],
+                    "audio_path": str(flac_path),
+                    "duration_sec": dur,
+                    "dictionary": list(c["dictionary"]),
+                    "screen_names": list(c["screen_names"]),
+                    "system_prompt": sys_prompt,
+                    "target": c["target"],
+                    "_spoken": c["raw"],
+                }
+            )
+        return train_rows, len(eval_records)
+
+
 def build_real_rows_local(
     clean_count: int,
     verbatim_count: int,
@@ -1102,10 +1998,14 @@ def build_real_rows_local(
     ffmpeg_bin: str,
     dry_run: bool,
     audit: dict[str, Any],
+    seed: int = 42,
 ) -> list[dict[str, Any]]:
     """Uses disjoint real human clips from local shootout corpus for $0 local smoke tests."""
+    if not shootout_json.exists() and FALLBACK_SHOOTOUT_JSON.exists():
+        shootout_json = FALLBACK_SHOOTOUT_JSON
     if not shootout_json.exists():
         return []
+    rng = random.Random(seed + 101)
     items = json.loads(shootout_json.read_text(encoding="utf-8"))
     disjoint = []
     for m in items:
@@ -1121,9 +2021,22 @@ def build_real_rows_local(
         disjoint.append(m)
 
     rows: list[dict[str, Any]] = []
-    # First allocate clean spontaneous rows (preferring ami_spontaneous + cv_indian + cv_names)
-    clean_candidates = [m for m in disjoint if m["bucket"] in ("ami_spontaneous", "cv_indian", "cv_names")]
-    verbatim_candidates = [m for m in disjoint if m["bucket"] in ("cv_indian", "ami_short", "ami_spontaneous", "cv_names")]
+    # Interleave cv_names, cv_indian, and ami_spontaneous so even small --sample runs cover all three
+    by_b: dict[str, list[dict[str, Any]]] = {"cv_names": [], "cv_indian": [], "ami_spontaneous": []}
+    for m in disjoint:
+        if m["bucket"] in by_b:
+            by_b[m["bucket"]].append(m)
+    clean_candidates: list[dict[str, Any]] = []
+    max_len = max((len(v) for v in by_b.values()), default=0)
+    for i in range(max_len):
+        for b in ("cv_names", "cv_indian", "ami_spontaneous"):
+            if i < len(by_b[b]):
+                clean_candidates.append(by_b[b][i])
+    # Never poison verbatim_anchor with unpunctuated ALL-CAPS AMI rows; use punctuated CV only.
+    verbatim_candidates = [
+        m for m in disjoint
+        if m["bucket"] in ("cv_indian", "cv_names") and not (m["ref"].strip().isupper())
+    ]
 
     used_ids: set[str] = set()
     for m in clean_candidates:
@@ -1131,32 +2044,55 @@ def build_real_rows_local(
             break
         raw_ref = m["ref"]
         style = "POLISHED"
-        cleaned = deterministic_clean_spontaneous(raw_ref, style=style)
-        ok, reason = passes_meaning_preservation(raw_ref, cleaned)
-        if not ok:
-            audit["rejected_meaning_filter"][reason] = audit["rejected_meaning_filter"].get(reason, 0) + 1
-            continue
+        cleaned = raw_ref.strip() if m["bucket"].startswith("cv_") else deterministic_clean_spontaneous(raw_ref, style=style)
+        if not m["bucket"].startswith("cv_"):
+            ok, reason = passes_meaning_preservation(raw_ref, cleaned)
+            if not ok:
+                audit["rejected_meaning_filter"][reason] = audit["rejected_meaning_filter"].get(reason, 0) + 1
+                continue
         if overlap_guard.overlaps_text(cleaned):
             audit["rejected_eval_overlap"] += 1
             continue
         rid = f"real_clean_{m['id']}"
         flac_path = out_audio_dir / f"{rid}.flac"
         dur = round(float(m["dur"]), 2) if dry_run else _convert_file_to_flac_16k(Path(m["wav"]), flac_path, ffmpeg_bin)
-        names = [n for n in (m.get("names") or []) if n.lower() in cleaned.lower()]
-        sys_prompt = prompts.full_system_prompt(style, dictionary=names)
+
+        # Real-audio name biasing when manifest names or extracted proper nouns are present
+        manifest_names = [n for n in (m.get("names") or []) if n.lower() in cleaned.lower()]
+        real_names = manifest_names or (_extract_proper_nouns(cleaned) if m["bucket"].startswith("cv_") else [])
+        dictionary: list[str] = []
+        screen_names: list[str] = []
+        distractors: list[str] = []
+        is_indian = m["bucket"] == "cv_indian" or "india" in (m.get("accent") or "").lower()
+
+        if real_names:
+            distractors = _pick_disjoint_distractors(rng, cleaned, count=rng.randint(3, 6))
+            dictionary, screen_names = _split_names_and_distractors(rng, real_names, distractors)
+            cat = "real_names_cv_indian" if is_indian else ("real_names_cv" if m["bucket"].startswith("cv_") else f"real_clean_{m['bucket']}")
+        else:
+            if rng.random() < 0.25:
+                distractors = _pick_disjoint_distractors(rng, cleaned, count=rng.randint(4, 7))
+                dictionary, screen_names = _split_names_and_distractors(rng, [], distractors)
+            cat = "real_clean_cv_indian" if is_indian else (f"real_clean_{m['bucket']}")
+
+        sys_prompt = prompts.full_system_prompt(style, dictionary=dictionary, screen_names=screen_names)
         rows.append(
             {
                 "id": rid,
-                "category": f"real_clean_{m['bucket']}",
+                "category": cat,
+                "sub_category": cat,
                 "source": f"local_{m['bucket']}",
-                "voice": "human",
+                "voice": "human_indian" if is_indian else "human",
                 "style": style,
                 "audio_path": str(flac_path),
                 "duration_sec": dur,
-                "dictionary": names,
-                "screen_names": [],
+                "dictionary": dictionary,
+                "screen_names": screen_names,
                 "system_prompt": sys_prompt,
                 "target": cleaned,
+                "_spoken": raw_ref,
+                "_must_keep": real_names,
+                "_distractors": distractors,
             }
         )
         used_ids.add(m["id"])
@@ -1175,12 +2111,14 @@ def build_real_rows_local(
         rid = f"real_verbatim_{m['id']}"
         flac_path = out_audio_dir / f"{rid}.flac"
         dur = round(float(m["dur"]), 2) if dry_run else _convert_file_to_flac_16k(Path(m["wav"]), flac_path, ffmpeg_bin)
+        is_indian = m["bucket"] == "cv_indian" or "india" in (m.get("accent") or "").lower()
         rows.append(
             {
                 "id": rid,
                 "category": "verbatim_anchor",
+                "sub_category": "verbatim_anchor_cv_indian" if is_indian else "verbatim_anchor_cv",
                 "source": f"local_{m['bucket']}",
-                "voice": "human",
+                "voice": "human_indian" if is_indian else "human",
                 "style": "VERBATIM",
                 "audio_path": str(flac_path),
                 "duration_sec": dur,
@@ -1188,6 +2126,7 @@ def build_real_rows_local(
                 "screen_names": [],
                 "system_prompt": prompts.full_system_prompt("VERBATIM"),
                 "target": target,
+                "_spoken": raw_ref,
             }
         )
         verb_added += 1
@@ -1237,101 +2176,132 @@ def build_real_rows_hf(
     ffmpeg_bin: str,
     dry_run: bool,
     audit: dict[str, Any],
+    seed: int = 42,
+    teacher_client: TeacherCleanupClient | None = None,
 ) -> list[dict[str, Any]]:
-    """Streams real human audio from AMI (ihm) + Common Voice (Indian & general) on RunPod."""
+    """Streams real human audio from AMI (ihm) + Common Voice 17.0.
+
+    - `real_clean_ami` requires `teacher_client` (`--teacher-mode api`) so AMI targets have
+      natural internal punctuation instead of unpunctuated ALL-CAPS strings. When `--teacher-mode off`,
+      unpunctuated ALL-CAPS AMI rows are NOT silently emitted into production HF runs.
+    - `verbatim_anchor` defaults to 100% punctuated Common Voice 17.0 (50% Indian / 50% general,
+      `ami_verb_target = 0`) so unpunctuated ALL-CAPS AMI never poisons verbatim anchors.
+    """
     from datasets import Audio, load_dataset  # imported lazily so local Mac mini never needs datasets
 
+    rng = random.Random(seed + 202)
     rows: list[dict[str, Any]] = []
-    ami_clean_target = round(clean_count * 0.96)
+    # v4 balance: 50% teacher-cleaned AMI / 50% Common Voice 17.0 when teacher is active;
+    # if --teacher-mode off in HF mode, warn loudly and do NOT emit unpunctuated ALL-CAPS AMI rows.
+    if teacher_client is None:
+        msg = (
+            "[WARN] --teacher-mode off with --real-source hf: skipping unpunctuated ALL-CAPS AMI "
+            "rows to prevent punctuation regression (pass --teacher-mode api to include teacher-cleaned AMI); "
+            "routing real_clean quota to punctuated Common Voice 17.0."
+        )
+        print(msg, file=sys.stderr, flush=True)
+        audit["teacher_warning"] = msg
+        ami_clean_target = 0
+    else:
+        ami_clean_target = round(clean_count * 0.50)
     cv_clean_target = clean_count - ami_clean_target
-    ami_verb_target = verbatim_count // 2
-    cv_verb_target = verbatim_count - ami_verb_target
+    # Never poison verbatim_anchor with unpunctuated ALL-CAPS AMI; 100% punctuated CV (50% Indian / 50% other).
+    ami_verb_target = 0
+    cv_verb_target = verbatim_count
 
-    # 1. AMI ihm spontaneous meetings (streaming, decode=False avoids torchcodec)
-    ami_ds = load_dataset("edinburghcstr/ami", "ihm", split="train", streaming=True)
-    ami_ds = ami_ds.cast_column("audio", Audio(decode=False))
-    ami_clean_n = 0
-    ami_verb_n = 0
-    for idx, ex in enumerate(ami_ds):
-        if ami_clean_n >= ami_clean_target and ami_verb_n >= ami_verb_target:
-            break
-        raw_text = (ex.get("text") or "").strip()
-        try:
-            arr, sr = _decode_hf_audio(ex["audio"], ffmpeg_bin)
-        except Exception:
-            continue
-        dur = len(arr) / sr
-        if dur < 1.0 or dur > 20.0 or float(np.sqrt(np.mean(arr**2))) < 1e-4:
-            audit["rejected_duration"] += 1
-            continue
-        if overlap_guard.overlaps_text(raw_text):
-            audit["rejected_eval_overlap"] += 1
-            continue
-
-        if ami_clean_n < ami_clean_target:
-            style = "POLISHED" if (ami_clean_n % 3 != 0) else "CASUAL"
-            cleaned = deterministic_clean_spontaneous(raw_text, style=style)
-            ok, reason = passes_meaning_preservation(raw_text, cleaned)
-            if not ok:
-                audit["rejected_meaning_filter"][reason] = audit["rejected_meaning_filter"].get(reason, 0) + 1
+    # 1. AMI ihm spontaneous meetings (only when teacher_client is enabled)
+    if ami_clean_target > 0 or ami_verb_target > 0:
+        ami_ds = load_dataset("edinburghcstr/ami", "ihm", split="train", streaming=True)
+        ami_ds = ami_ds.cast_column("audio", Audio(decode=False))
+        ami_clean_n = 0
+        ami_verb_n = 0
+        for idx, ex in enumerate(ami_ds):
+            if ami_clean_n >= ami_clean_target and ami_verb_n >= ami_verb_target:
+                break
+            raw_text = (ex.get("text") or "").strip()
+            try:
+                arr, sr = _decode_hf_audio(ex["audio"], ffmpeg_bin)
+            except Exception:
                 continue
-            if overlap_guard.overlaps_text(cleaned):
+            dur = len(arr) / sr
+            if dur < 1.0 or dur > 20.0 or float(np.sqrt(np.mean(arr**2))) < 1e-4:
+                audit["rejected_duration"] += 1
+                continue
+            if overlap_guard.overlaps_text(raw_text):
                 audit["rejected_eval_overlap"] += 1
                 continue
-            rid = f"ami_clean_{idx:06d}"
-            flac_path = out_audio_dir / f"{rid}.flac"
-            saved_dur = round(dur, 2) if dry_run else _save_flac_16k(arr, sr, flac_path, ffmpeg_bin)
-            rows.append(
-                {
-                    "id": rid,
-                    "category": "real_clean_ami",
-                    "source": "hf_ami_ihm",
-                    "voice": "human",
-                    "style": style,
-                    "audio_path": str(flac_path),
-                    "duration_sec": saved_dur,
-                    "dictionary": [],
-                    "screen_names": [],
-                    "system_prompt": prompts.full_system_prompt(style),
-                    "target": cleaned,
-                }
-            )
-            ami_clean_n += 1
-        elif ami_verb_n < ami_verb_target:
-            target = raw_text[0].upper() + raw_text[1:].lower() if raw_text.isupper() else raw_text
-            rid = f"ami_verbatim_{idx:06d}"
-            flac_path = out_audio_dir / f"{rid}.flac"
-            saved_dur = round(dur, 2) if dry_run else _save_flac_16k(arr, sr, flac_path, ffmpeg_bin)
-            rows.append(
-                {
-                    "id": rid,
-                    "category": "verbatim_anchor",
-                    "source": "hf_ami_ihm",
-                    "voice": "human",
-                    "style": "VERBATIM",
-                    "audio_path": str(flac_path),
-                    "duration_sec": saved_dur,
-                    "dictionary": [],
-                    "screen_names": [],
-                    "system_prompt": prompts.full_system_prompt("VERBATIM"),
-                    "target": target,
-                }
-            )
-            ami_verb_n += 1
 
-    # 2. Common Voice English (ungated mirror prioritizing Indian-English + general accents)
+            if ami_clean_n < ami_clean_target:
+                assert teacher_client is not None
+                style = "POLISHED" if (ami_clean_n % 3 != 0) else "CASUAL"
+                cleaned, status = teacher_client.clean(raw_text, style=style, audit=audit)
+                if cleaned is None:
+                    audit["rejected_meaning_filter"][status] = audit["rejected_meaning_filter"].get(status, 0) + 1
+                    continue
+                if overlap_guard.overlaps_text(cleaned):
+                    audit["rejected_eval_overlap"] += 1
+                    continue
+                rid = f"ami_clean_{idx:06d}"
+                flac_path = out_audio_dir / f"{rid}.flac"
+                saved_dur = round(dur, 2) if dry_run else _save_flac_16k(arr, sr, flac_path, ffmpeg_bin)
+                rows.append(
+                    {
+                        "id": rid,
+                        "category": "real_clean_ami",
+                        "sub_category": "real_clean_ami",
+                        "source": "hf_ami_ihm",
+                        "voice": "human",
+                        "style": style,
+                        "audio_path": str(flac_path),
+                        "duration_sec": saved_dur,
+                        "dictionary": [],
+                        "screen_names": [],
+                        "system_prompt": prompts.full_system_prompt(style),
+                        "target": cleaned,
+                        "_spoken": raw_text,
+                    }
+                )
+                ami_clean_n += 1
+
+    # 2. Common Voice 17.0 English (prioritizing Indian/South Asian accents for 50% of clean & verbatim)
     cv_ds = None
-    for repo in ("fsicoli/common_voice_17_0", "mozilla-foundation/common_voice_17_0"):
+    for repo in ("fixie-ai/common_voice_17_0", "fsicoli/common_voice_17_0", "mozilla-foundation/common_voice_17_0"):
         try:
             cv_ds = load_dataset(repo, "en", split="train", streaming=True)
             cv_ds = cv_ds.cast_column("audio", Audio(decode=False))
+            print(f"[info] opened Common Voice repo: {repo}", flush=True)
             break
         except Exception as exc:
             print(f"[warn] could not open {repo}: {exc}", flush=True)
     if cv_ds is None:
+        if cv_clean_target > 0 or cv_verb_target > 0:
+            raise RuntimeError("Failed to open any parquet Common Voice 17.0 dataset repo")
         return rows
+
     cv_clean_n = 0
+    cv_clean_indian_n = 0
+    cv_clean_other_n = 0
+    cv_clean_indian_target = round(cv_clean_target * 0.50)
+    cv_clean_other_target = cv_clean_target - cv_clean_indian_target
+
     cv_verb_n = 0
+    cv_verb_indian_n = 0
+    cv_verb_other_n = 0
+    cv_verb_indian_target = round(cv_verb_target * 0.50)
+    cv_verb_other_target = cv_verb_target - cv_verb_indian_target
+
+    # Real-audio name biasing quotas on cv_clean (~35% real names + distractors, ~15% negative distractors)
+    cv_names_indian_target = round(cv_clean_indian_target * 0.35)
+    cv_names_other_target = round(cv_clean_other_target * 0.35)
+    cv_neg_indian_target = round(cv_clean_indian_target * 0.15)
+    cv_neg_other_target = round(cv_clean_other_target * 0.15)
+    cv_names_indian_n = 0
+    cv_names_other_n = 0
+    cv_neg_indian_n = 0
+    cv_neg_other_n = 0
+
+    indian_scan_limit = 25000
+
     for idx, ex in enumerate(cv_ds):
         if cv_clean_n >= cv_clean_target and cv_verb_n >= cv_verb_target:
             break
@@ -1340,9 +2310,36 @@ def build_real_rows_hf(
             continue
         accent = (ex.get("accent") or "").lower()
         is_indian = "india" in accent or "south asia" in accent
-        # Prioritize Indian accents for the first 40% of CV clean rows (bounded scan)
-        if cv_clean_n < int(cv_clean_target * 0.4) and not is_indian and idx < 6000:
+
+        # Decide slot BEFORE decoding audio so scanning up to 25,000 rows for Indian accents is fast
+        slot: str | None = None
+        if is_indian:
+            if cv_clean_indian_n < cv_clean_indian_target and cv_clean_n < cv_clean_target:
+                slot = "clean"
+            elif cv_verb_indian_n < cv_verb_indian_target and cv_verb_n < cv_verb_target:
+                slot = "verb"
+            elif cv_clean_n < cv_clean_target:
+                slot = "clean"
+            elif cv_verb_n < cv_verb_target:
+                slot = "verb"
+        else:
+            if idx < indian_scan_limit:
+                if cv_clean_other_n < cv_clean_other_target and cv_clean_n < cv_clean_target:
+                    slot = "clean"
+                elif cv_verb_other_n < cv_verb_other_target and cv_verb_n < cv_verb_target:
+                    slot = "verb"
+            else:
+                if cv_clean_n < cv_clean_target:
+                    slot = "clean"
+                elif cv_verb_n < cv_verb_target:
+                    slot = "verb"
+
+        if slot is None:
             continue
+        if overlap_guard.overlaps_text(sentence):
+            audit["rejected_eval_overlap"] += 1
+            continue
+
         try:
             arr, sr = _decode_hf_audio(ex["audio"], ffmpeg_bin)
         except Exception:
@@ -1351,32 +2348,70 @@ def build_real_rows_hf(
         if dur < 1.0 or dur > 20.0 or float(np.sqrt(np.mean(arr**2))) < 1e-4:
             audit["rejected_duration"] += 1
             continue
-        if overlap_guard.overlaps_text(sentence):
-            audit["rejected_eval_overlap"] += 1
-            continue
 
-        if cv_clean_n < cv_clean_target:
+        if slot == "clean":
             style = "POLISHED"
             rid = f"cv_clean_{idx:06d}"
             flac_path = out_audio_dir / f"{rid}.flac"
             saved_dur = round(dur, 2) if dry_run else _save_flac_16k(arr, sr, flac_path, ffmpeg_bin)
+
+            extracted_names = _extract_proper_nouns(sentence)
+            dictionary: list[str] = []
+            screen_names: list[str] = []
+            distractors: list[str] = []
+            must_keep: list[str] = []
+            category = "real_clean_cv_indian" if is_indian else "real_clean_cv"
+
+            names_needed = (
+                cv_names_indian_n < cv_names_indian_target if is_indian else cv_names_other_n < cv_names_other_target
+            )
+            neg_needed = (
+                cv_neg_indian_n < cv_neg_indian_target if is_indian else cv_neg_other_n < cv_neg_other_target
+            )
+
+            if extracted_names and names_needed:
+                distractors = _pick_disjoint_distractors(rng, sentence, count=rng.randint(3, 6))
+                dictionary, screen_names = _split_names_and_distractors(rng, extracted_names, distractors)
+                must_keep = list(extracted_names)
+                category = "real_names_cv_indian" if is_indian else "real_names_cv"
+                if is_indian:
+                    cv_names_indian_n += 1
+                else:
+                    cv_names_other_n += 1
+            elif not extracted_names and neg_needed and rng.random() < 0.35:
+                distractors = _pick_disjoint_distractors(rng, sentence, count=rng.randint(4, 7))
+                dictionary, screen_names = _split_names_and_distractors(rng, [], distractors)
+                if is_indian:
+                    cv_neg_indian_n += 1
+                else:
+                    cv_neg_other_n += 1
+
+            sys_prompt = prompts.full_system_prompt(style, dictionary=dictionary, screen_names=screen_names)
             rows.append(
                 {
                     "id": rid,
-                    "category": "real_clean_cv_indian" if is_indian else "real_clean_cv",
+                    "category": category,
+                    "sub_category": category,
                     "source": "hf_common_voice_17",
                     "voice": "human_indian" if is_indian else "human",
                     "style": style,
                     "audio_path": str(flac_path),
                     "duration_sec": saved_dur,
-                    "dictionary": [],
-                    "screen_names": [],
-                    "system_prompt": prompts.full_system_prompt(style),
+                    "dictionary": dictionary,
+                    "screen_names": screen_names,
+                    "system_prompt": sys_prompt,
                     "target": sentence,
+                    "_spoken": sentence,
+                    "_must_keep": must_keep,
+                    "_distractors": distractors,
                 }
             )
             cv_clean_n += 1
-        elif cv_verb_n < cv_verb_target:
+            if is_indian:
+                cv_clean_indian_n += 1
+            else:
+                cv_clean_other_n += 1
+        else:
             rid = f"cv_verbatim_{idx:06d}"
             flac_path = out_audio_dir / f"{rid}.flac"
             saved_dur = round(dur, 2) if dry_run else _save_flac_16k(arr, sr, flac_path, ffmpeg_bin)
@@ -1384,6 +2419,7 @@ def build_real_rows_hf(
                 {
                     "id": rid,
                     "category": "verbatim_anchor",
+                    "sub_category": "verbatim_anchor_cv_indian" if is_indian else "verbatim_anchor_cv",
                     "source": "hf_common_voice_17",
                     "voice": "human_indian" if is_indian else "human",
                     "style": "VERBATIM",
@@ -1393,9 +2429,14 @@ def build_real_rows_hf(
                     "screen_names": [],
                     "system_prompt": prompts.full_system_prompt("VERBATIM"),
                     "target": sentence,
+                    "_spoken": sentence,
                 }
             )
             cv_verb_n += 1
+            if is_indian:
+                cv_verb_indian_n += 1
+            else:
+                cv_verb_other_n += 1
 
     return rows
 
@@ -1467,16 +2508,22 @@ async def materialize_synthetic_rows(
             dur = round(sf.info(str(flac_path)).duration, 2)
         else:
             async with sem:
-                dur = await _synth_flac_one(
-                    spec["spoken"],
-                    spec["voice"],
-                    flac_path,
-                    ffmpeg_bin,
-                    rate=spec.get("rate", "+0%"),
-                )
+                try:
+                    dur = await _synth_flac_one(
+                        spec["spoken"],
+                        spec["voice"],
+                        flac_path,
+                        ffmpeg_bin,
+                        rate=spec.get("rate", "+0%"),
+                    )
+                except Exception as exc:
+                    print(f"[warn] skipping failed synth {spec['id']}: {exc}", flush=True)
+                    return None
+                await asyncio.sleep(0.15)
         return {
             "id": spec["id"],
             "category": spec["category"],
+            "sub_category": spec.get("sub_category", spec["category"]),
             "source": spec["source"],
             "voice": spec["voice"],
             "style": spec["style"],
@@ -1490,10 +2537,12 @@ async def materialize_synthetic_rows(
             "_has_soft_correction": bool(spec.get("has_soft_correction", False)),
             "_must_remove": spec.get("must_remove", []),
             "_must_keep": spec.get("must_keep", []),
+            "_exact_keep": spec.get("exact_keep", []),
             "_distractors": spec.get("distractors", []),
         }
 
-    return await asyncio.gather(*(one(s) for s in specs))
+    results = await asyncio.gather(*(one(s) for s in specs))
+    return [r for r in results if r is not None]
 
 
 def audit_and_filter_rows(
@@ -1524,6 +2573,9 @@ def audit_and_filter_rows(
         for tok in r.get("_must_keep") or []:
             if tok.lower() not in target.lower():
                 reasons.append(f"missing_must_keep:{tok}")
+        for tok in r.get("_exact_keep") or []:
+            if tok not in target:
+                reasons.append(f"missing_exact_keep:{tok}")
         for d in r.get("_distractors") or []:
             if d.lower() in target.lower():
                 reasons.append(f"distractor_in_target:{d}")
@@ -1559,6 +2611,7 @@ def audit_and_filter_rows(
             {
                 "id": r["id"],
                 "category": r["category"],
+                "sub_category": r.get("sub_category", r["category"]),
                 "source": r["source"],
                 "voice": r["voice"],
                 "style": r["style"],
@@ -1567,6 +2620,7 @@ def audit_and_filter_rows(
                 "dictionary": list(r.get("dictionary") or []),
                 "screen_names": list(r.get("screen_names") or []),
                 "system_prompt": r["system_prompt"],
+                "spoken": r.get("_spoken", ""),
                 "target": target,
             }
         )
@@ -1574,19 +2628,23 @@ def audit_and_filter_rows(
     return clean_rows, {"gate_failures_count": len(gate_failures), "gate_failures_sample": gate_failures[:10]}
 
 
-def write_outputs(rows: list[dict[str, Any]], out_dir: Path, stats: dict[str, Any]) -> None:
+def write_outputs(rows: list[dict[str, Any]], out_dir: Path, stats: dict[str, Any], dry_run: bool = False) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     jsonl_path = out_dir / "manifest.jsonl"
     with jsonl_path.open("w", encoding="utf-8") as f:
         for r in rows:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
 
-    table = pa.Table.from_pylist(rows)
-    parquet_path = out_dir / "train.parquet"
-    pq.write_table(table, parquet_path)
+    if pa is not None and pq is not None:
+        table = pa.Table.from_pylist(rows)
+        parquet_path = out_dir / "train.parquet"
+        pq.write_table(table, parquet_path)
+    elif not dry_run:
+        raise RuntimeError("pyarrow is required to write train.parquet outside --dry-run")
 
-    stats_path = out_dir / "audit_stats.json"
-    stats_path.write_text(json.dumps(stats, indent=2, ensure_ascii=False), encoding="utf-8")
+    stats_json = json.dumps(stats, indent=2, ensure_ascii=False)
+    (out_dir / "audit_stats.json").write_text(stats_json, encoding="utf-8")
+    (out_dir / "stats.json").write_text(stats_json, encoding="utf-8")
 
 
 def main() -> int:
@@ -1594,7 +2652,7 @@ def main() -> int:
     ap.add_argument("--out-dir", type=Path, default=SCRIPT_DIR / "train_data")
     ap.add_argument("--eval-manifest", type=Path, default=DEFAULT_EVAL_MANIFEST)
     ap.add_argument("--shootout-json", type=Path, default=DEFAULT_SHOOTOUT_JSON)
-    ap.add_argument("--target-rows", type=int, default=10000, help="Full training set size (default 10000)")
+    ap.add_argument("--target-rows", type=int, default=4000, help="Full training set size (default 4000)")
     ap.add_argument("--sample", type=int, default=0, help="Local smoke test size (overrides --target-rows)")
     ap.add_argument("--dry-run", action="store_true", help="Build metadata/prompts without synthesizing audio")
     ap.add_argument(
@@ -1602,6 +2660,39 @@ def main() -> int:
         choices=["auto", "hf", "local", "none"],
         default="auto",
         help="Where to source real human audio (default 'auto': local for <=100 rows, hf otherwise)",
+    )
+    ap.add_argument(
+        "--user-recordings-zip",
+        type=Path,
+        default=None,
+        help="Optional Hearsay labeled recordings zip (70%% train real_user_clean / 30%% held-out user_eval_manifest.jsonl)",
+    )
+    ap.add_argument(
+        "--teacher-mode",
+        choices=["api", "off"],
+        default="off",
+        help="Teacher cleanup mode for spontaneous AMI transcripts (default 'off' for offline dry-run; use 'api' for RunPod HF builds)",
+    )
+    ap.add_argument(
+        "--teacher-url",
+        default=DEFAULT_TEACHER_URL,
+        help="OpenAI-compatible chat/completions URL for teacher cleanup",
+    )
+    ap.add_argument(
+        "--teacher-model",
+        default=DEFAULT_TEACHER_MODEL,
+        help="Model ID sent to the OpenAI-compatible teacher endpoint",
+    )
+    ap.add_argument(
+        "--teacher-api-key-env",
+        default=DEFAULT_TEACHER_API_KEY_ENV,
+        help="Environment variable name holding the teacher API key (optional for local servers)",
+    )
+    ap.add_argument(
+        "--teacher-cache",
+        type=Path,
+        default=None,
+        help="Path to JSONL cache storing (raw_text, style) -> cleaned_text teacher outputs",
     )
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--ffmpeg", default=FFMPEG_BIN)
@@ -1613,43 +2704,91 @@ def main() -> int:
     if real_source == "auto":
         real_source = "local" if total_rows <= 100 else "hf"
 
-    verbatim_target = max(1, round(total_rows * 0.08)) if real_source != "none" else 0
-    real_clean_target = max(1, round(total_rows * 0.188)) if real_source != "none" else 0
+    teacher_client: TeacherCleanupClient | None = None
+    if args.teacher_mode == "api":
+        teacher_cache = args.teacher_cache or (args.out_dir / "teacher_cache.jsonl")
+        api_key = os.environ.get(args.teacher_api_key_env, "") if args.teacher_api_key_env else ""
+        teacher_client = TeacherCleanupClient(
+            url=args.teacher_url,
+            model=args.teacher_model,
+            api_key=api_key,
+            cache_path=teacher_cache,
+        )
+
+    # v4 rebalanced split: 48% real human (34% real clean + 14% verbatim) / 52% synthetic
+    real_clean_target = max(1, round(total_rows * 0.34)) if real_source != "none" else 0
+    verbatim_target = max(1, round(total_rows * 0.14)) if real_source != "none" else 0
     synth_target = max(0, total_rows - verbatim_target - real_clean_target)
 
     overlap_guard = EvalOverlapGuard(args.eval_manifest)
     audio_dir = args.out_dir / "audio"
     audit: dict[str, Any] = {
         "requested_rows": total_rows,
+        "target_split": {
+            "real_clean_target": real_clean_target,
+            "verbatim_target": verbatim_target,
+            "synth_target": synth_target,
+        },
         "real_source": real_source,
+        "teacher_mode": args.teacher_mode,
         "dry_run": args.dry_run,
+        "user_train_rows": 0,
+        "user_eval_rows": 0,
         "rejected_eval_overlap": 0,
         "rejected_duration": 0,
+        "rejected_teacher_no_punct": 0,
+        "rejected_teacher_meaning": 0,
         "rejected_meaning_filter": {},
     }
 
     real_rows: list[dict[str, Any]] = []
-    if real_source == "local":
-        real_rows = build_real_rows_local(
-            clean_count=real_clean_target,
-            verbatim_count=verbatim_target,
+    if args.user_recordings_zip is not None:
+        user_train_rows, user_eval_n = load_user_recordings_zip(
+            zip_path=args.user_recordings_zip,
+            out_dir=args.out_dir,
             out_audio_dir=audio_dir,
-            shootout_json=args.shootout_json,
             overlap_guard=overlap_guard,
             ffmpeg_bin=args.ffmpeg,
             dry_run=args.dry_run,
+            seed=args.seed,
             audit=audit,
+        )
+        real_rows.extend(user_train_rows)
+        audit["user_train_rows"] = len(user_train_rows)
+        audit["user_eval_rows"] = user_eval_n
+
+    remaining_real_clean = max(0, real_clean_target - len(real_rows))
+    if real_source == "local":
+        real_rows.extend(
+            build_real_rows_local(
+                clean_count=remaining_real_clean,
+                verbatim_count=verbatim_target,
+                out_audio_dir=audio_dir,
+                shootout_json=args.shootout_json,
+                overlap_guard=overlap_guard,
+                ffmpeg_bin=args.ffmpeg,
+                dry_run=args.dry_run,
+                audit=audit,
+                seed=args.seed,
+            )
         )
     elif real_source == "hf":
-        real_rows = build_real_rows_hf(
-            clean_count=real_clean_target,
-            verbatim_count=verbatim_target,
-            out_audio_dir=audio_dir,
-            overlap_guard=overlap_guard,
-            ffmpeg_bin=args.ffmpeg,
-            dry_run=args.dry_run,
-            audit=audit,
+        real_rows.extend(
+            build_real_rows_hf(
+                clean_count=remaining_real_clean,
+                verbatim_count=verbatim_target,
+                out_audio_dir=audio_dir,
+                overlap_guard=overlap_guard,
+                ffmpeg_bin=args.ffmpeg,
+                dry_run=args.dry_run,
+                audit=audit,
+                seed=args.seed,
+                teacher_client=teacher_client,
+            )
         )
+    if teacher_client is not None:
+        audit["teacher_api_calls"] = teacher_client.api_calls
+        audit["teacher_cache_hits"] = teacher_client.cache_hits
 
     # Top up synthetic rows if local real pool was smaller than requested
     remaining_synth = max(synth_target, total_rows - len(real_rows))
@@ -1671,12 +2810,15 @@ def main() -> int:
     verified_rows, gate_stats = audit_and_filter_rows(combined, overlap_guard, dry_run=args.dry_run)
 
     by_category: dict[str, int] = {}
+    by_sub_category: dict[str, int] = {}
     by_style: dict[str, int] = {}
     by_voice: dict[str, int] = {}
     total_sec = 0.0
     total_bytes = 0
     for r in verified_rows:
         by_category[r["category"]] = by_category.get(r["category"], 0) + 1
+        sc = r.get("sub_category", r["category"])
+        by_sub_category[sc] = by_sub_category.get(sc, 0) + 1
         by_style[r["style"]] = by_style.get(r["style"], 0) + 1
         by_voice[r["voice"]] = by_voice.get(r["voice"], 0) + 1
         total_sec += r["duration_sec"]
@@ -1691,10 +2833,11 @@ def main() -> int:
         "total_audio_hours": round(total_sec / 3600.0, 3),
         "total_audio_mb": round(total_bytes / (1024 * 1024), 2),
         "by_category": dict(sorted(by_category.items())),
+        "by_sub_category": dict(sorted(by_sub_category.items())),
         "by_style": dict(sorted(by_style.items())),
         "by_voice": dict(sorted(by_voice.items())),
     }
-    write_outputs(verified_rows, args.out_dir, stats)
+    write_outputs(verified_rows, args.out_dir, stats, dry_run=args.dry_run)
 
     print(f"Built {len(verified_rows)} verified training rows in {args.out_dir}")
     print(f"  Audio: {stats['total_audio_hours']:.3f} hrs ({stats['total_audio_mb']:.2f} MB)")
@@ -1702,6 +2845,7 @@ def main() -> int:
     print(f"  Eval overlap: {stats['eval_overlap_verified']}")
     print(f"  By style: {stats['by_style']}")
     print(f"  By category: {stats['by_category']}")
+    print(f"  By sub_category: {stats['by_sub_category']}")
     return 0 if stats["gate_failures_count"] == 0 and len(verified_rows) > 0 else 1
 
 

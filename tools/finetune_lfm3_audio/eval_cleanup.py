@@ -17,9 +17,10 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import httpx
+if TYPE_CHECKING:
+    import httpx
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -121,10 +122,11 @@ def compute_punct_f1(ref: str, hyp: str) -> float:
     return (2.0 * prec * rec) / (prec + rec)
 
 
-def compute_wer(ref: str, hyp: str) -> float:
+def compute_word_errors(ref: str, hyp: str) -> tuple[int, int]:
+    """Returns (word_edit_distance, ref_word_count) for exact or word-weighted WER."""
     r, h = norm_words(ref), norm_words(hyp)
     if not r:
-        return 0.0 if not h else 1.0
+        return (0 if not h else len(h)), 0
     dp = list(range(len(h) + 1))
     for i in range(1, len(r) + 1):
         prev, dp[0] = dp[0], i
@@ -133,11 +135,24 @@ def compute_wer(ref: str, hyp: str) -> float:
             cost = 0 if r[i - 1] == h[j - 1] else 1
             dp[j] = min(dp[j] + 1, dp[j - 1] + 1, prev + cost)
             prev = cur
-    return dp[len(h)] / len(r)
+    return dp[len(h)], len(r)
+
+
+def compute_wer(ref: str, hyp: str) -> float:
+    edits, n_ref = compute_word_errors(ref, hyp)
+    if n_ref == 0:
+        return 0.0 if edits == 0 else 1.0
+    return edits / n_ref
+
+
+def _ordinal_suffix(n: int) -> str:
+    if 11 <= (n % 100) <= 13:
+        return "th"
+    return {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
 
 
 def _contains_phrase(text: str, phrase: str) -> bool:
-    """Case-insensitive boundary-aware match supporting numbers/hyphens/apostrophes."""
+    """Case-insensitive boundary-aware match supporting numbers/ordinals/hyphens/apostrophes."""
     t_low = text.lower()
     p_low = phrase.lower().strip()
     if not p_low:
@@ -146,6 +161,13 @@ def _contains_phrase(text: str, phrase: str) -> bool:
     pattern = r"(?<![a-z0-9])" + re.escape(p_low) + r"(?![a-z0-9])"
     if re.search(pattern, t_low):
         return True
+    # Ordinal-aware matching for pure numeric tokens: e.g. '12' matches '12th', '1' -> '1st',
+    # without matching unrelated numbers like '120'.
+    if p_low.isdigit():
+        suffix = _ordinal_suffix(int(p_low))
+        ord_pattern = r"(?<![a-z0-9])" + re.escape(p_low) + suffix + r"(?![a-z0-9])"
+        if re.search(ord_pattern, t_low):
+            return True
     # Also allow punctuation/space-normalized match for phone numbers / hyphenated tokens
     t_compact = re.sub(r"[^a-z0-9]+", " ", t_low).strip()
     p_compact = re.sub(r"[^a-z0-9]+", " ", p_low).strip()
@@ -251,6 +273,7 @@ def start_server(
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=log_file)
     base_url = f"http://127.0.0.1:{port}"
     t0 = time.time()
+    import httpx
     with httpx.Client(timeout=2.0) as client:
         while time.time() - t0 < 90:
             if proc.poll() is not None:
@@ -519,6 +542,7 @@ def main() -> int:
         )
 
     records: list[dict[str, Any]] = []
+    import httpx
     try:
         with httpx.Client(timeout=180.0) as client:
             for idx, case in enumerate(cases, start=1):

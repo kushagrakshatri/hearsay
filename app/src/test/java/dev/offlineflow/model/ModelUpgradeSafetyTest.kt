@@ -16,7 +16,11 @@ class ModelUpgradeSafetyTest {
 
     @Test fun supersededNamesAreNewestFirst() {
         assertEquals(
-            listOf("hearsay-lfm3-audio-2b-cleanup-v1-Q4_0.gguf", "LFM3-Audio-2B-Q4_0.gguf"),
+            listOf(
+                "hearsay-lfm3-audio-2b-cleanup-v2-Q4_0.gguf",
+                "hearsay-lfm3-audio-2b-cleanup-v1-Q4_0.gguf",
+                "LFM3-Audio-2B-Q4_0.gguf",
+            ),
             ModelManager.supersededNames(m),
         )
         assertTrue(ModelManager.supersededNames(ModelManager.Model.PARAKEET_V2).isEmpty())
@@ -26,14 +30,14 @@ class ModelUpgradeSafetyTest {
         val tmp = Files.createTempDirectory("upgrade-safety").toFile()
         try {
             val current = File(tmp, asset.name)
-            val v1 = File(tmp, "hearsay-lfm3-audio-2b-cleanup-v1-Q4_0.gguf").apply { writeText("old") }
-            // New version not started: load the kept v1.
-            assertEquals(v1, ModelManager.pickUsable(asset, current, listOf(v1)))
-            // Interrupted download (only a .part, or a wrong-size file): still v1.
+            val v2 = File(tmp, "hearsay-lfm3-audio-2b-cleanup-v2-Q4_0.gguf").apply { writeText("old") }
+            // New version not started: load the kept v2.
+            assertEquals(v2, ModelManager.pickUsable(asset, current, listOf(v2)))
+            // Interrupted download (only a .part, or a wrong-size file): still v2.
             File(current.path + ".part").writeText("half")
-            assertEquals(v1, ModelManager.pickUsable(asset, current, listOf(v1)))
+            assertEquals(v2, ModelManager.pickUsable(asset, current, listOf(v2)))
             RandomAccessFile(current, "rw").use { it.setLength(1024L) }
-            assertEquals(v1, ModelManager.pickUsable(asset, current, listOf(v1)))
+            assertEquals(v2, ModelManager.pickUsable(asset, current, listOf(v2)))
         } finally { tmp.deleteRecursively() }
     }
 

@@ -95,15 +95,15 @@ class ModelManager(context: Context) {
          * Runs one whole-utterance pass from 16 kHz PCM directly to cleaned text, skipping the separate cleanup LLM.
          */
         LFM3_AUDIO_2B(
-            "LFM3-Audio 2B Hearsay Cleanup v2 (Liquid AI, LFM Open License) · single-model speech + cleanup",
+            "LFM3-Audio 2B Hearsay Cleanup v4 (Liquid AI, LFM Open License) · single-model speech + cleanup",
             Kind.SPEECH, Engine.LFM3_AUDIO, "lfm3-audio-2b",
             listOf(
-                // Hearsay cleanup fine-tune v2 (Dec 2026: Q4_0).
-                // Base LFM3-Audio-2B-Q4_0.gguf and v1 are in SUPERSEDED: deleted on start and upgraded in-place.
+                // Hearsay cleanup fine-tune v4 (Dec 2026: Q4_0).
+                // Base LFM3-Audio-2B-Q4_0.gguf, v1 and v2 are in SUPERSEDED: kept working until v4 is verified, then removed.
                 Asset(
-                    "hearsay-lfm3-audio-2b-cleanup-v2-Q4_0.gguf",
-                    "https://github.com/kushagrakshatri/hearsay/releases/download/model-hearsay-lfm3-audio-2b-cleanup-v2/hearsay-lfm3-audio-2b-cleanup-v2-Q4_0.gguf",
-                    1_049_618_816, "9bc29d00bcd6050f2d6a51a0501b23032bf2f756c0fa1366a946caa3fb18c8b5",
+                    "hearsay-lfm3-audio-2b-cleanup-v4-Q4_0.gguf",
+                    "https://github.com/kushagrakshatri/hearsay/releases/download/model-hearsay-lfm3-audio-2b-cleanup-v4/hearsay-lfm3-audio-2b-cleanup-v4-Q4_0.gguf",
+                    1_049_618_816, "04163f9193f4e56ea4dd14ec98b430f4947d883941b2664cf79dfe8e52ca5c89",
                 ),
                 Asset(
                     "mmproj-LFM3-Audio-2B-Q4_K_M.gguf",
@@ -504,6 +504,7 @@ class ModelManager(context: Context) {
             "hearsay-qwen3-0.6b-cleanup-v3-Q8_0.gguf" to Model.HEARSAY_CLEAN_NAMES,
             "LFM3-Audio-2B-Q4_0.gguf" to Model.LFM3_AUDIO_2B,
             "hearsay-lfm3-audio-2b-cleanup-v1-Q4_0.gguf" to Model.LFM3_AUDIO_2B,
+            "hearsay-lfm3-audio-2b-cleanup-v2-Q4_0.gguf" to Model.LFM3_AUDIO_2B,
         ) }
         private const val KEY_UPGRADE = "upgrade_"
         /** Free space kept beyond an upgrade's own bytes, so the phone isn't left full. */
