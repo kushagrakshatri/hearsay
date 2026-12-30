@@ -48,16 +48,19 @@ object Prefs {
 
     /** The guided first-run setup was finished or skipped. */
     // Floating mic: shown when its accessibility service is on and this is true; position is
-    // x from the right edge and y relative to the keyboard's top (MIN_VALUE = default).
+    // which side it is docked to and y relative to the keyboard's top (MIN_VALUE = default).
     fun bubbleOn(c: Context): Boolean = p(c).getBoolean("bubble_on", true)
     fun setBubbleOn(c: Context, on: Boolean) = p(c).edit().putBoolean("bubble_on", on).apply()
-    fun bubbleX(c: Context): Int = p(c).getInt("bubble_x", -1)
+    /** Docked on the left edge. Before the side was stored, the spot was "bubble_x" pixels from the right. */
+    fun bubbleLeft(c: Context, screenW: Int): Boolean =
+        if (p(c).contains("bubble_left")) p(c).getBoolean("bubble_left", false) else p(c).getInt("bubble_x", 0) > screenW / 2
     fun bubbleDy(c: Context): Int = p(c).getInt("bubble_dy", Int.MIN_VALUE)
-    fun setBubblePos(c: Context, x: Int, dy: Int) = p(c).edit().putInt("bubble_x", x).putInt("bubble_dy", dy).apply()
+    fun setBubblePos(c: Context, left: Boolean, dy: Int) =
+        p(c).edit().putBoolean("bubble_left", left).putInt("bubble_dy", dy).remove("bubble_x").apply()
     /** "package|reason" from the floating mic's last check (empty reason = it showed). */
     fun bubbleWhy(c: Context): String = p(c).getString("bubble_why", null) ?: ""
     fun setBubbleWhy(c: Context, v: String) = p(c).edit().putString("bubble_why", v).apply()
-    fun resetBubblePos(c: Context) = p(c).edit().remove("bubble_x").remove("bubble_dy").apply()
+    fun resetBubblePos(c: Context) = p(c).edit().remove("bubble_x").remove("bubble_left").remove("bubble_dy").apply()
 
     /** Learn names and terms from the user's fixes to dictated text. */
     fun learnWords(c: Context): Boolean = p(c).getBoolean("learn_words", true)

@@ -1,6 +1,5 @@
 package dev.offlineflow.model
 
-import android.app.ActivityManager
 import android.content.Context
 import java.io.File
 import java.io.FileOutputStream
@@ -46,9 +45,6 @@ class ModelManager(context: Context) {
     val engineCacheDir = File(context.cacheDir, "litertlm")
     /** Which LiteRT-LM backends failed to start on this phone, so they aren't retried. */
     val engineStateDir = File(context.filesDir, "engine-state")
-    private val totalRam: Long = ActivityManager.MemoryInfo().also {
-        context.getSystemService(ActivityManager::class.java).getMemoryInfo(it)
-    }.totalMem
 
     /** STREAMING: a cache-aware streaming speech model, picked only in Settings → Testing (never in the speech picker). */
     enum class Kind { SPEECH, CLEANUP, STREAMING }
@@ -275,9 +271,9 @@ class ModelManager(context: Context) {
         val size: String get() = if (approxMb >= 1000) "%.1f GB".format(approxMb / 1000f) else "$approxMb MB"
     }
 
-    /** Parakeet peaks around 1.1 GB of RAM; give it to phones with ~6 GB or more. */
+    /** The one voice model: LFM3-Audio goes from audio to clean text in a single pass. */
     val recommended: Model
-        get() = if (totalRam >= 5_500_000_000L) Model.PARAKEET_V2 else Model.WHISPER_BASE_EN
+        get() = Model.LFM3_AUDIO_2B
 
     /** Run Parakeet on sherpa-onnx's recognizer instead of Hearsay's own engine (Settings switch, kept for one release as an A/B). */
     var speechOnSherpa: Boolean
@@ -297,10 +293,18 @@ class ModelManager(context: Context) {
             prefs.edit().apply { if (value == null) remove(KEY_STREAMING) else putString(KEY_STREAMING, value.name) }.apply()
         }
 
+    /**
+     * The speech model in use: [recommended], unless another was picked in Settings → Diagnostics & Labs.
+     * Picks made with the old public model list (the "model" preference) are ignored, so everyone is on the
+     * one engine.
+     */
     var selected: Model
         get() = prefs.getString(KEY_MODEL, null)
             ?.let { name -> Model.entries.firstOrNull { it.name == name && it.kind == Kind.SPEECH } } ?: recommended
-        set(value) { require(value.kind == Kind.SPEECH); prefs.edit().putString(KEY_MODEL, value.name).apply() }
+        set(value) {
+            require(value.kind == Kind.SPEECH)
+            prefs.edit().apply { if (value == recommended) remove(KEY_MODEL) else putString(KEY_MODEL, value.name) }.apply()
+        }
 
     /**
      * Cleanup LLM default: Gemma 4 E2B on LiteRT-LM (GPU, CPU fallback) on ~8 GB+ phones (it
@@ -582,7 +586,7 @@ class ModelManager(context: Context) {
         /** One download per model at a time across the app (background upgrade and the download buttons). */
         private val locks = java.util.concurrent.ConcurrentHashMap<Model, Any>()
         private fun lockFor(m: Model): Any = locks.getOrPut(m) { Any() }
-        private const val KEY_MODEL = "model"
+        private const val KEY_MODEL = "lab_model"
         private const val KEY_CLEANUP = "cleanup"
         private const val KEY_SHERPA = "speech_sherpa"
         private const val KEY_STREAMING = "speech_streaming"

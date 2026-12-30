@@ -6,7 +6,6 @@ import android.content.ComponentCallbacks2
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Color
-import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.text.TextUtils
 import android.view.ContextThemeWrapper
@@ -14,10 +13,8 @@ import android.widget.ImageView
 import androidx.core.graphics.ColorUtils
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
-import com.google.android.material.color.DynamicColors
-import com.google.android.material.color.MaterialColors
-import com.google.android.material.R as M
 import dev.offlineflow.R
+import dev.offlineflow.Ui
 import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.os.SystemClock
@@ -36,12 +33,12 @@ import dev.offlineflow.asr.SpeechEngine
 import dev.offlineflow.audio.Recorder
 import dev.offlineflow.audio.SpeechGate
 import dev.offlineflow.cleanup.Cleaner
-import dev.offlineflow.cleanup.Commands
 import dev.offlineflow.cleanup.Continuity
 import dev.offlineflow.cleanup.CorrectionWatch
 import dev.offlineflow.cleanup.ScreenNameCache
 import dev.offlineflow.cleanup.ScreenNames
 import dev.offlineflow.cleanup.Words
+import dev.offlineflow.core.Landing
 import dev.offlineflow.core.Learning
 import android.view.inputmethod.ExtractedTextRequest
 import dev.offlineflow.cloud.CloudClient
@@ -55,10 +52,9 @@ import dev.offlineflow.model.ModelManager
 import kotlinx.coroutines.*
 
 /**
- * Keyboard: hold the mic and talk, or tap it for hands-free (stops on its own when you pause,
- * or tap again). Raw on-device transcript, lightly
- * cleaned up by a local LLM (or RulesCleaner when cleanup is off), is committed at the cursor. "Raw" swaps the last insert
- * back to the exact transcript.
+ * Keyboard: hold the Hearsay key and talk, or tap it for hands-free (stops on its own when you pause,
+ * or tap again). The cleaned text is committed at the cursor; the undo key swaps the last insert back
+ * to the words as heard, when cleanup changed them.
  */
 class OfflineFlowIME : InputMethodService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -72,7 +68,7 @@ class OfflineFlowIME : InputMethodService() {
     private var handsFree = false
 
     private lateinit var status: TextView
-    private lateinit var mic: MicButton
+    private lateinit var dock: MicDock
     private lateinit var micHint: TextView
     private lateinit var undoKey: ImageView
     private lateinit var styleChip: TextView
@@ -83,13 +79,11 @@ class OfflineFlowIME : InputMethodService() {
     /** Why the last cloud call fell back to on-device, shown once in the status line. */
     private var cloudNote: String? = null
     private var lastInserted: String? = null
-    private var hasSelection = false
     private val watch = CorrectionWatch()
     private var fieldKey: String? = null
     // Testing diagnostics: the last dictation's id, and the one CorrectionWatch is watching (null: diagnostics off).
     private var lastDictationId: String? = null
     private var watchedId: String? = null
-    private lateinit var wave: LevelView
 
     override fun onCreate() {
         super.onCreate()
@@ -97,25 +91,24 @@ class OfflineFlowIME : InputMethodService() {
     }
 
     override fun onCreateInputView(): View {
-        // Material You colors from the wallpaper on Android 12+, brand colors otherwise; follows dark mode.
-        val t = DynamicColors.wrapContextIfAvailable(ContextThemeWrapper(this, R.style.Theme_Hearsay))
-        fun c(attr: Int) = MaterialColors.getColor(t, attr, Color.GRAY)
-        val dp = resources.displayMetrics.density
-        fun px(v: Int) = (v * dp).toInt()
-        val onSurface = c(M.attr.colorOnSurface)
-        val keyBg = c(M.attr.colorSurfaceContainerHighest)
+        // The fixed Field Recorder theme (no wallpaper colors); follows dark mode.
+        val t = ContextThemeWrapper(this, R.style.Theme_Hearsay)
+        val ui = Ui(t)
+        fun px(v: Int) = ui.dp(v)
+        val onSurface = ui.onSurface
+        val ripple = ColorStateList.valueOf(ColorUtils.setAlphaComponent(onSurface, 40))
 
         status = TextView(t).apply {
-            textSize = 14f; setTextColor(c(M.attr.colorOnSurfaceVariant)); maxLines = 2
+            textSize = 13f; setTextColor(ui.onSurfaceVariant); maxLines = 2
             ellipsize = TextUtils.TruncateAt.END; gravity = Gravity.CENTER
             compoundDrawablePadding = px(6)
             setPadding(px(16), 0, px(16), 0)
         }
-        statusIconTint = c(M.attr.colorOnSurfaceVariant)
+        statusIconTint = ui.onSurfaceVariant
         styleChip = TextView(t).apply {
-            textSize = 13f; setTextColor(c(M.attr.colorOnSecondaryContainer)); gravity = Gravity.CENTER
-            setPadding(px(14), px(6), px(14), px(6))
-            background = GradientDrawable().apply { cornerRadius = 16 * dp; setColor(c(M.attr.colorSecondaryContainer)) }
+            textSize = 13f; setTextColor(onSurface); gravity = Gravity.CENTER
+            minHeight = px(36); setPadding(px(14), px(6), px(14), px(6))
+            background = RippleDrawable(ripple, ui.box(ui.surface, 9, ui.hairline), null)
             contentDescription = "Writing style. Tap to change for this app"
             setOnClickListener {
                 style = style.next()
@@ -130,21 +123,20 @@ class OfflineFlowIME : InputMethodService() {
                 warmStyle()
             }
         }
-        mic = MicButton(t).apply {
-            idleColor = c(M.attr.colorPrimary); iconColor = c(M.attr.colorOnPrimary)
-            activeColor = c(M.attr.colorError); busyColor = c(M.attr.colorPrimary)
-            setOnTouchListener(::onMicTouch)
+        dock = MicDock(t).apply {
+            onPress(::onMicTouch)
+            onAccessibilityTap = ::accessibilityTap
         }
         micHint = TextView(t).apply {
-            textSize = 12f; setTextColor(c(M.attr.colorOnSurfaceVariant)); gravity = Gravity.CENTER
+            textSize = 12f; setTextColor(ui.onSurfaceVariant); gravity = Gravity.CENTER
+            setPadding(0, px(8), 0, 0)
         }
         fun key(icon: Int, desc: String) = ImageView(t).apply {
             setImageResource(icon); imageTintList = ColorStateList.valueOf(onSurface)
             scaleType = ImageView.ScaleType.CENTER; contentDescription = desc
-            background = RippleDrawable(ColorStateList.valueOf(ColorUtils.setAlphaComponent(onSurface, 40)),
-                GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(keyBg) }, null)
+            background = RippleDrawable(ripple, ui.box(ui.surface, 8, ui.hairline), null)
             isClickable = true
-            layoutParams = LinearLayout.LayoutParams(px(52), px(52)).apply { marginStart = px(4); marginEnd = px(4) }
+            layoutParams = LinearLayout.LayoutParams(0, px(48), 1f).apply { marginStart = px(2); marginEnd = px(2) }
         }
         val switchKey = key(R.drawable.ic_keyboard, "Switch keyboard").apply {
             setOnClickListener { tap(it); if (Build.VERSION.SDK_INT >= 28) switchToPreviousInputMethod() }
@@ -157,46 +149,41 @@ class OfflineFlowIME : InputMethodService() {
         val enterKey = key(R.drawable.ic_return, "Enter").apply { setOnClickListener { tap(it); enter() } }
         updateUndo()
 
-        wave = LevelView(t).apply { visibility = View.INVISIBLE; color = c(M.attr.colorPrimary) }
         val gear = ImageView(t).apply {
-            setImageResource(R.drawable.ic_settings); imageTintList = ColorStateList.valueOf(c(M.attr.colorOnSurfaceVariant))
+            setImageResource(R.drawable.ic_settings); imageTintList = ColorStateList.valueOf(ui.onSurfaceVariant)
             scaleType = ImageView.ScaleType.CENTER; contentDescription = "Hearsay settings"
-            background = RippleDrawable(ColorStateList.valueOf(ColorUtils.setAlphaComponent(onSurface, 40)), null,
-                GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE) })
+            background = RippleDrawable(ripple, null, ui.box(Color.WHITE, 9))
             setOnClickListener {
                 tap(it)
                 startActivity(android.content.Intent(this@OfflineFlowIME, dev.offlineflow.SettingsActivity::class.java)
+                    .putExtra(dev.offlineflow.SettingsActivity.EXTRA_TAB, dev.offlineflow.SettingsActivity.TAB_SETTINGS)
                     .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
             }
         }
-        val side = { g: Int -> LinearLayout(t).apply { orientation = LinearLayout.HORIZONTAL; gravity = g or Gravity.CENTER_VERTICAL } }
-        val left = side(Gravity.START).apply { addView(switchKey); addView(undoKey) }
-        val right = side(Gravity.END).apply { addView(backKey); addView(enterKey) }
+        val side = { LinearLayout(t).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL } }
+        val left = side().apply { addView(switchKey); addView(undoKey) }
+        val right = side().apply { addView(backKey); addView(enterKey) }
         val main = LinearLayout(t).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
             addView(left, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            addView(mic, LinearLayout.LayoutParams(px(112), px(112)))
+            addView(dock, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, px(dev.offlineflow.Hardware.HOUSING_DP))
+                .apply { marginStart = px(4); marginEnd = px(4) })
             addView(right, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         }
         return LinearLayout(t).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(c(M.attr.colorSurfaceContainer))
-            setPadding(px(12), px(10), px(12), px(12))
+            setBackgroundColor(ui.canvas)
+            setPadding(px(8), px(10), px(8), px(12))
             // Top: style on the left, settings on the right.
             addView(LinearLayout(t).apply {
                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                 addView(styleChip)
                 addView(View(t), LinearLayout.LayoutParams(0, 1, 1f))
-                addView(gear, LinearLayout.LayoutParams(px(40), px(40)))
+                addView(gear, LinearLayout.LayoutParams(px(48), px(48)))
             })
-            // Stage: what's happening right now. Words when idle or done, the live waveform while listening.
-            addView(android.widget.FrameLayout(t).apply {
-                addView(status, android.widget.FrameLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
-                addView(wave, android.widget.FrameLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, px(44), Gravity.CENTER).apply {
-                    marginStart = px(24); marginEnd = px(24)
-                })
-            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, px(60)))
+            // What's happening, in words. While listening the level strip in the dock speaks instead.
+            addView(status, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, px(52)))
             addView(main)
             addView(micHint)
             setMic(MicButton.State.IDLE)
@@ -226,21 +213,23 @@ class OfflineFlowIME : InputMethodService() {
 
     private fun secs(ms: Long) = if (ms < 1000) "$ms ms" else "%.1f s".format(ms / 1000f)
 
-    /** Sets the mic's look and the hint under it. */
+    /** Sets the dock's look and the hint under it. */
     private fun setMic(state: MicButton.State) {
-        if (!::mic.isInitialized) return
-        mic.state = state
+        if (!::dock.isInitialized) return
+        dock.state = state
         micHint.text = when (state) {
-            MicButton.State.IDLE -> if (hasSelection) "Talk to edit the selection" else "Hold to talk · tap for hands-free"
-            MicButton.State.LISTENING -> "Listening… let go when done"
-            MicButton.State.HANDS_FREE -> "Listening… pause or tap to stop"
+            MicButton.State.IDLE -> "Hold to talk · tap for hands-free"
+            MicButton.State.LISTENING -> "Let go when done"
+            MicButton.State.HANDS_FREE -> "Pause or tap to stop"
             MicButton.State.BUSY -> ""
         }
     }
 
     private fun updateUndo() {
         if (!::undoKey.isInitialized) return
-        val on = lastInserted != null && lastRaw != null && lastRaw != lastInserted
+        val raw = lastRaw
+        val inserted = lastInserted
+        val on = raw != null && inserted != null && Landing.cleanupChanged(raw, inserted)
         undoKey.alpha = if (on) 1f else 0.35f; undoKey.isEnabled = on
     }
 
@@ -282,12 +271,16 @@ class OfflineFlowIME : InputMethodService() {
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        // Dark system-bar icons on the light keyboard (the keyboard has its own window).
+        window?.window?.let {
+            androidx.core.view.WindowCompat.getInsetsController(it, it.decorView).isAppearanceLightNavigationBars =
+                !Ui(ContextThemeWrapper(this, R.style.Theme_Hearsay)).dark
+        }
         // Back in a field we dictated into (e.g. after fixing a word with another keyboard): learn from it.
         val key = info?.let { "${it.packageName}:${it.fieldId}" }
         learnFrom(key)
         fieldKey = key
         lastRaw = null; lastInserted = null
-        hasSelection = info != null && info.initialSelStart >= 0 && info.initialSelStart != info.initialSelEnd
         setMic(MicButton.State.IDLE); updateUndo()
         editorPkg = info?.packageName
         fieldKey?.let { key ->
@@ -298,9 +291,10 @@ class OfflineFlowIME : InputMethodService() {
         when {
             !hasMicPermission() -> say("Open Hearsay to allow the microphone")
             !speechAvailable() -> say("Open Hearsay to download a voice model")
-            CloudText.usingPlan(this) -> say("Voice on this phone \u00b7 cleanup by ChatGPT", R.drawable.ic_sparkle)
             CloudClient.speechOn(this) -> say("Cloud speech is on")
-            CloudText.on(this) -> say("Voice on this phone \u00b7 cloud cleanup")
+            // The one-pass voice model cleans up by itself; cloud cleanup only applies to a lab engine.
+            !models.selected.singlePassCleanup && CloudText.usingPlan(this) -> say("Voice on this phone \u00b7 cleanup by ChatGPT", R.drawable.ic_sparkle)
+            !models.selected.singlePassCleanup && CloudText.on(this) -> say("Voice on this phone \u00b7 cloud cleanup")
             else -> say("Private \u00b7 everything stays on this phone", R.drawable.ic_lock)
         }
         warmUp()
@@ -314,7 +308,6 @@ class OfflineFlowIME : InputMethodService() {
         nameCache.clear()
         handsFree = false
         setMic(MicButton.State.IDLE)
-        if (::wave.isInitialized) { wave.visibility = View.INVISIBLE; wave.clear(); status.visibility = View.VISIBLE }
         // Models stay loaded while the keyboard is hidden: their weights are memory-mapped file
         // pages the system can drop on its own, and reloading made the next dictation slow.
         // Real memory pressure frees them in onTrimMemory.
@@ -375,10 +368,10 @@ class OfflineFlowIME : InputMethodService() {
         }
     }
 
-    @SuppressLint("ClickableViewAccessibility")
-    private fun onMicTouch(v: View, e: MotionEvent): Boolean {
-        when (e.action) {
+    private fun onMicTouch(e: MotionEvent): Boolean {
+        when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                if (dock.state == MicButton.State.BUSY) return true
                 if (handsFree) { finishDictation(); return true } // second tap ends hands-free
                 micDownAt = SystemClock.elapsedRealtime()
                 startDictation()
@@ -395,23 +388,30 @@ class OfflineFlowIME : InputMethodService() {
         return true
     }
 
+    /** TalkBack's double tap can't hold: it starts hands-free, and the next one stops. */
+    private fun accessibilityTap() {
+        if (dock.state == MicButton.State.BUSY) return
+        if (recorder != null) { finishDictation(); return }
+        startDictation()
+        if (recorder != null) { handsFree = true; setMic(MicButton.State.HANDS_FREE) }
+    }
+
     private fun startDictation() {
         if (!hasMicPermission() || !speechAvailable()) return
         // Models dropped under memory pressure: start loading now, while the user talks.
         if (!Brain.isSinglePassSpeech(this, models) && (!Brain.engineLoaded(models.selected) || !Brain.cleanerLoaded(models))) warmUp()
-        status.visibility = View.INVISIBLE
         setMic(MicButton.State.LISTENING)
+        status.text = ""; status.setCompoundDrawablesRelative(null, null, null, null)
         val gate = SpeechGate.create(assets)
         buzz()
-        wave.clear(); wave.visibility = View.VISIBLE
         // Names already in the field, for the cleanup model's live stretches (Hearsay Clean + names); the text before the
         // cursor doesn't change while the user talks, so the final pass reads the same names.
         val liveNames = kotlinx.coroutines.CompletableDeferred(runCatching { namesNearCursor() }.getOrDefault(emptyList()))
         val liveNow = Brain.liveSpeech(this, models, scope, style, liveNames, nameCache.get(fieldKey, SystemClock.elapsedRealtime())).also { live = it }
         recorder = Recorder(gate, endSilenceMs = Prefs.pauseMs(this), onSpeechEnd = {
             // Mic thread → main. Only hands-free ends on a pause; holding keeps listening.
-            mic.post { if (handsFree) finishDictation() }
-        }, onLevel = { level -> wave.post { wave.push(level); mic.push(level) } },
+            dock.post { if (handsFree) finishDictation() }
+        }, onLevel = { level -> dock.post { dock.push(level) } },
             onChunk = liveNow?.takeIf { !it.streaming }?.let { l -> { chunk: FloatArray -> l.add(chunk) } },
             endsOnPause = { handsFree },
             onAudio = liveNow?.takeIf { it.streaming }?.let { l -> { c: FloatArray -> l.feed(c) } }).also { it.start() }
@@ -423,8 +423,6 @@ class OfflineFlowIME : InputMethodService() {
         handsFree = false
         setMic(MicButton.State.IDLE)
         buzz()
-        wave.visibility = View.INVISIBLE
-        status.visibility = View.VISIBLE
         val upAt = SystemClock.elapsedRealtime()
         val audio = rec.stop()
         val drainMs = SystemClock.elapsedRealtime() - upAt
@@ -434,7 +432,7 @@ class OfflineFlowIME : InputMethodService() {
         val liveNow = live?.takeIf { rec.chunksSent > 0 || it.streaming }
         live = null
         val tail = rec.tail
-        // Captured now: the selection decides whether this is a command or a replacement.
+        // Captured now: with text selected the dictation replaces it, so nothing is previewed over it.
         val selected = currentInputConnection?.getSelectedText(0)?.toString()?.takeIf { it.isNotEmpty() }
         if (!rec.heardSpeech) { liveNow?.cancel(); say("Didn't catch that. Try again a little closer."); return }
         if (audio.size < Recorder.SAMPLE_RATE / 4) { liveNow?.cancel(); say("Too quick. Hold the mic while you talk."); return }
@@ -529,20 +527,11 @@ class OfflineFlowIME : InputMethodService() {
             stopPartialUpdates()
             val asrMs = SystemClock.elapsedRealtime() - t0
             timing.mark("speech_done")
-            // Command mode: "scratch that", or an edit instruction for the selection / last insert.
-            if (selected == null && Commands.isScratch(raw)) { clearComposingIfStreamed(); scratchLast(); return@launch }
-            if (selected == null && Commands.forLastInsert(raw)) clearComposingIfStreamed()
-            val target = when {
-                selected != null && Commands.forSelection(raw) -> selected
-                selected == null && Commands.forLastInsert(raw) && lastInsertAtCursor() -> lastInserted
-                else -> null
-            }
-            if (target != null) { clearComposingIfStreamed(); runCommand(target, raw, onSelection = selected != null, t0); return@launch }
             // A snippet trigger on its own inserts the saved text exactly, skipping cleanup.
             Snippets.load(this@OfflineFlowIME).match(raw)?.let { snippet ->
                 clearComposingIfStreamed()
                 val text = withLeadingSpace(snippet)
-                currentInputConnection?.commitText(text, 1)
+                if (currentInputConnection?.commitText(text, 1) == true) dock.land()
                 lastRaw = withLeadingSpace(raw.trim()); lastInserted = text
                 say("Snippet added", R.drawable.ic_bolt)
                 return@launch
@@ -599,11 +588,13 @@ class OfflineFlowIME : InputMethodService() {
             if (cleaned.isNotEmpty()) {
                 val before = if (streamedComposing) streamBefore else currentInputConnection?.getTextBeforeCursor(2, 0)
                 val text = withLeadingSpace(if (s == Style.VERBATIM) cleaned else Continuity.apply(cleaned, before), before)
-                currentInputConnection?.commitText(text, 1)
+                val committed = currentInputConnection?.commitText(text, 1) == true
                 streamedComposing = false
                 timing.mark("inserted")
-                lastRaw = withLeadingSpace(raw.trim(), before); lastInserted = text
+                lastRaw = withLeadingSpace(if (s == Style.VERBATIM) raw.trim() else Continuity.apply(raw.trim(), before), before)
+                lastInserted = text
                 startWatch(text)
+                if (committed) dock.land()
             } else {
                 clearComposingIfStreamed()
             }
@@ -632,51 +623,10 @@ class OfflineFlowIME : InputMethodService() {
             }
           } finally {
             clearComposingIfStreamed()
-            if (recorder == null) setMic(MicButton.State.IDLE)
+            if (recorder == null && dock.state == MicButton.State.BUSY) setMic(MicButton.State.IDLE)
             updateUndo()
           }
         }
-    }
-
-    /** Applies a spoken edit [utterance] to [target] (the selection, or the last insert) with the local LLM. */
-    private suspend fun runCommand(target: String, utterance: String, onSelection: Boolean, t0: Long) {
-        val instruction = Commands.instruction(utterance)
-        if (target.length > MAX_EDIT_CHARS) { say("That's a lot of text. Edit up to about 400 words at a time."); return }
-        if (!cleanupAvailable()) {
-            say("Voice edits need cleanup on. Turn it on in Hearsay."); return
-        }
-        if (Brain.editsNeedBiggerModel(this, models)) {
-            say("Voice edits need Balanced or Best downloaded. Fast only cleans up."); return
-        }
-        say("${instruction.replaceFirstChar { it.uppercase() }}\u2026", R.drawable.ic_sparkle)
-        suspend fun local() = Brain.editLocal(this, models, target, instruction)
-        val edited = try {
-            if (CloudText.on(this)) try {
-                withContext(Dispatchers.IO) {
-                    LlmCleaner.editWith(target.trim()) { max -> CloudText.chat(this@OfflineFlowIME, LlmCleaner.editMessages(target.trim(), instruction), max) }
-                        ?: error("cloud edit returned nothing usable")
-                }
-            } catch (t: Throwable) {
-                Log.w(TAG, "cloud command failed, using on-device", t)
-                local()
-            } else local()
-        } catch (t: Throwable) {
-            Log.e(TAG, "command failed", t); dev.offlineflow.telemetry.Telemetry.problem("voice edit failed", t, level = dev.offlineflow.telemetry.Telemetry.Level.ERROR); null
-        }
-        if (edited == null) { say("Couldn't do \u201c$instruction\u201d. Try saying it another way."); return }
-        val ic = currentInputConnection ?: return
-        if (onSelection) {
-            ic.commitText(edited, 1) // replaces the selection
-            lastRaw = target; lastInserted = edited
-        } else {
-            val ins = lastInserted ?: return
-            if (ic.getTextBeforeCursor(ins.length, 0)?.toString() != ins) { say("The text changed, so I left it alone"); return }
-            val text = (if (ins.startsWith(" ")) " " else "") + edited
-            ic.deleteSurroundingText(ins.length, 0)
-            ic.commitText(text, 1)
-            lastRaw = ins; lastInserted = text
-        }
-        say("Done \u00b7 undo brings back the original", R.drawable.ic_check)
     }
 
     /** The field's whole text (as far as the app shares it) and where the cursor is. */
@@ -726,31 +676,9 @@ class OfflineFlowIME : InputMethodService() {
         return ScreenNames.from(listOf(before), { w -> w.lowercase().replace('\u2019', '\'') in common }, limit = 15)
     }
 
-    private fun lastInsertAtCursor(): Boolean {
-        val ins = lastInserted ?: return false
-        return currentInputConnection?.getTextBeforeCursor(ins.length, 0)?.toString() == ins
-    }
-
-    private fun scratchLast() {
-        val ins = lastInserted
-        if (ins != null && lastInsertAtCursor()) {
-            currentInputConnection?.deleteSurroundingText(ins.length, 0)
-            lastInserted = null; lastRaw = null
-            say("Removed what you just said")
-            updateUndo()
-        } else say("Nothing to remove")
-    }
-
     override fun onUpdateSelection(oldSelStart: Int, oldSelEnd: Int, newSelStart: Int, newSelEnd: Int, candidatesStart: Int, candidatesEnd: Int) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
         if (recorder == null && watch.watching != null) snapshotField()
-        val sel = newSelStart != newSelEnd
-        if (sel == hasSelection) return
-        hasSelection = sel
-        if (recorder == null && ::mic.isInitialized && mic.state == MicButton.State.IDLE) setMic(MicButton.State.IDLE)
-        if (sel && !CloudText.on(this)) scope.launch(llmDispatcher) {
-            runCatching { (cleanerForSelected() as? LlmCleaner)?.warmEdit() }.onFailure { Log.e(TAG, "edit warm-up failed", it) }
-        }
     }
 
     private fun rulesFor(text: String, s: Style): String {
@@ -767,7 +695,7 @@ class OfflineFlowIME : InputMethodService() {
             ic.commitText(raw, 1)
             lastInserted = raw
             lastDictationId?.let { dev.offlineflow.telemetry.Telemetry.followUp(it, "undo to raw", ins, raw) }
-        }
+        } else say("The text changed, so I left it alone")
         updateUndo()
     }
 
@@ -775,7 +703,7 @@ class OfflineFlowIME : InputMethodService() {
         if (!before.isNullOrEmpty() && !before.last().isWhitespace()) " $s" else s
 
     private fun buzz() {
-        if (Prefs.haptics(this)) mic.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+        if (Prefs.haptics(this)) dock.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
     }
 
     private fun hasMicPermission() =
@@ -784,6 +712,5 @@ class OfflineFlowIME : InputMethodService() {
     companion object {
         private const val TAG = "OfflineFlowIME"
         private const val TAP_MS = 350L
-        private const val MAX_EDIT_CHARS = 2400
     }
 }

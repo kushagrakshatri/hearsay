@@ -42,7 +42,7 @@ enum class Style(val label: String) {
                 val saved = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(key(pkg), null)
                 saved?.let { s -> entries.firstOrNull { it.name == s }?.let { return it } }
             }
-            return default(pkg, info?.inputType ?: 0)
+            return default(pkg, info?.inputType ?: 0, fallback(context))
         }
 
         /** Same as [forEditor] for a field we only know by app and input type (the floating mic). */
@@ -51,13 +51,24 @@ enum class Style(val label: String) {
                 val saved = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(key(pkg), null)
                 saved?.let { s -> entries.firstOrNull { it.name == s }?.let { return it } }
             }
-            return default(pkg, inputType)
+            return default(pkg, inputType, fallback(context))
         }
+
+        /** Settings → Default writing style: used for apps Hearsay has no style of its own for. */
+        fun fallback(context: Context): Style {
+            val saved = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(FALLBACK, null)
+            return entries.firstOrNull { it.name == saved } ?: POLISHED
+        }
+
+        fun setFallback(context: Context, style: Style) =
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(FALLBACK, style.name).apply()
+
+        private const val FALLBACK = "default_style"
 
         fun save(context: Context, pkg: String, style: Style) =
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(key(pkg), style.name).apply()
 
-        fun default(pkg: String?, inputType: Int): Style {
+        fun default(pkg: String?, inputType: Int, fallback: Style = POLISHED): Style {
             val cls = inputType and InputType.TYPE_MASK_CLASS
             val variation = inputType and InputType.TYPE_MASK_VARIATION
             // TYPE_NULL (0) means the app didn't say: many apps (Compose, Flutter, React Native) leave it
@@ -75,7 +86,7 @@ enum class Style(val label: String) {
                 in POLISHED_APPS -> POLISHED
                 else -> when (variation) {
                     InputType.TYPE_TEXT_VARIATION_SHORT_MESSAGE -> CASUAL
-                    else -> POLISHED
+                    else -> fallback
                 }
             }
         }

@@ -1,5 +1,6 @@
 package dev.offlineflow.ime
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -8,84 +9,91 @@ import android.graphics.drawable.Drawable
 import android.os.SystemClock
 import android.view.View
 import androidx.core.content.ContextCompat
-import androidx.core.graphics.ColorUtils
+import dev.offlineflow.Hardware
 import dev.offlineflow.R
 import kotlin.math.min
-import kotlin.math.sqrt
 
 /**
- * The round mic key. Idle: a filled circle with a mic. Listening: a halo that breathes with your
- * voice. Hands-free: a stop square. Busy: a spinning arc while speech and cleanup run.
+ * The signature Hearsay key: a 48dp vermilion square with a dark glyph. Idle and hold-to-talk: a mic.
+ * Hands-free: a stop square. Busy: a charcoal key with a spinning vermilion arc (still when the phone's
+ * animations are off). Theme-independent, so it reads on any host app. [MicDock] gives it its housing,
+ * its level strip, its touch target and what TalkBack reads.
  */
 class MicButton(context: Context) : View(context) {
     enum class State { IDLE, LISTENING, HANDS_FREE, BUSY }
 
     var state = State.IDLE
-        set(v) { field = v; contentDescription = describe(v); invalidate() }
+        set(v) { field = v; invalidate() }
 
-    var idleColor = 0
-    var activeColor = 0
-    var iconColor = 0
-    var busyColor = 0
-
+    private val d = resources.displayMetrics.density
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val halo = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val arc = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeWidth = 3.5f * resources.displayMetrics.density
+    private val sheen = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = d; color = 0x40FFFFFF }
+    private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 2.5f * d; strokeCap = Paint.Cap.ROUND }
+    private val mic: Drawable = ContextCompat.getDrawable(context, R.drawable.ic_mic)!!.mutate().apply { setTint(Hardware.GLYPH) }
+    private val box = RectF()
+
+    init {
+        isDuplicateParentStateEnabled = true
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
     }
-    private val mic: Drawable = ContextCompat.getDrawable(context, R.drawable.ic_mic)!!.mutate()
-    private val stop: Drawable = ContextCompat.getDrawable(context, R.drawable.ic_stop)!!.mutate()
-    private var level = 0f
-    private var shown = 0f
-    private val oval = RectF()
 
-    init { contentDescription = describe(state); isClickable = true }
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val s = (Hardware.KEY_DP * d).toInt()
+        setMeasuredDimension(resolveSize(s, widthMeasureSpec), resolveSize(s, heightMeasureSpec))
+    }
 
-    /** One mic RMS reading (0..1). */
-    fun push(rms: Float) { level = sqrt(min(1f, rms * 10f)); invalidate() }
+    override fun drawableStateChanged() { super.drawableStateChanged(); invalidate() }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        val side = min(width, height).toFloat()
         val cx = width / 2f; val cy = height / 2f
-        val r = min(width, height) / 2f * 0.72f
-        val listening = state == State.LISTENING || state == State.HANDS_FREE
-
-        if (listening) {
-            shown += (level - shown) * 0.35f
-            halo.color = ColorUtils.setAlphaComponent(activeColor, 60)
-            canvas.drawCircle(cx, cy, r * (1.08f + 0.30f * shown), halo)
-            halo.color = ColorUtils.setAlphaComponent(activeColor, 36)
-            canvas.drawCircle(cx, cy, r * (1.16f + 0.42f * shown), halo)
-            if (shown > 0.01f || level > 0f) postInvalidateOnAnimation()
-        } else shown = 0f
-
-        fill.color = when (state) {
-            State.IDLE -> idleColor
-            State.BUSY -> ColorUtils.setAlphaComponent(idleColor, 150)
-            else -> activeColor
+        // A short press-in, like a real key.
+        val inset = if (isPressed && state != State.BUSY) side * 0.025f else 0f
+        box.set(cx - side / 2 + inset, cy - side / 2 + inset, cx + side / 2 - inset, cy + side / 2 - inset)
+        fill.color = when {
+            state == State.BUSY -> Hardware.BUSY_KEY
+            isPressed -> Hardware.VERMILION_PRESSED
+            else -> Hardware.VERMILION
         }
-        canvas.drawCircle(cx, cy, r, fill)
-
-        if (state == State.BUSY) {
-            arc.color = busyColor
-            val a = (SystemClock.uptimeMillis() % 1000L) / 1000f * 360f
-            val pad = arc.strokeWidth * 2
-            oval.set(cx - r - pad, cy - r - pad, cx + r + pad, cy + r + pad)
-            canvas.drawArc(oval, a, 90f, false, arc)
-            postInvalidateOnAnimation()
+        val r = 11 * d
+        canvas.drawRoundRect(box, r, r, fill)
+        if (state != State.BUSY) {
+            // The light catching the top edge.
+            canvas.save()
+            canvas.clipRect(box.left, box.top, box.right, box.top + r)
+            box.inset(d / 2, d / 2)
+            canvas.drawRoundRect(box, r, r, sheen)
+            canvas.restore()
         }
-
-        val icon = if (state == State.HANDS_FREE) stop else mic
-        val s = (r * 0.85f).toInt()
-        icon.setBounds((cx - s / 2).toInt(), (cy - s / 2).toInt(), (cx + s / 2).toInt(), (cy + s / 2).toInt())
-        icon.setTint(iconColor)
-        icon.draw(canvas)
+        when (state) {
+            State.BUSY -> drawBusy(canvas, cx, cy)
+            State.HANDS_FREE -> {
+                fill.color = Hardware.GLYPH
+                val half = 6.5f * d
+                canvas.drawRoundRect(cx - half, cy - half, cx + half, cy + half, 2.5f * d, 2.5f * d, fill)
+            }
+            else -> {
+                val half = (12 * d).toInt()
+                mic.setBounds(cx.toInt() - half, cy.toInt() - half, cx.toInt() + half, cy.toInt() + half)
+                mic.draw(canvas)
+            }
+        }
     }
 
-    private fun describe(s: State) = when (s) {
-        State.IDLE -> "Microphone. Hold to talk, tap for hands-free"
-        State.LISTENING -> "Listening"
-        State.HANDS_FREE -> "Listening hands-free. Tap to stop"
-        State.BUSY -> "Working"
+    private fun drawBusy(canvas: Canvas, cx: Float, cy: Float) {
+        val r = 11 * d - ring.strokeWidth / 2
+        box.set(cx - r, cy - r, cx + r, cy + r)
+        ring.color = Hardware.BUSY_TRACK
+        canvas.drawArc(box, 0f, 360f, false, ring)
+        ring.color = Hardware.VERMILION
+        val spins = ValueAnimator.areAnimatorsEnabled()
+        val start = if (spins) (SystemClock.uptimeMillis() % SPIN_MS) * 360f / SPIN_MS - 90f else -90f
+        canvas.drawArc(box, start, 90f, false, ring)
+        if (spins) postInvalidateOnAnimation()
+    }
+
+    private companion object {
+        const val SPIN_MS = 700L
     }
 }

@@ -16,6 +16,9 @@ class StyleTest {
     @Test fun unknownShortMessageIsCasual() =
         assertEquals(Style.CASUAL, Style.default("x.y", text or InputType.TYPE_TEXT_VARIATION_SHORT_MESSAGE))
     @Test fun unknownIsPolished() = assertEquals(Style.POLISHED, Style.default("x.y", text))
+    @Test fun unknownTakesTheDefaultStyleSetting() = assertEquals(Style.CASUAL, Style.default("x.y", text, Style.CASUAL))
+    @Test fun appStyleBeatsTheDefaultStyleSetting() =
+        assertEquals(Style.POLISHED, Style.default("com.google.android.gm", text, Style.CASUAL))
     @Test fun cycles() = assertEquals(Style.CASUAL, Style.VERBATIM.next())
     @Test fun verbatimKeepsWords() = assertEquals("github.com/kushagra", RulesCleaner.verbatim("[BLANK_AUDIO] github.com/kushagra."))
 }

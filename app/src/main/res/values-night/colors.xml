@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Field Recorder, dark. -->
+    <color name="fr_canvas">#0F0F0E</color>
+    <color name="fr_surface">#171715</color>
+    <color name="fr_surface_muted">#22221F</color>
+    <color name="fr_ink">#F4F2ED</color>
+    <color name="fr_ink_muted">#9C988E</color>
+    <color name="fr_hairline">#2A2A26</color>
+    <color name="fr_hairline_strong">#3D3D37</color>
+    <color name="fr_ready">#4ADE80</color>
+    <color name="fr_paused">#FACC15</color>
+    <color name="fr_error">#FFB4AB</color>
+    <color name="fr_on_error">#690005</color>
+</resources>

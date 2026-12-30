@@ -2,22 +2,24 @@ package dev.offlineflow.bubble
 
 import android.Manifest
 import android.accessibilityservice.AccessibilityService
-import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.pm.PackageManager
-import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.text.TextUtils
+import android.util.DisplayMetrics
 import android.util.Log
 import android.view.ContextThemeWrapper
 import android.view.Gravity
@@ -31,14 +33,12 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.LinearLayout
 import android.widget.TextView
-import com.google.android.material.color.DynamicColors
-import com.google.android.material.color.MaterialColors
-import com.google.android.material.R as M
+import android.widget.Toast
+import dev.offlineflow.Hardware
 import dev.offlineflow.Prefs
 import dev.offlineflow.R
 import dev.offlineflow.audio.Recorder
 import dev.offlineflow.audio.SpeechGate
-import dev.offlineflow.cleanup.Commands
 import dev.offlineflow.cleanup.Continuity
 import dev.offlineflow.cleanup.CorrectionWatch
 import dev.offlineflow.cleanup.ScreenNameCache
@@ -50,8 +50,10 @@ import dev.offlineflow.cleanup.Style
 import dev.offlineflow.cloud.CloudClient
 import dev.offlineflow.cloud.CloudText
 import dev.offlineflow.core.Brain
+import dev.offlineflow.core.Landing
 import dev.offlineflow.core.Learning
 import dev.offlineflow.ime.MicButton
+import dev.offlineflow.ime.MicDock
 import dev.offlineflow.model.ModelManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -66,8 +68,9 @@ import kotlin.math.abs
 
 /**
  * The floating mic. When a text field is focused and a keyboard (any keyboard but Hearsay's)
- * is up, a round mic floats just above it. Hold to talk, tap for hands-free, drag to move.
- * Text goes into the focused field through accessibility (set text, or paste as a fallback).
+ * is up, the Hearsay key ([MicDock]) floats just above the row being typed in. Hold to talk, tap for
+ * hands-free, drag to move. Text goes into the focused field through accessibility (set text, or paste
+ * as a fallback), and the field is read back: if nothing arrived, a Retry chip appears.
  *
  * It reads the focused field (its app, input type, text and selection) to insert at the cursor
  * and pick the writing style. When "names on screen" is on, it also reads the visible text of
@@ -81,11 +84,24 @@ class BubbleService : AccessibilityService() {
     private lateinit var models: ModelManager
     private lateinit var wm: WindowManager
 
+    // The overlay: the dock (key + level strip) and, only when there is something to tap, one action chip.
     private var root: LinearLayout? = null
-    private lateinit var mic: MicButton
-    private lateinit var pill: TextView
+    private lateinit var dock: MicDock
+    private lateinit var chip: LinearLayout
+    private lateinit var chipText: TextView
+    private lateinit var chipButton: TextView
     private var params: WindowManager.LayoutParams? = null
     private var imeTop = 0
+    private var leftDock = false
+    /** How far the system puts the window from the y asked for, measured once it is laid out. */
+    private var yOffset = 0
+    private var yCorrections = 0
+    /** The focused text box and the band around it (with its Send button) the overlay keeps off. */
+    private var editorNode: AccessibilityNodeInfo? = null
+    private var editorRow: TargetFinder.NodeBounds? = null
+    private var chipAction: ChipAction? = null
+    /** The app being dictated into, so a retry never types into a different one. */
+    private var originPackage: String? = null
 
     private var recorder: Recorder? = null
 
@@ -96,17 +112,13 @@ class BubbleService : AccessibilityService() {
     private var downX = 0f; private var downY = 0f
     private var startX = 0; private var startY = 0
     private var dragging = false
-    private var lastInserted: String? = null
     private var warmedFor: String? = null
     private var lastEditable: AccessibilityNodeInfo? = null
-    // Undo to what you actually said: the raw words for the last cleaned insert.
-    private var lastRaw: String? = null
     // Testing diagnostics: the last dictation's id, and the one CorrectionWatch is watching (null: diagnostics off).
     private var lastDictationId: String? = null
     private var watchedId: String? = null
     // Set in onDestroy: a check still queued on the main thread must not put up a bubble nobody owns.
     private var destroyed = false
-    private var undoable = false
     // A voice-activity gate made ahead of time, so pressing the mic doesn't stall on loading it.
     @Volatile private var spareGate: SpeechGate? = null
     private var pendingX = 0; private var pendingY = 0
@@ -139,6 +151,11 @@ class BubbleService : AccessibilityService() {
                 main.removeCallbacks(learnRunnable)
                 main.postDelayed(learnRunnable, LEARN_AFTER_MS)
             }
+            if (src != null) {
+                checkChipStillApplies(src)
+                // A growing draft moves the composer row: keep clear of it.
+                if (src == editorNode) { main.removeCallbacks(repositionRunnable); main.postDelayed(repositionRunnable, REPOSITION_MS) }
+            }
             val captured = captureLastEditable(src)
             if (root?.visibility != View.VISIBLE || captured == TargetFinder.CaptureResult.Password) {
                 scheduleCheck(resetRetries = true)
@@ -160,9 +177,19 @@ class BubbleService : AccessibilityService() {
 
     override fun onInterrupt() {}
 
+    /** Rotation and other screen changes: place again once the windows have settled. */
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        yOffset = 0; yCorrections = 0
+        scheduleCheck(ROTATE_SETTLE_MS)
+        main.postDelayed(repositionRunnable, ROTATE_SETTLE_MS)
+    }
+
     private val checkRunnable = Runnable { check() }
     private val retryRunnable = Runnable { check() }
     private val learnRunnable = Runnable { learnNow() }
+    private val repositionRunnable = Runnable { reposition() }
+    private val chipTimeout = Runnable { dismissChip() }
 
     private fun cancelRetries() {
         main.removeCallbacks(retryRunnable)
@@ -199,9 +226,7 @@ class BubbleService : AccessibilityService() {
             val added = withContext(Dispatchers.IO) { runCatching { Learning.learn(this@BubbleService, change.typed, change.now) }.getOrDefault(emptyList()) }
             id?.let { dev.offlineflow.telemetry.Telemetry.edited(it, change, added) }
             if (added.isEmpty()) return@launch
-            val msg = Learning.message(added)
-            if (root?.visibility == View.VISIBLE) say(msg)
-            else android.widget.Toast.makeText(this@BubbleService, "Hearsay: $msg", android.widget.Toast.LENGTH_SHORT).show()
+            toast("Hearsay: " + Learning.message(added))
         }
     }
 
@@ -249,8 +274,25 @@ class BubbleService : AccessibilityService() {
         }
         if (why != null) note(why)
         val preconditionsMet = bubbleOn && !hearsayIme && micAllowed && speechReady
+        // Home's practice box has the same mic built in; a second one on top would only confuse.
+        if (target != null && isHomeSandbox(target)) {
+            dismissChip(); hide(); cancelRetries()
+            return
+        }
+        // A password box, or another app: forget the words waiting to be inserted or undone.
+        if (resolved.passwordBlocked) dismissChip()
+        (chipAction as? ChipAction.Retry)?.let { r -> if (target != null && target.packageName?.toString() != r.packageName) dismissChip() }
+        (chipAction as? ChipAction.Undo)?.let { u -> if (target != null && target != u.node) dismissChip() }
+        // Nothing to type into right now, but words are waiting: keep Retry up while the keyboard is.
+        if (target == null && ime != null && preconditionsMet && !resolved.passwordBlocked && chipAction is ChipAction.Retry) {
+            editorNode = null; editorRow = null
+            imeTop = imeTopOf(ime)
+            show()
+            return
+        }
         if (target == null || ime == null || !preconditionsMet) {
             nameCache.clear()
+            editorNode = null; editorRow = null
             hide()
             if (preconditionsMet) {
                 val retryDelay = TargetFinder.nextRetryDelayMs(
@@ -272,11 +314,43 @@ class BubbleService : AccessibilityService() {
             }
             return
         }
-        val imeRoot = runCatching { ime.window.root }.getOrNull()?.let(::AndroidNodeHandle)
-        imeTop = TargetFinder.computeImeTop(ime.bounds, imeRoot, resources.displayMetrics.heightPixels)
+        imeTop = imeTopOf(ime)
+        editorNode = target
+        editorRow = composerRow(target)
         show()
         warm(target)
         prefetchScreenNames(target)
+    }
+
+    private fun imeTopOf(ime: ImeWindowInfo): Int {
+        val imeRoot = runCatching { ime.window.root }.getOrNull()?.let(::AndroidNodeHandle)
+        return TargetFinder.computeImeTop(ime.bounds, imeRoot, screenSize().second)
+    }
+
+    private fun isHomeSandbox(node: AccessibilityNodeInfo) =
+        node.packageName?.toString() == packageName && node.viewIdResourceName?.endsWith(":id/home_sandbox") == true
+
+    /** The row holding [node] (and its Send button), from its own and its parents' bounds on screen. */
+    private fun composerRow(node: AccessibilityNodeInfo): TargetFinder.NodeBounds? {
+        var handle: TargetFinder.NodeHandle<AccessibilityNodeInfo>? = AndroidNodeHandle(node)
+        val editor = handle?.bounds() ?: return null
+        val ancestors = ArrayList<TargetFinder.NodeBounds>(4)
+        while (ancestors.size < 4) {
+            handle = handle?.parent() ?: break
+            ancestors += handle.bounds()
+        }
+        val (w, h) = screenSize()
+        return OverlayPlacement.composerRow(editor, ancestors, w, h, resources.displayMetrics.density)
+    }
+
+    /** The draft grew, the keyboard changed or the screen turned: measure again and move if needed. */
+    private fun reposition() {
+        if (destroyed || dragging || root?.visibility != View.VISIBLE) return
+        findImeWindow()?.let { imeTop = imeTopOf(it) }
+        editorNode?.let { node ->
+            if (runCatching { node.refresh() }.getOrDefault(false)) editorRow = composerRow(node)
+        }
+        place()
     }
 
     /**
@@ -442,55 +516,87 @@ class BubbleService : AccessibilityService() {
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
-    @SuppressLint("ClickableViewAccessibility")
     private fun show() {
         if (destroyed) return
         if (root == null) {
-            val t = DynamicColors.wrapContextIfAvailable(ContextThemeWrapper(this, R.style.Theme_Hearsay))
-            fun c(attr: Int) = MaterialColors.getColor(t, attr, Color.GRAY)
-            mic = MicButton(t).apply {
-                idleColor = c(M.attr.colorPrimary); iconColor = c(M.attr.colorOnPrimary)
-                activeColor = c(M.attr.colorError); busyColor = c(M.attr.colorPrimary)
-                elevation = dp(6).toFloat()
-                setOnTouchListener(::onTouch)
-            }
-            pill = TextView(t).apply {
-                textSize = 13f; setTextColor(c(M.attr.colorOnSurface)); maxLines = 2; ellipsize = TextUtils.TruncateAt.END
-                maxWidth = dp(220); visibility = View.GONE; elevation = dp(4).toFloat()
-                setPadding(dp(14), dp(8), dp(14), dp(8))
-                setOnClickListener { if (undoable) undoToRaw() }
-                background = GradientDrawable().apply { cornerRadius = dp(18).toFloat(); setColor(c(M.attr.colorSurfaceContainerHighest)) }
-            }
-            root = LinearLayout(t).apply {
-                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(6), dp(6), dp(6), dp(6))
-                addView(pill, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-                    .apply { marginEnd = dp(8) })
-                addView(mic, LinearLayout.LayoutParams(dp(SIZE_DP), dp(SIZE_DP)))
-            }
-            params = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                PixelFormat.TRANSLUCENT,
-            ).apply { gravity = Gravity.TOP or Gravity.END }
+            build()
+            val (w, _) = screenSize()
+            leftDock = Prefs.bubbleLeft(this, w)
+            arrange()
             place()
             runCatching { wm.addView(root, params) }.onFailure { Log.e(TAG, "overlay failed", it); root = null; return }
-        } else {
-            place(); runCatching { wm.updateViewLayout(root, params) }
         }
         root?.visibility = View.VISIBLE
+        place()
         cancelRetries()
         prepGate()
         reportMicSpot()
     }
 
+    private fun build() {
+        val t = ContextThemeWrapper(this, R.style.Theme_Hearsay)
+        dock = MicDock(t, compact = true).apply {
+            onPress(::onTouch)
+            onAccessibilityTap = ::accessibilityTap
+        }
+        chipText = TextView(t).apply {
+            textSize = 12.5f; setTextColor(Hardware.BONE); maxLines = 2; ellipsize = TextUtils.TruncateAt.END
+        }
+        chipButton = TextView(t).apply {
+            textSize = 12f; typeface = Typeface.create("sans-serif-medium", Typeface.BOLD); gravity = Gravity.CENTER
+            minWidth = dp(56); minimumWidth = dp(56); minHeight = dp(48); minimumHeight = dp(48)
+            isClickable = true; isFocusable = true
+            setOnClickListener { onChipAction() }
+        }
+        chip = LinearLayout(t).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+            visibility = View.GONE
+            background = GradientDrawable().apply {
+                cornerRadius = dp(13).toFloat(); setColor(Hardware.CHARCOAL); setStroke(dp(1), Hardware.RIM)
+            }
+            setPadding(dp(12), 0, dp(4), 0)
+            addView(chipText)
+            addView(chipButton, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(48)).apply { marginStart = dp(6) })
+        }
+        root = LinearLayout(t).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> measureOffset() }
+        }
+        params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            // Screen coordinates, the same ones the keyboard's and the text box's bounds come in.
+            if (Build.VERSION.SDK_INT >= 30) fitInsetsTypes = 0
+            if (Build.VERSION.SDK_INT >= 28) layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+    }
+
+    /** Puts the chip on the inward side of the dock, so the key stays at the docked edge. */
+    private fun arrange() {
+        val r = root ?: return
+        dock.mirrored = leftDock
+        if (r.childCount == 2 && (r.getChildAt(0) === dock) == leftDock) return
+        r.removeAllViews()
+        fun chipLp() = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(48)).apply {
+            if (leftDock) leftMargin = dp(8) else rightMargin = dp(8)
+        }
+        val dockLp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(Hardware.HOUSING_DP))
+        if (leftDock) { r.addView(dock, dockLp); r.addView(chip, chipLp()) }
+        else { r.addView(chip, chipLp()); r.addView(dock, dockLp) }
+    }
+
     /** Debug builds only: where the mic sits on screen, so the launch-video script can press it. */
     private fun reportMicSpot() {
         val dir = dev.offlineflow.audio.Recorder.demoDir ?: return
-        mic.postDelayed({
-            val loc = IntArray(2); mic.getLocationOnScreen(loc)
-            runCatching { java.io.File(dir, "bubble.txt").writeText("${loc[0] + mic.width / 2} ${loc[1] + mic.height / 2}") }
+        dock.postDelayed({
+            val loc = IntArray(2); dock.key.getLocationOnScreen(loc)
+            runCatching { java.io.File(dir, "bubble.txt").writeText("${loc[0] + dock.key.width / 2} ${loc[1] + dock.key.height / 2}") }
         }, 400)
     }
 
@@ -499,12 +605,52 @@ class BubbleService : AccessibilityService() {
         scope.launch(Dispatchers.Default) { if (spareGate == null) spareGate = SpeechGate.create(assets) }
     }
 
-    /** x from the right edge; y relative to the keyboard's top so it rides above any keyboard height. */
+    private fun screenSize(): Pair<Int, Int> {
+        val m = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        wm.defaultDisplay.getRealMetrics(m)
+        return m.widthPixels to m.heightPixels
+    }
+
+    private fun statusBarHeight(): Int {
+        val id = resources.getIdentifier("status_bar_height", "dimen", "android")
+        return if (id > 0) resources.getDimensionPixelSize(id) else dp(24)
+    }
+
+    /**
+     * Docks the overlay on its saved edge, above the keyboard and clear of the row being typed in
+     * ([OverlayPlacement]), with the chip's text capped so the whole thing stays on screen.
+     */
     private fun place() {
         val p = params ?: return
-        p.x = Prefs.bubbleX(this).takeIf { it >= 0 } ?: dp(8)
-        val dy = Prefs.bubbleDy(this).takeIf { it != Int.MIN_VALUE } ?: -dp(SIZE_DP + 20 + TOOLBAR_DP)
-        p.y = (imeTop + dy).coerceIn(dp(48), (imeTop - dp(SIZE_DP)).coerceAtLeast(dp(48)))
+        val r = root ?: return
+        if (dragging) return
+        val (screenW, _) = screenSize()
+        val left = Prefs.bubbleLeft(this, screenW)
+        if (left != leftDock) { leftDock = left; arrange() }
+        val dockW = dp(Hardware.HOUSING_DP + Hardware.STRIP_DP)
+        val chipRest = dp(12 + 6 + 4 + 8) + maxOf(dp(56), chipButton.paint.measureText(chipButton.text.toString()).toInt() + dp(28))
+        chipText.maxWidth = OverlayPlacement.chipLabelMaxWidth(screenW, dockW, chipRest, resources.displayMetrics.density)
+        r.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
+        val h = maxOf(r.measuredHeight, dp(Hardware.HOUSING_DP))
+        val dy = Prefs.bubbleDy(this).takeIf { it != Int.MIN_VALUE }
+        p.gravity = Gravity.TOP or if (leftDock) Gravity.LEFT else Gravity.RIGHT
+        p.x = dp(OverlayPlacement.EDGE_DP)
+        p.y = OverlayPlacement.top(h, imeTop, statusBarHeight(), editorRow, dy, resources.displayMetrics.density) - yOffset
+        if (r.isAttachedToWindow) runCatching { wm.updateViewLayout(r, p) }
+    }
+
+    /** Some systems still shift the window; measure where it really landed and correct for it. */
+    private fun measureOffset() {
+        val r = root ?: return
+        val p = params ?: return
+        if (dragging || r.visibility != View.VISIBLE || !r.isAttachedToWindow || yCorrections >= 3) return
+        r.post {
+            if (dragging || !r.isAttachedToWindow) return@post
+            val loc = IntArray(2); r.getLocationOnScreen(loc)
+            val off = loc[1] - p.y
+            if (off != yOffset && abs(off) < dp(96)) { yOffset = off; yCorrections++; place() }
+        }
     }
 
     private fun hide() {
@@ -516,39 +662,128 @@ class BubbleService : AccessibilityService() {
         // Real memory pressure frees them in onTrimMemory.
     }
 
-    private fun say(msg: String?, holdMs: Long = 2500) {
-        if (root == null) return
-        undoable = false
-        main.removeCallbacks(clearPill)
-        if (msg == null) { pill.visibility = View.GONE; return }
-        pill.text = msg; pill.visibility = View.VISIBLE
-        if (holdMs > 0) main.postDelayed(clearPill, holdMs)
-    }
-    private val clearPill = Runnable { undoable = false; if (root != null) pill.visibility = View.GONE }
+    // ------------------------------------------------------------------ saying things
+    // The overlay shows text only when there is something to tap. States are spoken to TalkBack instead.
 
-    /** Swaps the last cleaned insert for the words exactly as heard (the keyboard's undo key, for the bubble). */
-    private fun undoToRaw() {
-        undoable = false
-        val ins = lastInserted ?: return
-        val raw = lastRaw ?: return
-        val node = target() ?: run { say("Tap the text box first"); return }
-        node.refresh()
+    private fun announce(msg: String) {
+        @Suppress("DEPRECATION")
+        root?.takeIf { it.visibility == View.VISIBLE }?.announceForAccessibility(msg)
+    }
+
+    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+
+    /** Nothing to type and nothing to tap: a "no" tick, and TalkBack hears why. */
+    private fun reject(why: String) {
+        announce(why)
+        if (Prefs.haptics(this) && root != null) dock.performHapticFeedback(
+            if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.REJECT else HapticFeedbackConstants.LONG_PRESS)
+    }
+
+    // ------------------------------------------------------------------ the action chip
+
+    private sealed class ChipAction {
+        /** Swap the [piece] inserted at [start] back to [raw]; only while the box still reads [after]. */
+        class Undo(val node: AccessibilityNodeInfo, val after: String, val start: Int, val piece: String, val raw: String) : ChipAction()
+        /**
+         * Words that didn't make it into the box: [text], for the app [packageName]. [base] / [baseSel] are the box
+         * before the try and [left] how the try left it, so a half-written preview is written over, not added to.
+         * [pasteOnly]: the app accepted set-text and ignored it.
+         */
+        class Retry(val packageName: String?, val node: AccessibilityNodeInfo?, val base: String?, val baseSel: IntRange?,
+                    val left: String?, val text: String, val raw: String?, val pasteOnly: Boolean) : ChipAction()
+    }
+
+    private fun showChip(action: ChipAction) {
+        if (root == null) return
+        chipAction = action
+        val retry = action is ChipAction.Retry
+        chipText.text = if (retry) "Not inserted" else "Cleaned"
+        chipButton.text = if (retry) "Retry" else "Undo"
+        chipButton.contentDescription = if (retry) "Retry inserting your dictation" else "Undo cleanup"
+        chipButton.setTextColor(if (retry) Hardware.GLYPH else Hardware.BONE)
+        // The visible pill is 32dp; the touch target around it stays 48dp.
+        chipButton.background = InsetDrawable(GradientDrawable().apply {
+            cornerRadius = dp(8).toFloat()
+            if (retry) setColor(Hardware.VERMILION) else { setColor(0x1AFFFFFF); setStroke(dp(1), 0x38FFFFFF) }
+        }, 0, dp(8), 0, dp(8))
+        chipButton.setPadding(dp(12), 0, dp(12), 0)
+        chip.visibility = View.VISIBLE
+        place()
+        announce(if (retry) "Not inserted. Retry button" else "Cleaned. Undo button")
+        main.removeCallbacks(chipTimeout)
+        main.postDelayed(chipTimeout, if (retry) RETRY_MS else UNDO_MS)
+    }
+
+    private fun dismissChip() {
+        main.removeCallbacks(chipTimeout)
+        val was = chipAction ?: return
+        chipAction = null
+        if (root == null) return
+        chip.visibility = View.GONE
+        place()
+        // A retry kept the overlay up without a text box: check again.
+        if (was is ChipAction.Retry && editorNode == null) scheduleCheck()
+    }
+
+    private fun onChipAction() {
+        when (val action = chipAction) {
+            is ChipAction.Undo -> undo(action)
+            is ChipAction.Retry -> retry(action)
+            null -> dismissChip()
+        }
+    }
+
+    /** The box changed under a chip: an edited field can't be undone, and words that arrived need no retry. */
+    private fun checkChipStillApplies(changed: AccessibilityNodeInfo) {
+        when (val action = chipAction) {
+            is ChipAction.Undo -> if (changed == action.node && current(changed).first != action.after) dismissChip()
+            is ChipAction.Retry -> if (changed == action.node && arrived(action, current(changed).first)) dismissChip()
+            null -> Unit
+        }
+    }
+
+    private fun arrived(action: ChipAction.Retry, now: String): Boolean {
+        val words = action.text.trim()
+        return now.contains(words) && action.base?.contains(words) == false
+    }
+
+    /** Swaps the cleaned insert for the words as heard (the keyboard's undo key, for the bubble). */
+    private fun undo(action: ChipAction.Undo) {
+        dismissChip()
+        val node = action.node
+        val now = if (runCatching { node.refresh() }.getOrDefault(false)) current(node).first else null
+        if (now != action.after) { toast("The text changed, so Hearsay left it alone"); return }
+        val updated = now.substring(0, action.start) + action.raw + now.substring(action.start + action.piece.length)
+        if (!setText(node, updated)) { toast("This app won't let Hearsay swap it"); return }
+        select(node, action.start + action.raw.length)
+        watch.clear()
+        lastDictationId?.let { dev.offlineflow.telemetry.Telemetry.followUp(it, "undo to raw", action.piece, action.raw) }
+        announce("Back to what you said")
+    }
+
+    private fun retry(action: ChipAction.Retry) {
+        if (busy || recorder != null) return
+        val node = target()
+        if (node == null) { toast("Tap the text box first"); return }
+        if (action.packageName != null && node.packageName?.toString() != action.packageName) { dismissChip(); return }
+        runCatching { node.refresh() }
         val (text, sel) = current(node)
-        if (!text.substring(0, sel.first).endsWith(ins)) { say("The text changed, so I left it alone"); return }
-        val start = sel.first - ins.length
-        val piece = if (ins.startsWith(" ")) " $raw" else raw
-        val ok = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text.substring(0, start) + piece + text.substring(sel.last))
-        })
-        if (!ok) { say("This app won't let me swap it"); return }
-        val cursor = start + piece.length
-        node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, Bundle().apply {
-            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, cursor)
-            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, cursor)
-        })
-        lastInserted = piece; lastRaw = null; watch.clear()
-        lastDictationId?.let { dev.offlineflow.telemetry.Telemetry.followUp(it, "undo to raw", ins, piece) }
-        say("Back to what you said")
+        if (node == action.node && arrived(action, text)) { dismissChip(); return } // it got there late
+        // Untouched since the failed try: write where it was meant to go (over any half-written preview).
+        val untouched = node == action.node && (text == action.left || text == action.base)
+        val base = if (untouched) action.base ?: text else text
+        val baseSel = if (untouched) action.baseSel ?: sel else sel
+        dismissChip()
+        busy = true; dock.state = MicButton.State.BUSY
+        scope.launch {
+            try {
+                deliver(node, base, baseSel, action.text, action.raw, action.packageName, action.pasteOnly)
+            } finally {
+                busy = false
+                if (dock.state == MicButton.State.BUSY) dock.state = MicButton.State.IDLE
+                scheduleCheck()
+            }
+        }
     }
 
     private fun warm(node: AccessibilityNodeInfo) {
@@ -571,7 +806,7 @@ class BubbleService : AccessibilityService() {
 
     // ------------------------------------------------------------------ touch: hold, tap, drag
 
-    private fun onTouch(v: View, e: MotionEvent): Boolean {
+    private fun onTouch(e: MotionEvent): Boolean {
         val slop = ViewConfiguration.get(this).scaledTouchSlop * 2
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
@@ -579,59 +814,86 @@ class BubbleService : AccessibilityService() {
                 if (handsFree) { finish(); return true }
                 downAt = SystemClock.elapsedRealtime(); downX = e.rawX; downY = e.rawY
                 snap?.cancel(); snap = null
-                startX = params?.x ?: 0; startY = params?.y ?: 0
+                // Where the resting square sits now, for a drag (read before anything changes width).
+                val loc = IntArray(2); dock.getLocationOnScreen(loc)
+                startX = if (leftDock) loc[0] else loc[0] + dock.width - dp(Hardware.HOUSING_DP)
+                startY = loc[1]
                 dragging = false
                 startListening()
             }
             MotionEvent.ACTION_MOVE -> {
                 if (!dragging && !handsFree && (abs(e.rawX - downX) > slop || abs(e.rawY - downY) > slop)) {
-                    dragging = true; cancelListening()
-                    mic.animate().scaleX(1.12f).scaleY(1.12f).setDuration(120).start()
+                    dragging = true; cancelListening(); dismissChip()
+                    dock.animate().scaleX(1.08f).scaleY(1.08f).setDuration(120).start()
+                    pendingX = startX; pendingY = startY - yOffset
+                    moveTo(pendingX, pendingY)
                 }
                 if (dragging) {
                     // One window move per frame, however many touch events arrive.
-                    pendingX = (startX - (e.rawX - downX)).toInt().coerceAtLeast(0)
-                    pendingY = (startY + (e.rawY - downY)).toInt().coerceAtLeast(dp(48))
+                    pendingX = (startX + (e.rawX - downX)).toInt().coerceIn(0, maxOf(0, screenSize().first - dp(Hardware.HOUSING_DP)))
+                    pendingY = (startY - yOffset + (e.rawY - downY)).toInt().coerceAtLeast(statusBarHeight())
                     if (!framePosted) {
                         framePosted = true
                         android.view.Choreographer.getInstance().postFrameCallback {
                             framePosted = false
-                            params?.let { p -> p.x = pendingX; p.y = pendingY; runCatching { wm.updateViewLayout(root, p) } }
+                            if (dragging) moveTo(pendingX, pendingY)
                         }
                     }
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 if (dragging) {
-                    mic.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
-                    params?.let { p -> p.x = pendingX; p.y = pendingY }
+                    dock.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
+                    moveTo(pendingX, pendingY)
                     snapToEdge()
                     return true
                 }
                 if (recorder == null || handsFree) return true
                 if (e.actionMasked == MotionEvent.ACTION_UP && SystemClock.elapsedRealtime() - downAt < TAP_MS) {
-                    handsFree = true; mic.state = MicButton.State.HANDS_FREE
-                    say("Listening\u2026 pause or tap to stop", 0)
+                    goHandsFree()
                 } else finish()
             }
         }
         return true
     }
 
+    /** TalkBack's double tap can't hold: it starts hands-free, and the next one stops. */
+    private fun accessibilityTap() {
+        if (busy) return
+        if (recorder != null) { finish(); return }
+        startListening()
+        if (recorder != null) goHandsFree()
+    }
+
+    private fun goHandsFree() {
+        handsFree = true; dock.state = MicButton.State.HANDS_FREE
+        announce("Listening hands-free. Pause or tap to stop")
+    }
+
+    private fun moveTo(x: Int, y: Int) {
+        val p = params ?: return
+        p.gravity = Gravity.TOP or Gravity.LEFT
+        p.x = x; p.y = y
+        runCatching { wm.updateViewLayout(root, p) }
+    }
+
     private fun startListening() {
-        if (!hasMic()) { say("Open Hearsay to allow the microphone"); return }
+        if (!hasMic()) { toast("Open Hearsay to allow the microphone"); return }
         learnNow()
+        dismissChip()
         // Models dropped under memory pressure: start loading now, while the user talks.
         if (!Brain.isSinglePassSpeech(this, models) && (!Brain.engineLoaded(models.selected) || !Brain.cleanerLoaded(models))) target()?.let { n ->
             preload(Style.forApp(this, n.packageName?.toString(), n.inputType))
         }
-        mic.state = MicButton.State.LISTENING
+        dock.state = MicButton.State.LISTENING
+        announce("Listening")
         buzz()
         val gate = spareGate ?: SpeechGate.create(assets)
         spareGate = null; prepGate()
-        val liveStyle = target()?.let { Style.forApp(this, it.packageName?.toString(), it.inputType) } ?: Style.POLISHED
-        // Names on screen for the cleanup model's live stretches (Hearsay Clean + names), read off the main thread.
         val targetNode = target()
+        originPackage = targetNode?.packageName?.toString()
+        val liveStyle = targetNode?.let { Style.forApp(this, it.packageName?.toString(), it.inputType) } ?: Style.fallback(this)
+        // Names on screen for the cleanup model's live stretches (Hearsay Clean + names), read off the main thread.
         val key = targetNode?.let { screenKey(it) }
         val cached = nameCache.get(key, SystemClock.elapsedRealtime())
         val liveNames = targetNode?.let { n ->
@@ -643,8 +905,8 @@ class BubbleService : AccessibilityService() {
         }
         val liveNow = Brain.liveSpeech(this, models, scope, liveStyle, liveNames, cached).also { live = it }
         recorder = Recorder(gate, endSilenceMs = Prefs.pauseMs(this), onSpeechEnd = {
-            mic.post { if (handsFree) finish() }
-        }, onLevel = { level -> mic.post { mic.push(level) } },
+            dock.post { if (handsFree) finish() }
+        }, onLevel = { level -> dock.post { dock.push(level) } },
             onChunk = liveNow?.takeIf { !it.streaming }?.let { l -> { chunk: FloatArray -> l.add(chunk) } },
             endsOnPause = { handsFree },
             onAudio = liveNow?.takeIf { it.streaming }?.let { l -> { c: FloatArray -> l.feed(c) } }).also { it.start() }
@@ -653,18 +915,20 @@ class BubbleService : AccessibilityService() {
     /** Glides to the nearer side of the screen after a drag, then saves the spot. */
     private fun snapToEdge() {
         val p = params ?: run { dragging = false; scheduleCheck(); return }
-        val w = root?.width ?: 0
-        val screenW = resources.displayMetrics.widthPixels
-        val margin = dp(8)
-        val target = if (p.x + w / 2 > screenW / 2) (screenW - w - margin).coerceAtLeast(margin) else margin
+        val screenW = screenSize().first
+        val w = dp(Hardware.HOUSING_DP)
+        val margin = dp(OverlayPlacement.EDGE_DP)
+        val left = p.x + w / 2 < screenW / 2
+        val target = if (left) margin else (screenW - w - margin).coerceAtLeast(margin)
         snap = android.animation.ValueAnimator.ofInt(p.x, target).apply {
-            duration = 220
+            duration = if (android.animation.ValueAnimator.areAnimatorsEnabled()) 220 else 0
             interpolator = android.view.animation.DecelerateInterpolator()
-            addUpdateListener { a -> p.x = a.animatedValue as Int; runCatching { wm.updateViewLayout(root, p) } }
+            addUpdateListener { a -> moveTo(a.animatedValue as Int, p.y) }
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
                     dragging = false; snap = null
-                    Prefs.setBubblePos(this@BubbleService, p.x, p.y - imeTop)
+                    Prefs.setBubblePos(this@BubbleService, left, p.y + yOffset - imeTop)
+                    place()
                     scheduleCheck()
                 }
             })
@@ -677,7 +941,7 @@ class BubbleService : AccessibilityService() {
         recorder?.let { r -> scope.launch(Dispatchers.Default) { r.stop() } }
         live?.cancel()
         recorder = null; handsFree = false; live = null
-        mic.state = MicButton.State.IDLE; say(null)
+        dock.state = MicButton.State.IDLE
         scheduleCheck()
     }
 
@@ -696,13 +960,13 @@ class BubbleService : AccessibilityService() {
         val tail = rec.tail
         if (!rec.heardSpeech || audio.size < Recorder.SAMPLE_RATE / 4) {
             liveNow?.cancel()
-            mic.state = MicButton.State.IDLE
-            say(if (!rec.heardSpeech) "Didn't catch that" else "Hold the mic while you talk")
+            dock.state = MicButton.State.IDLE
+            reject(if (!rec.heardSpeech) "Didn't catch that" else "Hold the mic while you talk")
             scheduleCheck()
             return
         }
-        busy = true; mic.state = MicButton.State.BUSY
-        say(if (Brain.engineLoaded(models.selected)) "Writing it down\u2026" else "Warming up\u2026", 0)
+        busy = true; dock.state = MicButton.State.BUSY
+        announce("Finishing")
         val t0 = SystemClock.elapsedRealtime()
         val timing = dev.offlineflow.core.Timing().apply { this.livePauses = livePauses; liveCuts = rec.cutCounts; this.upAt = upAt; recorderDrainMs = drainMs; stages["audio_flushed"] = drainMs }
         // Read the names on screen while the speech model works.
@@ -710,7 +974,8 @@ class BubbleService : AccessibilityService() {
         scope.launch {
             val singlePass = Brain.isSinglePassSpeech(this@BubbleService, models)
             val streamNode = if (singlePass) target()?.also { it.refresh() } else null
-            val preStyle = if (singlePass) streamNode?.let { Style.forApp(this@BubbleService, it.packageName?.toString(), it.inputType) } ?: Style.POLISHED else Style.POLISHED
+            val preStyle = if (singlePass) streamNode?.let { Style.forApp(this@BubbleService, it.packageName?.toString(), it.inputType) }
+                ?: Style.fallback(this@BubbleService) else Style.POLISHED
             val preNames = if (singlePass) names?.await().orEmpty() else emptyList()
             val baseState = streamNode?.let { current(it) }
             val canPreview = singlePass && streamNode != null && baseState != null && baseState.second.first == baseState.second.last
@@ -799,11 +1064,11 @@ class BubbleService : AccessibilityService() {
                     restorePreviewIfNeeded()
                     Log.e(TAG, "transcription failed", t)
                     dev.offlineflow.telemetry.Telemetry.problem("transcription failed", t, mapOf("surface" to "floating mic"), dev.offlineflow.telemetry.Telemetry.Level.ERROR)
-                    say("Couldn't write that down"); return@launch
+                    toast("Hearsay couldn't write that down"); return@launch
                 }
                 stopPendingPreview()
                 timing.mark("speech_done")
-                val node: AccessibilityNodeInfo
+                val node: AccessibilityNodeInfo?
                 val text: String
                 val sel: IntRange
                 if (previewed && streamNode != null) {
@@ -811,76 +1076,50 @@ class BubbleService : AccessibilityService() {
                     text = baseText
                     sel = baseSel
                 } else {
-                    node = target() ?: run { say("Tap a text box first"); return@launch }
-                    node.refresh()
-                    val cur = current(node)
+                    node = target()?.also { it.refresh() }
+                    val cur = node?.let { current(it) } ?: ("" to 0..0)
                     text = cur.first
                     sel = cur.second
                 }
-                val selected = if (sel.first != sel.last) text.substring(sel.first, sel.last) else null
-
-                if (selected == null && Commands.isScratch(raw)) {
-                    restorePreviewIfNeeded()
-                    scratch(node, text, sel)
+                // No text box any more: keep the words, and offer them back with Retry.
+                val pkg = node?.packageName?.toString() ?: originPackage
+                Snippets.load(this@BubbleService).match(raw)?.let { snippet ->
+                    if (node == null) showChip(ChipAction.Retry(pkg, null, null, null, null, snippet, null, false))
+                    else if (deliver(node, text, sel, snippet, null, pkg, preview = previewed)) watch.clear()
+                    previewed = false
                     return@launch
                 }
-                if (selected != null && Commands.forSelection(raw)) {
-                    if (!Brain.cleanupAvailable(this@BubbleService, models)) { say("Voice edits need cleanup on"); return@launch }
-                    if (Brain.editsNeedBiggerModel(this@BubbleService, models)) { say("Voice edits need Balanced or Best downloaded"); return@launch }
-                    val instruction = Commands.instruction(raw)
-                    say("${instruction.replaceFirstChar { it.uppercase() }}\u2026", 0)
-                    val edited = Brain.edit(this@BubbleService, models, selected, instruction)
-                        ?: run { say("Couldn't do \u201c$instruction\u201d"); return@launch }
-                    put(node, text, sel, edited, spaced = false); say("Done"); return@launch
-                }
-                Snippets.load(this@BubbleService).match(raw)?.let { snippet ->
-                    put(node, text, sel, snippet, spaced = true); previewed = false; watch.clear(); say("Snippet added"); return@launch
-                }
-                val style = Style.forApp(this@BubbleService, node.packageName?.toString(), node.inputType)
-                if (!singlePass && style != Style.VERBATIM && Brain.cleanupAvailable(this@BubbleService, models)) say("Polishing\u2026", 0)
+                val style = node?.let { Style.forApp(this@BubbleService, it.packageName?.toString(), it.inputType) }
+                    ?: Style.forApp(this@BubbleService, pkg, 0)
                 val cleaned = Brain.clean(this@BubbleService, models, raw, style, if (singlePass) preNames else names?.await().orEmpty(), timing, liveNow?.pieces)
                 timing.mark("cleanup_done")
                 if (cleaned.text.isBlank()) {
                     restorePreviewIfNeeded()
-                    say("Didn't catch any words")
+                    reject("Didn't catch any words")
                     return@launch
                 }
                 val before = text.substring(0, sel.first).takeLast(2)
                 val out = if (style == Style.VERBATIM) cleaned.text else Continuity.apply(cleaned.text, before)
-                put(node, text, sel, out, spaced = true)
+                val heard = raw.trim().takeIf { style != Style.VERBATIM && it.isNotEmpty() }
+                if (node == null) showChip(ChipAction.Retry(pkg, null, null, null, null, out, heard, false))
+                else deliver(node, text, sel, out, heard, pkg, preview = previewed, timing = timing)
                 previewed = false
-                timing.mark("inserted")
                 val ms = SystemClock.elapsedRealtime() - t0
                 timing.edges = dev.offlineflow.audio.EdgeEnergy.measure(full) // after the text is in: off the measured path
-                // Insert confirmed: the field's own text now holds what was put there (set-text or the paste fallback).
-                // Usually true on the first read (set-text is synchronous); waits at most ~200 ms for a paste or a slow app.
-                if (dev.offlineflow.telemetry.Dictations.wanted(this@BubbleService)) for (i in 0 until 6) {
-                    val landed = runCatching { node.refresh(); node.text?.toString()?.contains(out.trim()) == true }.getOrDefault(false)
-                    if (landed) { timing.mark("insert_confirmed"); break }
-                    kotlinx.coroutines.delay(40)
-                }
                 timing.line(ms).let { line ->
                     Log.i(TAG, "timing $line"); dev.offlineflow.Prefs.recordTiming(this@BubbleService, line)
                     val cloudSpeech = dev.offlineflow.cloud.CloudClient.from(this@BubbleService)
                         ?.takeIf { dev.offlineflow.cloud.CloudClient.speechOn(this@BubbleService) } != null
                     lastDictationId = dev.offlineflow.telemetry.Dictations.report(this@BubbleService, "floating mic", timing, ms, models,
-                        style, node.packageName?.toString(), raw, out, cloudSpeech = cloudSpeech, line = line)
+                        style, pkg, raw, out, cloudSpeech = cloudSpeech, line = line)
                     watchedId = lastDictationId
                     dev.offlineflow.recordings.Recordings.keep(this@BubbleService, "floating mic", full, raw, out, timing, ms, models,
-                        style, node.packageName?.toString())
+                        style, pkg)
                 }
-                // Demo footage comes from a slow emulator; the edit marks the trimmed wait, so leave out its timing.
-                val done = if (Recorder.demoDir != null) "Done" else "Done \u00b7 " + if (ms < 1000) "$ms ms" else "%.1f s".format(ms / 1000f)
-                val rawText = raw.trim()
-                if (style != Style.VERBATIM && out.trim() != rawText && rawText.isNotEmpty()) {
-                    lastRaw = rawText
-                    say("$done \u00b7 tap for original", 5000)
-                    undoable = true
-                } else { lastRaw = null; say(done) }
             } finally {
                 restorePreviewIfNeeded()
                 busy = false
-                mic.state = MicButton.State.IDLE
+                if (dock.state == MicButton.State.BUSY) dock.state = MicButton.State.IDLE
                 scheduleCheck()
             }
         }
@@ -915,91 +1154,104 @@ class BubbleService : AccessibilityService() {
         return atStart && r.length <= 40 && PLACEHOLDER.matches(r)
     }
 
+    private fun setText(node: AccessibilityNodeInfo, value: String): Boolean = runCatching {
+        node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
+        })
+    }.getOrDefault(false)
+
+    private fun select(node: AccessibilityNodeInfo, start: Int, end: Int = start) {
+        runCatching {
+            node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, Bundle().apply {
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, start)
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, end)
+            })
+        }
+    }
+
     /** Lightweight live preview write using ONLY ACTION_SET_TEXT + ACTION_SET_SELECTION (never clipboard paste). */
     private fun previewPut(node: AccessibilityNodeInfo, baseText: String, baseSel: IntRange, ins: String, spaced: Boolean): Boolean {
         val before = baseText.substring(0, baseSel.first)
         val piece = if (spaced && before.isNotEmpty() && !before.last().isWhitespace()) " $ins" else ins
-        val updated = before + piece + baseText.substring(baseSel.last)
-        val ok = runCatching {
-            node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
-                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, updated)
-            })
-        }.getOrDefault(false)
-        if (ok) {
-            val cursor = before.length + piece.length
-            runCatching {
-                node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, Bundle().apply {
-                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, cursor)
-                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, cursor)
-                })
-            }
-        }
+        val ok = setText(node, before + piece + baseText.substring(baseSel.last))
+        if (ok) select(node, before.length + piece.length)
         return ok
     }
 
     /** Restores the field to its pre-preview text and cursor selection via ACTION_SET_TEXT. */
     private fun restoreField(node: AccessibilityNodeInfo, baseText: String, baseSel: IntRange) {
-        val ok = runCatching {
-            node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
-                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, baseText)
-            })
-        }.getOrDefault(false)
-        if (ok) {
-            runCatching {
-                node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, Bundle().apply {
-                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, baseSel.first)
-                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, baseSel.last)
-                })
-            }
-        }
+        if (setText(node, baseText)) select(node, baseSel.first, baseSel.last)
     }
 
-    /** Replaces the selection (or inserts at the cursor) with [ins]; falls back to paste when set-text is refused. */
-    private fun put(node: AccessibilityNodeInfo, text: String, sel: IntRange, ins: String, spaced: Boolean) {
+    /**
+     * One write into a box. [ok]: the box really changed. [piece] went in at [start]; [updated] is what the box should
+     * read and [after] what it does. [ignored]: the app said yes to set-text and did nothing.
+     */
+    private class Written(val ok: Boolean, val piece: String, val start: Int, val updated: String, val after: String,
+                          val ignored: Boolean)
+
+    /**
+     * Replaces the selection (or inserts at the cursor) with [words]; falls back to paste when set-text is refused.
+     * Then reads the box back: an accepted action isn't proof that anything arrived.
+     */
+    private suspend fun insert(node: AccessibilityNodeInfo, text: String, sel: IntRange, words: String, pasteOnly: Boolean,
+                               onWritten: () -> Unit): Written {
         val before = text.substring(0, sel.first)
-        val piece = if (spaced && before.isNotEmpty() && !before.last().isWhitespace()) " $ins" else ins
+        val piece = if (before.isNotEmpty() && !before.last().isWhitespace()) " $words" else words
         val updated = before + piece + text.substring(sel.last)
-        val ok = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, updated)
-        })
-        if (ok) {
-            val cursor = before.length + piece.length
-            node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, Bundle().apply {
-                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, cursor)
-                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, cursor)
-            })
-        } else paste(node, piece)
-        lastInserted = piece
-        watchedId = null
-        watch.begin(node, updated, before.length, piece, SystemClock.elapsedRealtime())
+        val set = !pasteOnly && setText(node, updated)
+        if (set) select(node, before.length + piece.length)
+        val accepted = set || paste(node, piece)
+        onWritten()
+        var after: String? = null
+        var tries = 0
+        while (accepted && after == null && tries++ < VERIFY_TRIES) {
+            val now = if (runCatching { node.refresh() }.getOrDefault(false)) current(node).first else null
+            if (Landing.landed(text, updated, now)) after = now ?: updated else delay(VERIFY_STEP_MS)
+        }
+        return Written(after != null, piece, before.length, updated, after ?: text, ignored = set && after == null)
     }
 
-    private fun paste(node: AccessibilityNodeInfo, piece: String) {
+    /**
+     * Inserts [words] and shows how it went: the full stop (and Undo back to [heard], if cleanup changed it) when it
+     * landed, Retry when it didn't. [preview]: live text was already written over [sel] and must come out on failure.
+     */
+    private suspend fun deliver(node: AccessibilityNodeInfo, text: String, sel: IntRange, words: String, heard: String?,
+                                pkg: String?, pasteOnly: Boolean = false, preview: Boolean = false,
+                                timing: dev.offlineflow.core.Timing? = null): Boolean {
+        val w = insert(node, text, sel, words, pasteOnly) { timing?.mark("inserted") }
+        if (!w.ok) {
+            if (preview) restoreField(node, text, sel)
+            val left = if (runCatching { node.refresh() }.getOrDefault(false)) current(node).first else null
+            showChip(ChipAction.Retry(pkg, node, text, sel, left, words, heard, pasteOnly || w.ignored))
+            reject("Not inserted")
+            return false
+        }
+        timing?.mark("insert_confirmed")
+        watchedId = null
+        watch.begin(node, w.updated, w.start, w.piece, SystemClock.elapsedRealtime())
+        dock.land()
+        announce("Inserted")
+        if (heard == null || !Landing.cleanupChanged(heard, w.piece) || !w.after.startsWith(w.piece, w.start)) return true
+        val back = (if (w.piece.startsWith(" ")) " " else "") + Continuity.apply(heard, text.substring(0, w.start).takeLast(2))
+        showChip(ChipAction.Undo(node, w.after, w.start, w.piece, back))
+        return true
+    }
+
+    private fun paste(node: AccessibilityNodeInfo, piece: String): Boolean {
         val cm = getSystemService(ClipboardManager::class.java)
         val old = runCatching { cm.primaryClip }.getOrNull()
-        cm.setPrimaryClip(ClipData.newPlainText("Hearsay", piece))
-        node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+        val ok = runCatching {
+            cm.setPrimaryClip(ClipData.newPlainText("Hearsay", piece))
+            node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+        }.getOrDefault(false)
         // Put the user's clipboard back once the paste has landed.
         main.postDelayed({ runCatching { if (old != null) cm.setPrimaryClip(old) else cm.clearPrimaryClip() } }, 600)
-    }
-
-    private fun scratch(node: AccessibilityNodeInfo, text: String, sel: IntRange) {
-        val ins = lastInserted
-        if (ins != null && text.substring(0, sel.first).endsWith(ins)) {
-            val start = sel.first - ins.length
-            node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
-                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text.substring(0, start) + text.substring(sel.last))
-            })
-            node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, Bundle().apply {
-                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, start)
-                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, start)
-            })
-            lastInserted = null; watch.clear(); say("Removed what you just said")
-        } else say("Nothing to remove")
+        return ok
     }
 
     private fun buzz() {
-        if (Prefs.haptics(this) && root != null) mic.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+        if (Prefs.haptics(this) && root != null) dock.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
     }
 
     @Suppress("DEPRECATION")
@@ -1036,9 +1288,15 @@ class BubbleService : AccessibilityService() {
         private const val TAG = "HearsayBubble"
         private const val TAP_MS = 350L
         private const val CHECK_DEBOUNCE_MS = 120L
-        private const val SIZE_DP = 60
-        // Gboard and others report their window top below the suggestion toolbar; clear it by default.
-        private const val TOOLBAR_DP = 48
+        /** Measure the composer row again this long after the draft changes. */
+        private const val REPOSITION_MS = 80L
+        private const val ROTATE_SETTLE_MS = 250L
+        /** How long Undo and Retry stay up. */
+        private const val UNDO_MS = 5_000L
+        private const val RETRY_MS = 15_000L
+        /** Reading the box back after writing: up to about 400 ms, enough for a paste or a slow app. */
+        private const val VERIFY_TRIES = 8
+        private const val VERIFY_STEP_MS = 50L
         /** Learn a fix once the user has stopped typing in the field for this long. */
         private const val LEARN_AFTER_MS = 12_000L
         /** Minimum interval between progressive live-streamed preview updates via ACTION_SET_TEXT. */

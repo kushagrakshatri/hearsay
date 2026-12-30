@@ -1,13 +1,41 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- Field Recorder, dark: same roles as values/themes.xml; the colors come from values-night/colors.xml. -->
     <style name="Theme.Hearsay" parent="Theme.Material3.DayNight.NoActionBar">
-        <item name="colorPrimary">#C0C1FF</item>
-        <item name="colorOnPrimary">#1F1A8A</item>
-        <item name="colorPrimaryContainer">#3730A3</item>
-        <item name="colorOnPrimaryContainer">#E0E0FF</item>
-        <item name="colorSecondaryContainer">#45455A</item>
-        <item name="colorOnSecondaryContainer">#E2E0F9</item>
-        <item name="colorTertiary">#EFB8C8</item>
+        <item name="colorPrimary">@color/fr_ink</item>
+        <item name="colorOnPrimary">@color/fr_canvas</item>
+        <item name="colorPrimaryContainer">@color/fr_surface_muted</item>
+        <item name="colorOnPrimaryContainer">@color/fr_ink</item>
+        <item name="colorPrimaryInverse">@color/fr_canvas</item>
+        <item name="colorSecondary">@color/fr_ink</item>
+        <item name="colorOnSecondary">@color/fr_canvas</item>
+        <item name="colorSecondaryContainer">@color/fr_surface_muted</item>
+        <item name="colorOnSecondaryContainer">@color/fr_ink</item>
+        <item name="colorTertiary">@color/fr_ink_muted</item>
+        <item name="colorOnTertiary">@color/fr_canvas</item>
+        <item name="colorTertiaryContainer">@color/fr_surface_muted</item>
+        <item name="colorOnTertiaryContainer">@color/fr_ink</item>
+        <item name="android:colorBackground">@color/fr_canvas</item>
+        <item name="colorOnBackground">@color/fr_ink</item>
+        <item name="colorSurface">@color/fr_surface</item>
+        <item name="colorOnSurface">@color/fr_ink</item>
+        <item name="colorSurfaceVariant">@color/fr_surface_muted</item>
+        <item name="colorOnSurfaceVariant">@color/fr_ink_muted</item>
+        <item name="colorSurfaceInverse">@color/fr_ink</item>
+        <item name="colorOnSurfaceInverse">@color/fr_canvas</item>
+        <item name="colorSurfaceBright">@color/fr_surface</item>
+        <item name="colorSurfaceDim">@color/fr_canvas</item>
+        <item name="colorSurfaceContainerLowest">@color/fr_surface</item>
+        <item name="colorSurfaceContainerLow">@color/fr_surface</item>
+        <item name="colorSurfaceContainer">@color/fr_surface</item>
+        <item name="colorSurfaceContainerHigh">@color/fr_surface</item>
+        <item name="colorSurfaceContainerHighest">@color/fr_surface_muted</item>
+        <item name="colorOutline">@color/fr_hairline_strong</item>
+        <item name="colorOutlineVariant">@color/fr_hairline</item>
+        <item name="colorError">@color/fr_error</item>
+        <item name="colorOnError">@color/fr_on_error</item>
+        <item name="elevationOverlayEnabled">false</item>
+        <item name="android:windowBackground">@color/fr_canvas</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:windowLightStatusBar">false</item>

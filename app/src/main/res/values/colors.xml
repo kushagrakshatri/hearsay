@@ -1,8 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Brand palette (indigo), used when the phone has no wallpaper colors (Android 10 and 11). -->
+    <!-- Launcher icon colors (indigo). -->
     <color name="brand">#4F46E5</color>
     <color name="brand_deep">#3730A3</color>
     <color name="icon_bg_start">#6366F1</color>
     <color name="icon_bg_end">#3730A3</color>
+
+    <!-- Field Recorder palette; values-night/colors.xml has the dark one. No wallpaper colors. -->
+    <color name="fr_canvas">#F4F2ED</color>
+    <color name="fr_surface">#FAF9F6</color>
+    <color name="fr_surface_muted">#EBE8E0</color>
+    <color name="fr_ink">#141413</color>
+    <color name="fr_ink_muted">#66635B</color>
+    <color name="fr_hairline">#DCD8CE</color>
+    <color name="fr_hairline_strong">#C8C3B7</color>
+    <color name="fr_ready">#15803D</color>
+    <color name="fr_paused">#A16207</color>
+    <color name="fr_error">#B3261E</color>
+    <color name="fr_on_error">#FFFFFF</color>
 </resources>

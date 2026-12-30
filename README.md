@@ -12,24 +12,19 @@ Hold the floating mic in any app, say what you mean (ums, restarts, "no wait, Th
 - **Learns your words.** Fix a name once and Hearsay adds it to your dictionary by itself.
 - **Knows who you're talking to.** The floating mic spells names it sees on screen (a chat contact, people in an email thread) the same way. That happens on the phone, just for that dictation, and nothing is saved.
 - **Writes like you, per app.** Casual in chats, polished in email, verbatim for code and search.
-- **Edit by voice.** Select text and say "make this shorter" or "turn it into bullets". Say "scratch that" to undo.
 - **Snippets.** Say "my email" and get your address.
 - **Works with your keyboard.** The floating mic sits above Gboard, SwiftKey or anything else. Prefer a dedicated voice keyboard? Hearsay has one too.
 
 ## How it works
 
 ```
-Mic (16 kHz, in memory only) → Silero VAD → Parakeet TDT 0.6B or Whisper (on-device)
-  → your dictionary + names on screen → small local LLM cleanup (Qwen3.5 / Gemma 4 / Emberon-2) → your app
+Mic (16 kHz, in memory only) → Silero VAD → LFM3-Audio-2B (on-device, speech and cleanup in one pass)
+  → your dictionary → your app
 ```
 
-- **Speech:** NVIDIA Parakeet TDT 0.6B v2 (int8) via [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx), or [whisper.cpp](https://github.com/ggml-org/whisper.cpp) `base.en` for lighter phones.
-- **Cleanup:** Gemma 4 E2B on the graphics chip via [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM), or [llama.cpp](https://github.com/ggml-org/llama.cpp) on the processor, picked to fit your phone's RAM. Models download once, SHA-256 verified:
-  - Light: Qwen3.5 0.8B (Alibaba, Apache-2.0)
-  - Balanced: Qwen3.5 2B (Alibaba, Apache-2.0)
-  - Best: Gemma 4 E2B (Google, Apache-2.0), GPU or CPU
-  - Fast: Emberon-2, a 200 MB dictation fine-tune of LFM2.5-350M (Promethic Labs on Liquid AI, [LFM Open License v1.0](docs/licenses/LFM-Open-License-v1.0.txt)). Matched Qwen3.5 2B on our cleanup eval at ~4x the speed; no voice edits or list formatting
-- **Optional cloud boost:** sign in with ChatGPT or bring your own OpenAI-compatible key for cleanup. Off by default. Your voice is still transcribed on the phone. The F-Droid build leaves this out.
+- **One model:** a Hearsay fine-tune of Liquid AI's LFM3-Audio-2B ([LFM Open License v1.0](docs/licenses/LFM-Open-License-v1.0.txt)) on [llama.cpp](https://github.com/ggml-org/llama.cpp). It downloads once (about 1.2 GB), SHA-256 verified.
+- **Lab engines:** Parakeet, Whisper and the separate cleanup models are kept for comparison behind Settings → Diagnostics (tap the version line five times).
+- **Optional cloud:** sign in with ChatGPT or bring your own OpenAI-compatible key. Off by default. Own-key cloud speech sends audio to your service; ChatGPT cleanup applies only to the lab engines. The F-Droid build leaves this out.
 
 ## Install
 
@@ -37,7 +32,7 @@ Mic (16 kHz, in memory only) → Silero VAD → Parakeet TDT 0.6B or Whisper (on
 - **F-Droid:** coming soon.
 - **Google Play:** coming soon.
 
-Then open Hearsay. Setup walks you through the mic permission, the model download (about 0.6 to 2 GB, depending on what you pick) and turning on the floating mic.
+Then open Hearsay. Setup walks you through the mic permission, the model download (about 1.2 GB) and turning on the floating mic.
 
 Android may grey out the accessibility switch for apps installed outside a store. Open App info, tap ⋮, then **Allow restricted settings**.
 

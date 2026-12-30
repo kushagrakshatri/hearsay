@@ -10,7 +10,6 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -40,8 +39,9 @@ class SetupActivity : AppCompatActivity() {
     private var step = Step.WELCOME
     private var downloading = false
     private var keyboardChosen = false
-    private val bars = mutableMapOf<ModelManager.Model, LinearProgressIndicator>()
-    private val labels = mutableMapOf<ModelManager.Model, TextView>()
+    private var modelLabel: TextView? = null
+    private var modelPercent: TextView? = null
+    private var modelBar: LinearProgressIndicator? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -91,7 +91,7 @@ class SetupActivity : AppCompatActivity() {
     // ------------------------------------------------------------------ state
 
     private fun micOk() = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-    private fun modelsOk() = models.isReady(models.selected) && (models.selectedCleanup?.let { models.isReady(it) } ?: true)
+    private fun modelsOk() = models.isReady(models.selected)
     private fun enabledOk() = getSystemService(InputMethodManager::class.java).enabledInputMethodList.any { it.packageName == packageName }
     private fun bubbleOk() = dev.offlineflow.bubble.BubbleService.enabled(this)
     private fun currentOk() = Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)?.startsWith("$packageName/") == true
@@ -123,12 +123,11 @@ class SetupActivity : AppCompatActivity() {
     private fun show(s: Step, auto: Boolean) {
         step = s
         progress.setProgressCompat(s.ordinal, auto)
-        body.removeAllViews(); bars.clear(); labels.clear()
+        body.removeAllViews(); modelLabel = null; modelPercent = null; modelBar = null
         secondary.visibility = View.VISIBLE
         when (s) {
             Step.WELCOME -> {
-                body.addView(ImageView(this).apply { setImageResource(R.mipmap.ic_launcher) },
-                    LinearLayout.LayoutParams(ui.dp(96), ui.dp(96)).apply { gravity = Gravity.CENTER_HORIZONTAL })
+                body.addView(ui.mark(56), LinearLayout.LayoutParams(ui.dp(56), ui.dp(56)).apply { gravity = Gravity.CENTER_HORIZONTAL })
                 header("Talk. It types.", "Hearsay turns your voice into clean, punctuated text in any app. " +
                     "Speech is transcribed on this phone, so it works offline and your voice stays yours.", center = true)
                 primary.text = "Get started"; secondary.text = "Skip setup"
@@ -140,13 +139,10 @@ class SetupActivity : AppCompatActivity() {
                 primary.text = "Allow microphone"; secondary.text = "Not now"
             }
             Step.MODELS -> {
-                val list = listOfNotNull(models.selected, models.selectedCleanup)
-                val mb = list.filter { !models.isReady(it) }.sumOf { it.approxMb }
-                header("Download the voice models", "These run on your phone, so Hearsay works without a connection. " +
-                    "It's a one-time download of about ${"%.1f".format(mb / 1000.0)} GB, best on Wi-Fi.")
-                list.forEach { modelRow(it) }
-                body.addView(ui.space(8))
-                body.addView(ui.hint("Picked for this phone. You can change models later in Settings."))
+                val m = models.selected
+                header("Download the voice model", "It runs on your phone, so Hearsay works without a connection. " +
+                    "It's a one-time download of ${m.size}, best on Wi-Fi.")
+                modelRow(m)
                 primary.text = "Download"; secondary.text = "Later"
                 refreshModels()
             }
@@ -204,25 +200,28 @@ class SetupActivity : AppCompatActivity() {
     }
 
     private fun modelRow(m: ModelManager.Model) {
-        val label = ui.body("").apply { textSize = 16f }
+        val label = ui.title("", 16f)
+        val percent = ui.hint("").apply { textSize = 13f }
         val bar = LinearProgressIndicator(this).apply { max = 100; trackCornerRadius = ui.dp(4) }
-        labels[m] = label; bars[m] = bar
+        modelLabel = label; modelPercent = percent; modelBar = bar
         body.addView(ui.card(
-            ui.hint(if (m.kind == ModelManager.Kind.SPEECH) "Voice \u00b7 turns speech into words" else "Cleanup \u00b7 drops the ums, fixes punctuation"),
-            label, ui.space(10), bar,
+            label,
+            ui.hint("Turns speech into clean text in one pass, on this phone.").apply { setPadding(0, ui.dp(4), 0, ui.dp(10)) },
+            bar, percent,
         ))
     }
 
     private fun refreshModels() {
-        for ((m, label) in labels) {
-            val ready = models.isReady(m)
-            label.text = "${m.tier} \u00b7 ${if (ready) "ready" else m.size}"
-            // Bars appear only while downloading; an empty track reads as a full bar.
-            bars[m]?.visibility = if (downloading && !ready) View.VISIBLE else View.GONE
-        }
+        val m = models.selected
+        val ready = models.isReady(m)
+        modelLabel?.text = "Voice model \u00b7 ${if (ready) "ready" else m.size}"
+        // The bar appears only while downloading; an empty track reads as a full bar.
+        val showProgress = downloading && !ready
+        modelBar?.visibility = if (showProgress) View.VISIBLE else View.GONE
+        modelPercent?.visibility = if (showProgress) View.VISIBLE else View.GONE
         if (step == Step.MODELS) {
             primary.isEnabled = !downloading
-            primary.text = when { downloading -> "Downloading…"; modelsOk() -> "Next"; else -> "Download" }
+            primary.text = when { downloading -> "Downloading\u2026"; modelsOk() -> "Next"; else -> "Download" }
         }
     }
 
@@ -232,7 +231,7 @@ class SetupActivity : AppCompatActivity() {
         when (step) {
             Step.WELCOME -> show(Step.entries.drop(1).firstOrNull { !done(it) } ?: Step.TRY, auto = true)
             Step.MIC -> requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
-            Step.MODELS -> if (modelsOk()) advanceIfDone() else downloadAll()
+            Step.MODELS -> if (modelsOk()) advanceIfDone() else downloadModel()
             Step.BUBBLE -> SettingsActivity.openAccessibility(this)
             Step.ENABLE -> startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
             Step.SWITCH -> getSystemService(InputMethodManager::class.java).showInputMethodPicker()
@@ -247,16 +246,16 @@ class SetupActivity : AppCompatActivity() {
         show(next, auto = true)
     }
 
-    private fun downloadAll() {
+    private fun downloadModel() {
         if (downloading) return
         downloading = true
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         refreshModels()
         lifecycleScope.launch {
-            val todo = listOfNotNull(models.selected, models.selectedCleanup).filter { !models.isReady(it) }
+            val m = models.selected
             val failure = withContext(Dispatchers.IO) {
                 runCatching {
-                    for (m in todo) models.download(m) { pct -> runOnUiThread { bars[m]?.setProgressCompat(pct, true) } }
+                    models.download(m) { pct -> runOnUiThread { modelBar?.setProgressCompat(pct, true); modelPercent?.text = "$pct%" } }
                 }.exceptionOrNull()
             }
             downloading = false
