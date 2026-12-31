@@ -242,7 +242,9 @@ class BubbleService : AccessibilityService() {
     /** Names and jargon visible in the app being dictated into; empty when the user turned it off. */
     private fun screenNames(node: AccessibilityNodeInfo): List<String> {
         if (!Prefs.screenContext(this)) return emptyList()
-        val root = runCatching { node.window?.root }.getOrNull() ?: rootInActiveWindow ?: return emptyList()
+        // Only ever the box's own app: if it has gone, another app's screen is not a stand-in for it.
+        val root = runCatching { node.window?.root }.getOrNull()
+            ?: rootInActiveWindow?.takeIf { it.packageName == node.packageName } ?: return emptyList()
         val texts = ArrayList<String>()
         var seen = 0
         fun walk(n: AccessibilityNodeInfo, depth: Int) {
@@ -801,7 +803,8 @@ class BubbleService : AccessibilityService() {
         val (label, button, described) = when (action) {
             is ChipAction.Undo -> Triple("Cleaned", "Undo", "Undo cleanup")
             is ChipAction.Retry -> Triple("Not inserted", "Retry", "Retry inserting your dictation")
-            is ChipAction.Copy -> Triple("Check text", "Copy", "Copy your dictation")
+            is ChipAction.Copy ->
+                Triple(if (action.sent == null) "Not inserted" else "Check text", "Copy", "Copy your dictation")
         }
         chipText.text = label
         chipButton.text = button
