@@ -306,6 +306,45 @@ class DeliveryTest {
         assertEquals("Hi see, Sam", box.text)
     }
 
+    @Test fun editedPreviewMovedAndReturnedNeverOverwritesOnRetry() {
+        val box = Box("Hi")
+        val d = delivery(box)
+        assertTrue(d.preview("see"))
+        assertEquals("Hi see", box.text)
+        box.type("Hi Sam, see")
+        box.here = false // moved to another field in the same app while finishing
+        val out = runBlocking { d.commit("see you") }
+        // Rollback declined to touch the user edit, so delivery is UNCONFIRMED (Copy), never MOVED with edited `left`.
+        assertEquals(Result.UNCONFIRMED, out.result)
+        assertNull(out.left)
+        assertEquals("Hi Sam, see", box.text)
+
+        // Even if the box became detached before moving and was edited before returning, Retry must not overwrite it.
+        val box2 = Box("Hi")
+        val d2 = delivery(box2)
+        assertTrue(d2.preview("see"))
+        box2.intact = false
+        val out2 = runBlocking { d2.commit("see you") }
+        assertEquals(Result.MOVED, out2.result)
+        assertEquals("Hi see", out2.left)
+        box2.intact = true
+        box2.here = true
+        box2.type("Hi Sam, see")
+        val again = runBlocking { delivery(box2).retry("see you", true, out2.base, out2.left) }
+        assertEquals(Result.UNCONFIRMED, again.result)
+        assertEquals("Hi Sam, see", box2.text)
+    }
+
+    @Test fun droppedWhitespaceOnlySuffixIsNotLanded() {
+        val box = Box("Hi\n\n", sel = 2).apply { filter = { "Hi there" } } // host strips both existing newlines
+        val out = commit(box, "there")
+        assertEquals(Result.UNCONFIRMED, out.result)
+        assertFalse(out.arrivedIn("Hi there"))
+        assertFalse(out.arrivedIn("Hi there\n"))
+        // Positive control: exact whitespace suffix preserved + legitimate host formatting of inserted words.
+        assertTrue(out.arrivedIn("Hi There\n\n"))
+    }
+
     @Test fun selectionIsReplacedNotPreviewed() {
         val box = Box("Hi Bob now").apply { select(3, 6) }
         val d = delivery(box)

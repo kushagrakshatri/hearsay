@@ -99,14 +99,22 @@ class Delivery(private val box: TextBox, private val pause: suspend (Long) -> Un
     suspend fun commit(words: String, onWritten: () -> Unit = {}): Outcome {
         if (!box.focused()) {
             restore()
-            return Outcome(Result.MOVED, base = base, left = if (box.intact()) box.read()?.text else written.lastOrNull())
+            if (written.isEmpty()) return Outcome(Result.MOVED, base = base)
+            if (!box.intact()) return Outcome(Result.MOVED, base = base, left = written.lastOrNull())
+            val seen = box.read()?.takeIf { it.known }
+                ?: return Outcome(Result.UNCONFIRMED, base = base)
+            return when {
+                seen.text == base?.text -> Outcome(Result.MOVED, base = base)
+                seen.text in written -> Outcome(Result.MOVED, base = base, left = seen.text)
+                else -> Outcome(Result.UNCONFIRMED, base = base)
+            }
         }
         val previewed = written.isNotEmpty()
         // Nothing written yet: a box we can't read is simply one that got nothing.
         val now = box.read()
             ?: return Outcome(if (previewed) Result.UNCONFIRMED else Result.REJECTED, base = base)
         // The user typed over the preview: leave their draft exactly as it is.
-        if (previewed && !(now.known && ours(now.text))) return Outcome(Result.UNCONFIRMED, base = base, left = now.text)
+        if (previewed && !(now.known && ours(now.text))) return Outcome(Result.UNCONFIRMED, base = base)
         // Without a preview, the box as it is now (with any edits made meanwhile) is what we add to.
         val at = if (previewed) base!! else now
         val before = at.text.substring(0, at.selStart)
@@ -137,24 +145,33 @@ class Delivery(private val box: TextBox, private val pause: suspend (Long) -> Un
         // A write the app took may still be on its way, so it is never made again, and nothing is written after it.
         if (accepted || !at.known) return Outcome(Result.UNCONFIRMED, piece, before.length, base = at)
         restore()
-        return Outcome(Result.REJECTED, piece, before.length, base = at, left = box.read()?.text)
+        if (!previewed) return Outcome(Result.REJECTED, piece, before.length, base = at)
+        if (!box.intact()) return Outcome(Result.REJECTED, piece, before.length, base = at, left = written.lastOrNull())
+        val seen = box.read()?.takeIf { it.known }
+            ?: return Outcome(Result.UNCONFIRMED, piece, before.length, base = at)
+        return when {
+            seen.text == at.text -> Outcome(Result.REJECTED, piece, before.length, base = at)
+            seen.text in written -> Outcome(Result.REJECTED, piece, before.length, base = at, left = seen.text)
+            else -> Outcome(Result.UNCONFIRMED, piece, before.length, base = at)
+        }
     }
 
     /**
      * Writes a [Result.REJECTED] or [Result.MOVED] dictation, because the user asked: neither has a final write
      * still on its way. [sameBox]: [box] is the one the words were first meant for, and [base] / [left] are how
-     * it was before and after that try.
+     * it was before and after that try ([left] is only ever an exact preview string still owned by Hearsay).
      */
     suspend fun retry(words: String, sameBox: Boolean, base: TextBox.Field?, left: String?): Outcome {
         val now = box.read() ?: return Outcome(Result.REJECTED, base = base, left = left)
         // A half-written preview of ours may still be in the box it was meant for.
         if (sameBox && base != null && left != null && left != base.text) {
+            if (!now.known) return Outcome(Result.UNCONFIRMED, base = base)
             if (now.text == left) {
                 this.base = base
                 written += left
             } else if (now.text != base.text) {
                 // It has been edited since: adding the words would leave the half-written copy beside them.
-                return Outcome(Result.UNCONFIRMED, base = base, left = now.text)
+                return Outcome(Result.UNCONFIRMED, base = base)
             }
         }
         return commit(words)
@@ -177,10 +194,11 @@ class Delivery(private val box: TextBox, private val pause: suspend (Long) -> Un
 
         /**
          * [now] is [before] + [piece] + [after], where only [piece] may differ as [fold] allows. An app may also
-         * add whitespace at the very end of the box.
+         * add whitespace at the very end of the box when [after] is empty; any existing suffix (including
+         * whitespace-only suffixes such as trailing newlines) must survive intact.
          */
         private fun arrived(now: String, before: String, piece: String, after: String): Boolean {
-            val atEnd = after.isBlank()
+            val atEnd = after.isEmpty()
             val body = if (atEnd) now.trimEnd() else now
             val tail = if (atEnd) "" else after
             if (body.length < before.length + tail.length || !body.startsWith(before) || !body.endsWith(tail)) return false
