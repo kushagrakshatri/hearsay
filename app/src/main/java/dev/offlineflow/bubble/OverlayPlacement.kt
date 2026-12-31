@@ -1,14 +1,13 @@
 package dev.offlineflow.bubble
 
 import dev.offlineflow.bubble.TargetFinder.NodeBounds
+import kotlin.math.abs
 
 /**
- * Where the floating mic may sit: never over the row you're typing in (the text box and its Send
- * button, plus 8dp) and never over the keyboard. Pure geometry in screen pixels, unit-tested.
+ * Where the floating mic may sit: never over the text box you're typing in, its row (the Send button lives
+ * there, plus 8dp) or the keyboard. When nowhere is clear it isn't shown. Pure geometry in screen pixels.
  */
 object OverlayPlacement {
-    /** A text box taller than this share of the screen is a document, not a composer row. */
-    private const val DOCUMENT_SHARE = 0.35f
     private const val CLEAR_DP = 8
     const val EDGE_DP = 8
     /** Send buttons are at least this tall, and often taller than a one-line text box. */
@@ -18,14 +17,19 @@ object OverlayPlacement {
     private const val ROW_ANCESTORS = 4
     /** Keyboards often report their top below the suggestion toolbar; clear it by default. */
     private const val TOOLBAR_DP = 48
+    /** An app window this much of the screen's width is full screen (the rest is a navigation bar). */
+    private const val FULL_WIDTH_SHARE = 0.85f
 
     /**
-     * The full-width band to keep clear around [editor], grown by the [ancestors] (nearest first) that are
-     * still just its row (the Send button lives there). Null for a document-sized box.
+     * The band to keep clear around [editor], however large it is, grown by the [ancestors] (nearest first) that
+     * are still just its row. It spans the app's window ([windowLeft] to [windowRight]), because Send can be
+     * anywhere along it; only in split screen is there room beside it. Null when the box reports no size.
      */
-    fun composerRow(editor: NodeBounds, ancestors: List<NodeBounds>, screenW: Int, screenH: Int, density: Float): NodeBounds? {
+    fun composerRow(
+        editor: NodeBounds, ancestors: List<NodeBounds>, screenW: Int, density: Float,
+        windowLeft: Int = 0, windowRight: Int = screenW,
+    ): NodeBounds? {
         if (editor.height <= 0 || editor.width <= 0) return null
-        if (editor.height > screenH * DOCUMENT_SHARE) return null
         fun px(v: Int) = (v * density).toInt()
         var top = minOf(editor.top, editor.bottom - px(ROW_DP))
         var bottom = editor.bottom
@@ -35,30 +39,41 @@ object OverlayPlacement {
             top = minOf(top, a.top)
             bottom = maxOf(bottom, a.bottom)
         }
-        return NodeBounds(0, top, screenW, bottom)
+        val split = windowRight - windowLeft in 1 until (screenW * FULL_WIDTH_SHARE).toInt()
+        return NodeBounds(if (split) windowLeft else 0, top, if (split) windowRight else screenW, bottom)
     }
 
+    /** A clear place: on the [left] or right edge, its top at [y], using width number [size] of those offered. */
+    data class Spot(val left: Boolean, val y: Int, val size: Int)
+
     /**
-     * The overlay's top edge for an overlay [height] tall. [savedDy] is where the user left it (relative to
-     * the keyboard's top), null for the default spot just above the keyboard's toolbar. When that spot
-     * overlaps [row] it moves above the row, else below it, else to the top of the screen.
+     * A clear spot for an overlay [height] tall that can be any of [widths] (fullest first). The saved edge
+     * ([preferLeft]) is tried first, slimmed down if need be, then the other edge. [savedDy] is where the user left
+     * it, relative to the keyboard's top; null for the default spot above the keyboard's toolbar. Null: nowhere is
+     * clear of [keepOut], the keyboard and the status bar, so don't show it.
      */
-    fun top(height: Int, imeTop: Int, topInset: Int, row: NodeBounds?, savedDy: Int?, density: Float): Int {
+    fun find(
+        widths: List<Int>, height: Int, screenW: Int, imeTop: Int, topInset: Int, keepOut: List<NodeBounds>,
+        preferLeft: Boolean, savedDy: Int?, density: Float,
+    ): Spot? {
         fun px(v: Int) = (v * density).toInt()
         val minY = topInset + px(EDGE_DP)
-        val maxY = maxOf(minY, imeTop - height - px(EDGE_DP))
-        val wanted = if (savedDy != null) imeTop + savedDy else imeTop - px(TOOLBAR_DP) - height
-        val y = wanted.coerceIn(minY, maxY)
-        if (row == null) return y
-        val zoneTop = row.top - px(CLEAR_DP)
-        val zoneBottom = row.bottom + px(CLEAR_DP)
-        if (y >= zoneBottom || y + height <= zoneTop) return y
-        val above = zoneTop - height
-        return when {
-            above >= minY -> above
-            zoneBottom <= maxY -> zoneBottom
-            else -> minY
+        val maxY = imeTop - height - px(EDGE_DP)
+        if (maxY < minY) return null
+        val clear = px(CLEAR_DP)
+        val wanted = (if (savedDy != null) imeTop + savedDy else imeTop - px(TOOLBAR_DP) - height).coerceIn(minY, maxY)
+        for (left in listOf(preferLeft, !preferLeft)) {
+            widths.forEachIndexed { size, w ->
+                val x = if (left) px(EDGE_DP) else screenW - px(EDGE_DP) - w
+                if (x < 0 || x + w > screenW) return@forEachIndexed
+                val inWay = keepOut.filter { it.left - clear < x + w && it.right + clear > x }
+                val y = (listOf(wanted) + inWay.map { it.top - clear - height } + inWay.map { it.bottom + clear })
+                    .filter { y -> y in minY..maxY && inWay.none { y < it.bottom + clear && y + height > it.top - clear } }
+                    .minWithOrNull(compareBy<Int> { abs(it - wanted) }.thenBy { it })
+                if (y != null) return Spot(left, y, size)
+            }
         }
+        return null
     }
 
     /** The widest the action chip's message may be so chip and dock stay on screen. */

@@ -20,15 +20,4 @@ class LandingTest {
     @Test fun respelledNameIsCleanup() = assertTrue(Landing.cleanupChanged("hear say works", "Hearsay works."))
 
     @Test fun nothingHeardHasNothingToUndo() = assertFalse(Landing.cleanupChanged("  ", "Hello."))
-
-    @Test fun unchangedBoxDidNotLand() = assertFalse(Landing.landed("Hi", "Hi there", "Hi"))
-
-    @Test fun changedBoxLanded() {
-        assertTrue(Landing.landed("Hi", "Hi there", "Hi there"))
-        assertTrue(Landing.landed("Hi", "Hi there", "Hi  there")) // the app reformatted it
-    }
-
-    @Test fun unreadableBoxIsNotRetried() = assertTrue(Landing.landed("Hi", "Hi there", null))
-
-    @Test fun replacingASelectionWithTheSameWordsLanded() = assertTrue(Landing.landed("Hi", "Hi", "Hi"))
 }

@@ -27,6 +27,7 @@ import android.view.inputmethod.EditorInfo
 import android.widget.LinearLayout
 import android.widget.TextView
 import dev.offlineflow.Prefs
+import dev.offlineflow.SandboxDictation
 import dev.offlineflow.core.Brain
 import dev.offlineflow.asr.Engines
 import dev.offlineflow.asr.SpeechEngine
@@ -66,6 +67,10 @@ class OfflineFlowIME : InputMethodService() {
     private var live: dev.offlineflow.core.LiveSpeech? = null
     private var micDownAt = 0L
     private var handsFree = false
+    /** The cursor is in Home's practice box: on-device only, and nothing is recorded, logged or learned. */
+    private var practice = false
+    /** The recording now running began there, so its words go nowhere else. */
+    private var startedInPractice = false
 
     private lateinit var status: TextView
     private lateinit var dock: MicDock
@@ -269,6 +274,16 @@ class OfflineFlowIME : InputMethodService() {
         }
     }
 
+    override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
+        super.onStartInput(attribute, restarting)
+        practice = attribute?.packageName == packageName && attribute?.privateImeOptions == SandboxDictation.IME_OPTION
+    }
+
+    override fun onFinishInput() {
+        practice = false
+        super.onFinishInput()
+    }
+
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         // Dark system-bar icons on the light keyboard (the keyboard has its own window).
@@ -291,6 +306,7 @@ class OfflineFlowIME : InputMethodService() {
         when {
             !hasMicPermission() -> say("Open Hearsay to allow the microphone")
             !speechAvailable() -> say("Open Hearsay to download a voice model")
+            practice -> say("Practice box \u00b7 stays on this phone", R.drawable.ic_lock)
             CloudClient.speechOn(this) -> say("Cloud speech is on")
             // The one-pass voice model cleans up by itself; cloud cleanup only applies to a lab engine.
             !models.selected.singlePassCleanup && CloudText.usingPlan(this) -> say("Voice on this phone \u00b7 cleanup by ChatGPT", R.drawable.ic_sparkle)
@@ -328,12 +344,12 @@ class OfflineFlowIME : InputMethodService() {
 
     private suspend fun releaseAsr() = Brain.releaseAsr()
 
-    /** Local model downloaded, or cloud speech configured. */
-    private fun speechAvailable() = models.isReady(models.selected) || CloudClient.speechOn(this)
+    /** Local model downloaded, or cloud speech configured (which the practice box never uses). */
+    private fun speechAvailable() = models.isReady(models.selected) || Brain.cloudSpeech(this, practice)
 
     /** Local cleanup model downloaded, or cloud cleanup configured. */
-    private fun cleanupAvailable() =
-        models.selectedCleanup?.let { models.isReady(it) } == true || CloudText.on(this)
+    private fun cleanupAvailable(localOnly: Boolean) =
+        models.selectedCleanup?.let { models.isReady(it) } == true || Brain.cloudText(this, localOnly)
 
     override fun onDestroy() {
         scope.cancel()
@@ -346,22 +362,24 @@ class OfflineFlowIME : InputMethodService() {
 
     private fun warmUp() {
         val s = style
-        if (models.isReady(models.selected) && !CloudClient.speechOn(this)) scope.launch(asrDispatcher) {
-            runCatching { Brain.warmSpeech(this@OfflineFlowIME, models, s) }.onFailure { Log.e(TAG, "speech model load failed", it) }
+        val local = practice
+        if (models.isReady(models.selected) && !Brain.cloudSpeech(this, local)) scope.launch(asrDispatcher) {
+            runCatching { Brain.warmSpeech(this@OfflineFlowIME, models, s, local) }.onFailure { Log.e(TAG, "speech model load failed", it) }
         }
-        if (!Brain.isSinglePassSpeech(this, models)) warmStyle()
+        if (!Brain.isSinglePassSpeech(this, models, local)) warmStyle()
     }
 
     /** Loads the cleanup model and evaluates the current style's prompt ahead of use. */
     private fun warmStyle() {
         val s = style
-        if (Brain.isSinglePassSpeech(this, models)) {
+        val local = practice
+        if (Brain.isSinglePassSpeech(this, models, local)) {
             scope.launch(asrDispatcher) {
-                runCatching { Brain.warmSpeech(this@OfflineFlowIME, models, s) }.onFailure { Log.e(TAG, "speech prefix warm failed", it) }
+                runCatching { Brain.warmSpeech(this@OfflineFlowIME, models, s, local) }.onFailure { Log.e(TAG, "speech prefix warm failed", it) }
             }
             return
         }
-        if (CloudText.on(this)) return // cloud cleanup: keep the separate local LLM unloaded
+        if (Brain.cloudText(this, local)) return // cloud cleanup: keep the separate local LLM unloaded
         scope.launch(llmDispatcher) {
             runCatching { (cleanerForSelected() as? LlmCleaner)?.apply { openTailOn = dev.offlineflow.Prefs.openTailCleanup(this@OfflineFlowIME) }?.warm(s) }
                 .onFailure { Log.e(TAG, "cleanup model load failed", it) }
@@ -399,7 +417,9 @@ class OfflineFlowIME : InputMethodService() {
     private fun startDictation() {
         if (!hasMicPermission() || !speechAvailable()) return
         // Models dropped under memory pressure: start loading now, while the user talks.
-        if (!Brain.isSinglePassSpeech(this, models) && (!Brain.engineLoaded(models.selected) || !Brain.cleanerLoaded(models))) warmUp()
+        val local = practice
+        startedInPractice = local
+        if (!Brain.isSinglePassSpeech(this, models, local) && (!Brain.engineLoaded(models.selected) || !Brain.cleanerLoaded(models))) warmUp()
         setMic(MicButton.State.LISTENING)
         status.text = ""; status.setCompoundDrawablesRelative(null, null, null, null)
         val gate = SpeechGate.create(assets)
@@ -407,7 +427,8 @@ class OfflineFlowIME : InputMethodService() {
         // Names already in the field, for the cleanup model's live stretches (Hearsay Clean + names); the text before the
         // cursor doesn't change while the user talks, so the final pass reads the same names.
         val liveNames = kotlinx.coroutines.CompletableDeferred(runCatching { namesNearCursor() }.getOrDefault(emptyList()))
-        val liveNow = Brain.liveSpeech(this, models, scope, style, liveNames, nameCache.get(fieldKey, SystemClock.elapsedRealtime())).also { live = it }
+        val liveNow = Brain.liveSpeech(this, models, scope, style, liveNames, nameCache.get(fieldKey, SystemClock.elapsedRealtime()), local)
+            .also { live = it }
         recorder = Recorder(gate, endSilenceMs = Prefs.pauseMs(this), onSpeechEnd = {
             // Mic thread → main. Only hands-free ends on a pause; holding keeps listening.
             dock.post { if (handsFree) finishDictation() }
@@ -436,7 +457,10 @@ class OfflineFlowIME : InputMethodService() {
         val selected = currentInputConnection?.getSelectedText(0)?.toString()?.takeIf { it.isNotEmpty() }
         if (!rec.heardSpeech) { liveNow?.cancel(); say("Didn't catch that. Try again a little closer."); return }
         if (audio.size < Recorder.SAMPLE_RATE / 4) { liveNow?.cancel(); say("Too quick. Hold the mic while you talk."); return }
-        val cloud = CloudClient.from(this)?.takeIf { CloudClient.speechOn(this) }
+        // Words from the practice box, or ones about to go into it: nothing leaves the phone or is kept.
+        val fromPractice = startedInPractice
+        val local = fromPractice || practice
+        val cloud = CloudClient.from(this)?.takeIf { Brain.cloudSpeech(this, local) }
         say(when {
             !Brain.engineLoaded(models.selected) -> "Warming up\u2026"
             else -> "Writing it down\u2026"
@@ -445,7 +469,7 @@ class OfflineFlowIME : InputMethodService() {
         val timing = dev.offlineflow.core.Timing().apply { this.livePauses = livePauses; liveCuts = rec.cutCounts; audioMs = audio.size * 1000L / Recorder.SAMPLE_RATE
             this.upAt = upAt; recorderDrainMs = drainMs; stages["audio_flushed"] = drainMs }
         val cloudAsrModel = Prefs.cloudSpeechModel(this)
-        val singlePass = cloud == null && Brain.isSinglePassSpeech(this, models)
+        val singlePass = cloud == null && Brain.isSinglePassSpeech(this, models, local)
         val preNames = if (singlePass) runCatching { namesNearCursor() }.getOrDefault(emptyList()) else emptyList()
         val preStyle = style
         setMic(MicButton.State.BUSY)
@@ -456,8 +480,10 @@ class OfflineFlowIME : InputMethodService() {
           val firstTokenAt = java.util.concurrent.atomic.AtomicLong(-1L)
           val latestPartial = java.util.concurrent.atomic.AtomicReference<String?>(null)
           val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+          // The user has left the practice box it was spoken into: those words aren't written anywhere else.
+          fun leftPractice() = fromPractice && !practice
           val applyPartial = Runnable {
-              if (streamDone) return@Runnable
+              if (streamDone || leftPractice()) return@Runnable
               val partial = latestPartial.get() ?: return@Runnable
               if (partial.isEmpty()) return@Runnable
               if ("first_word" !in timing.stages && timing.upAt > 0) {
@@ -481,7 +507,7 @@ class OfflineFlowIME : InputMethodService() {
           }
           fun clearComposingIfStreamed() {
               stopPartialUpdates()
-              if (streamedComposing) {
+              if (streamedComposing && !leftPractice()) {
                   currentInputConnection?.setComposingText("", 1)
                   currentInputConnection?.finishComposingText()
                   streamedComposing = false
@@ -512,7 +538,7 @@ class OfflineFlowIME : InputMethodService() {
                     Brain.transcribe(
                         this@OfflineFlowIME, models, audio, timing,
                         live = liveNow, tail = tail, style = preStyle, names = preNames,
-                        onPartial = onPartial,
+                        onPartial = onPartial, localOnly = local,
                     )
                 } else liveNow?.finish(tail, timing) ?: Brain.onAsr(timing) {
                     engineForSelected().transcribe(audio)
@@ -520,13 +546,14 @@ class OfflineFlowIME : InputMethodService() {
             } catch (t: Throwable) {
                 clearComposingIfStreamed()
                 Log.e(TAG, "transcription failed", t)
-                dev.offlineflow.telemetry.Telemetry.problem("transcription failed", t, mapOf("surface" to "keyboard"), dev.offlineflow.telemetry.Telemetry.Level.ERROR)
+                if (!local) dev.offlineflow.telemetry.Telemetry.problem("transcription failed", t, mapOf("surface" to "keyboard"), dev.offlineflow.telemetry.Telemetry.Level.ERROR)
                 say("Couldn't write that down. ${t.message ?: t.javaClass.simpleName}")
                 return@launch
             }
             stopPartialUpdates()
             val asrMs = SystemClock.elapsedRealtime() - t0
             timing.mark("speech_done")
+            if (leftPractice()) { streamedComposing = false; say(""); return@launch }
             // A snippet trigger on its own inserts the saved text exactly, skipping cleanup.
             Snippets.load(this@OfflineFlowIME).match(raw)?.let { snippet ->
                 clearComposingIfStreamed()
@@ -537,7 +564,7 @@ class OfflineFlowIME : InputMethodService() {
                 return@launch
             }
             val s = style
-            val useLlm = if (singlePass) s != Style.VERBATIM else (s != Style.VERBATIM && cleanupAvailable() && raw.isNotBlank())
+            val useLlm = if (singlePass) s != Style.VERBATIM else (s != Style.VERBATIM && cleanupAvailable(local) && raw.isNotBlank())
             if (!singlePass && useLlm) say("Polishing\u2026", R.drawable.ic_sparkle)
             val t1 = SystemClock.elapsedRealtime()
             val saved = Dictionary.load(this@OfflineFlowIME)
@@ -561,9 +588,9 @@ class OfflineFlowIME : InputMethodService() {
                 }
             }
             val cleaned = if (singlePass) {
-                Brain.clean(ctx, models, raw, s, names, timing).text
+                Brain.clean(ctx, models, raw, s, names, timing, localOnly = local).text
             } else if (s == Style.VERBATIM) RulesCleaner.verbatim(heard) else try {
-                if (CloudText.on(ctx)) try {
+                if (Brain.cloudText(ctx, local)) try {
                     val began = SystemClock.elapsedRealtime()
                     withContext(Dispatchers.IO) {
                         fixWords(LlmCleaner.cleanWithOrThrow(heard, s) { input, words ->
@@ -579,12 +606,15 @@ class OfflineFlowIME : InputMethodService() {
                 } else local()
             } catch (t: Throwable) {
                 Log.e(TAG, "cleanup failed, using rules", t)
-                dev.offlineflow.telemetry.Telemetry.problem("cleanup failed, using rules", t, mapOf("surface" to "keyboard"), dev.offlineflow.telemetry.Telemetry.Level.ERROR)
+                if (!local) dev.offlineflow.telemetry.Telemetry.problem("cleanup failed, using rules", t, mapOf("surface" to "keyboard"), dev.offlineflow.telemetry.Telemetry.Level.ERROR)
                 fixWords(rulesFor(heard, s))
             }
             val cleanMs = SystemClock.elapsedRealtime() - t1
             timing.mark("cleanup_done")
             val ms = SystemClock.elapsedRealtime() - t0
+            if (leftPractice()) { streamedComposing = false; say(""); return@launch }
+            // Checked again: the cursor may have moved into the practice box while the words were being written.
+            val unkept = local || practice
             if (cleaned.isNotEmpty()) {
                 val before = if (streamedComposing) streamBefore else currentInputConnection?.getTextBeforeCursor(2, 0)
                 val text = withLeadingSpace(if (s == Style.VERBATIM) cleaned else Continuity.apply(cleaned, before), before)
@@ -593,7 +623,7 @@ class OfflineFlowIME : InputMethodService() {
                 timing.mark("inserted")
                 lastRaw = withLeadingSpace(if (s == Style.VERBATIM) raw.trim() else Continuity.apply(raw.trim(), before), before)
                 lastInserted = text
-                startWatch(text)
+                if (unkept) { lastDictationId = null; watchedId = null } else startWatch(text)
                 if (committed) dock.land()
             } else {
                 clearComposingIfStreamed()
@@ -603,7 +633,7 @@ class OfflineFlowIME : InputMethodService() {
             else say("Done \u00b7 ${secs(ms)}" + if (useLlm || s == Style.VERBATIM) "" else " \u00b7 basic cleanup", R.drawable.ic_check)
             cloudNote = null
             Log.i(TAG, "latency=${ms}ms asr=${asrMs}ms cleanup=${cleanMs}ms audio=${audio.size}samples")
-            if (cleaned.isNotEmpty()) {
+            if (cleaned.isNotEmpty() && !unkept) {
                 timing.edges = dev.offlineflow.audio.EdgeEnergy.measure(full)
                 // Insert confirmed: the text before the cursor now ends with what was committed.
                 lastInserted?.let { ins ->
@@ -694,7 +724,7 @@ class OfflineFlowIME : InputMethodService() {
             ic.deleteSurroundingText(ins.length, 0)
             ic.commitText(raw, 1)
             lastInserted = raw
-            lastDictationId?.let { dev.offlineflow.telemetry.Telemetry.followUp(it, "undo to raw", ins, raw) }
+            if (!practice) lastDictationId?.let { dev.offlineflow.telemetry.Telemetry.followUp(it, "undo to raw", ins, raw) }
         } else say("The text changed, so I left it alone")
         updateUndo()
     }

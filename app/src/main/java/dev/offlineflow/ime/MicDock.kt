@@ -27,6 +27,9 @@ class MicDock(context: Context, private val compact: Boolean = false) : LinearLa
 
     var onAccessibilityTap: (() -> Unit)? = null
 
+    /** The strip came or went with a state change, so the floating mic's width did too. */
+    var onWidthChanged: (() -> Unit)? = null
+
     /** Docked on the left: the strip goes on the key's inner side, so the key keeps its place. */
     var mirrored = false
         set(v) { if (field != v) { field = v; arrange() } }
@@ -40,7 +43,7 @@ class MicDock(context: Context, private val compact: Boolean = false) : LinearLa
             listening = nowListening
             if (v != MicButton.State.IDLE) landed = false
             contentDescription = describe(v)
-            updateStrip()
+            refreshStrip()
         }
 
     init {
@@ -70,8 +73,19 @@ class MicDock(context: Context, private val compact: Boolean = false) : LinearLa
         else { addView(strip, stripLp); addView(key, keyLp) }
     }
 
+    /** Floating mic only: drop the strip when there's only room for the square. */
+    var squeezed = false
+        set(v) { if (field != v) { field = v; updateStrip() } }
+
     private fun updateStrip() {
-        strip.visibility = if (!compact || listening || landed) View.VISIBLE else View.GONE
+        val show = !compact || !squeezed && (listening || landed)
+        strip.visibility = if (show) View.VISIBLE else View.GONE
+    }
+
+    private fun refreshStrip() {
+        val before = strip.visibility
+        updateStrip()
+        if (compact && (strip.visibility != before || squeezed)) onWidthChanged?.invoke()
     }
 
     /** One mic RMS reading (0..1) while listening. */
@@ -81,8 +95,8 @@ class MicDock(context: Context, private val compact: Boolean = false) : LinearLa
     fun land(holdMs: Long = 900) {
         state = MicButton.State.IDLE
         landed = true
-        updateStrip()
-        strip.fullStop(holdMs) { landed = false; updateStrip() }
+        refreshStrip()
+        strip.fullStop(holdMs) { landed = false; refreshStrip() }
     }
 
     /** Forwards raw touches, keeping the key's pressed look in step. */

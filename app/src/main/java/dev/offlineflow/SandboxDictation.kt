@@ -13,7 +13,6 @@ import dev.offlineflow.audio.SpeechGate
 import dev.offlineflow.cleanup.Continuity
 import dev.offlineflow.cleanup.Snippets
 import dev.offlineflow.cleanup.Style
-import dev.offlineflow.cloud.CloudClient
 import dev.offlineflow.core.Brain
 import dev.offlineflow.core.Landing
 import dev.offlineflow.core.LiveSpeech
@@ -25,8 +24,9 @@ import kotlinx.coroutines.launch
 
 /**
  * Home's practice box: the same key and level strip as the keyboard and the floating mic, typing into a
- * box that is never sent anywhere. [status] shows one short line; [offerUndo] shows the Undo chip (with
- * the action that puts the words back as heard), and is called with null to take it away.
+ * box that is never saved or sent anywhere: on-device whatever the cloud settings say, and never recorded or
+ * put in test logs. [status] shows one short line; [offerUndo] shows the Undo chip (with the action that puts
+ * the words back as heard), and is called with null to take it away.
  */
 class SandboxDictation(
     private val activity: Activity,
@@ -87,15 +87,16 @@ class SandboxDictation(
             activity.requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
             return
         }
-        if (!models.isReady(models.selected) && !CloudClient.speechOn(activity)) {
-            status("Download the voice model first")
+        if (!models.isReady(models.selected)) {
+            // Cloud speech may be on for other apps; this box never uses it.
+            status("Download the voice model to try it here")
             return
         }
         clearUndo()
         dock.state = MicButton.State.LISTENING
         status("Let go when done")
         buzz()
-        val liveNow = Brain.liveSpeech(activity, models, scope, Style.fallback(activity)).also { live = it }
+        val liveNow = Brain.liveSpeech(activity, models, scope, Style.fallback(activity), localOnly = true).also { live = it }
         recorder = Recorder(SpeechGate.create(activity.assets), endSilenceMs = Prefs.pauseMs(activity),
             onSpeechEnd = { dock.post { if (handsFree) finish() } },
             onLevel = { level -> dock.post { dock.push(level) } },
@@ -125,9 +126,9 @@ class SandboxDictation(
         val style = Style.fallback(activity)
         scope.launch {
             try {
-                val raw = Brain.transcribe(activity, models, audio, live = liveNow, tail = tail, style = style)
+                val raw = Brain.transcribe(activity, models, audio, live = liveNow, tail = tail, style = style, localOnly = true)
                 val snippet = Snippets.load(activity).match(raw)
-                val words = snippet ?: Brain.clean(activity, models, raw, style).text
+                val words = snippet ?: Brain.clean(activity, models, raw, style, localOnly = true).text
                 if (words.isBlank()) status("Didn't catch any words")
                 else insert(words, raw.trim().takeIf { snippet == null && style != Style.VERBATIM })
             } catch (t: kotlinx.coroutines.CancellationException) {
@@ -186,9 +187,11 @@ class SandboxDictation(
         clearUndo()
     }
 
-    private companion object {
-        const val TAG = "Sandbox"
-        const val TAP_MS = 350L
-        const val UNDO_MS = 5_000L
+    companion object {
+        /** Set as the practice box's private IME option, so the Hearsay keyboard treats it the same way. */
+        const val IME_OPTION = "dev.offlineflow.practice_box"
+        private const val TAG = "Sandbox"
+        private const val TAP_MS = 350L
+        private const val UNDO_MS = 5_000L
     }
 }

@@ -165,17 +165,25 @@ object Brain {
     fun cleanerLoaded(models: ModelManager) =
         models.selected.singlePassCleanup || models.selectedCleanup.let { it == null || (cleaner != null && cleanerModel == it) }
 
+    /**
+     * Cloud speech / cloud cleanup, unless this dictation is [localOnly] (Home's practice box, which is never
+     * sent anywhere whatever the settings say).
+     */
+    fun cloudSpeech(ctx: Context, localOnly: Boolean) = !localOnly && CloudClient.speechOn(ctx)
+
+    fun cloudText(ctx: Context, localOnly: Boolean) = !localOnly && CloudText.on(ctx)
+
     /** True when local speech uses a single-pass audio-to-clean-text model (LFM3-Audio-2B). */
-    fun isSinglePassSpeech(ctx: Context, models: ModelManager): Boolean =
-        !CloudClient.speechOn(ctx) && models.selected.singlePassCleanup && models.isReady(models.selected)
+    fun isSinglePassSpeech(ctx: Context, models: ModelManager, localOnly: Boolean = false): Boolean =
+        !cloudSpeech(ctx, localOnly) && models.selected.singlePassCleanup && models.isReady(models.selected)
 
     /**
      * Preloads the selected speech engine, and for single-pass LFM3-Audio-2B warms its in-RAM static
      * prefix snapshot for [style] + saved dictionary (independent of screen names) so the first
      * dictation avoids cold load and full prefix prefill. [asr] thread only.
      */
-    fun warmSpeech(ctx: Context, models: ModelManager, style: Style) {
-        if (CloudClient.speechOn(ctx) || !models.isReady(models.selected)) return
+    fun warmSpeech(ctx: Context, models: ModelManager, style: Style, localOnly: Boolean = false) {
+        if (cloudSpeech(ctx, localOnly) || !models.isReady(models.selected)) return
         val eng = engine(models)
         if (eng is Lfm3SpeechEngine) {
             val split = Lfm3AudioPrompt.splitSystemPrompt(style, Dictionary.load(ctx).spellings)
@@ -202,10 +210,10 @@ object Brain {
         ctx: Context, models: ModelManager, audio: FloatArray, t: Timing? = null,
         live: LiveSpeech? = null, tail: FloatArray = audio,
         style: Style = Style.POLISHED, names: List<String> = emptyList(),
-        onPartial: ((String) -> Unit)? = null,
+        onPartial: ((String) -> Unit)? = null, localOnly: Boolean = false,
     ): String {
         t?.audioMs = audio.size * 1000L / dev.offlineflow.audio.Recorder.SAMPLE_RATE
-        val cloud = CloudClient.from(ctx)?.takeIf { CloudClient.speechOn(ctx) }
+        val cloud = CloudClient.from(ctx)?.takeIf { cloudSpeech(ctx, localOnly) }
         if (cloud != null) {
             val began = Timing.now()
             try {
@@ -314,12 +322,12 @@ object Brain {
     fun liveSpeech(
         ctx: Context, models: ModelManager, scope: kotlinx.coroutines.CoroutineScope, style: Style = Style.POLISHED,
         names: kotlinx.coroutines.Deferred<List<String>>? = null,
-        cachedNames: List<String> = emptyList(),
+        cachedNames: List<String> = emptyList(), localOnly: Boolean = false,
     ): LiveSpeech? {
         synchronized(aheadSkips) { aheadSkips.clear() }
         dev.offlineflow.llm.EngineOverlap.reset()
         synchronized(this) { currentFeed?.cancel(); currentFeed = null }
-        if (CloudClient.speechOn(ctx) || !models.isReady(models.selected)) return null
+        if (cloudSpeech(ctx, localOnly) || !models.isReady(models.selected)) return null
         // Single-pass audio-to-clean-text (LFM3-Audio-2B): stream 100 ms mic reads in 320 ms hops
         // directly into the causal audio encoder + KV cache while speaking; whole-clip is the fallback.
         if (models.selected.singlePassCleanup) {
@@ -383,7 +391,7 @@ object Brain {
         val screen = java.util.concurrent.atomic.AtomicReference<List<String>>(emptyList())
         names?.let { d -> scope.launch { screen.set(runCatching { d.await() }.getOrDefault(emptyList())) } }
         return LiveSpeech(scope, { engine(models).transcribe(it) }, onText = { soFar ->
-            scope.launch(llm) { cleanAhead(ctx, soFar, style, screen.get()) { self?.finishing != true } }
+            scope.launch(llm) { cleanAhead(ctx, soFar, style, screen.get(), localOnly) { self?.finishing != true } }
         }).also { self = it }
     }
 
@@ -401,11 +409,14 @@ object Brain {
     fun takeAheadSkips(): Map<String, Int>? = synchronized(aheadSkips) { aheadSkips.toMap().takeIf { it.isNotEmpty() }.also { aheadSkips.clear() } }
 
     /** Live cleanup: cleans the newest piece while the user keeps talking, if the model is already loaded. [llm] thread. */
-    private fun cleanAhead(ctx: Context, soFar: List<String>, style: Style, names: List<String>, stillTalking: () -> Boolean = { true }) {
+    private fun cleanAhead(
+        ctx: Context, soFar: List<String>, style: Style, names: List<String>, localOnly: Boolean,
+        stillTalking: () -> Boolean = { true },
+    ) {
         val c = cleaner ?: return skipAhead("model_not_loaded")
         if (!c.cleansLive) return skipAhead("model_not_live")
         if (style == Style.VERBATIM) return skipAhead("verbatim")
-        if (CloudText.on(ctx)) return skipAhead("cloud_text")
+        if (cloudText(ctx, localOnly)) return skipAhead("cloud_text")
         c.openTailOn = dev.offlineflow.Prefs.openTailCleanup(ctx)
         val d = Dictionary.load(ctx)
         runCatching { c.cleanAhead(soFar.map { d.apply(it) }, style, stillTalking, names) }.onFailure {
@@ -423,7 +434,7 @@ object Brain {
      */
     suspend fun clean(
         ctx: Context, models: ModelManager, raw: String, style: Style, names: List<String> = emptyList(), t: Timing? = null,
-        pieces: List<String>? = null,
+        pieces: List<String>? = null, localOnly: Boolean = false,
     ): Cleaned {
         val saved = Dictionary.load(ctx)
         val screen = Dictionary.exact(names)
@@ -434,7 +445,7 @@ object Brain {
         // Dictionary exact/case fixes ran above. Fuzzy SoundAlike is off by default until measured:
         // with the real common-word list, "mug" and "the" are everyday words, so "mug the" is not
         // rewritten to "Mugdha".
-        if (isSinglePassSpeech(ctx, models)) {
+        if (isSinglePassSpeech(ctx, models, localOnly)) {
             if (!dev.offlineflow.Prefs.lfm3SoundAlike(ctx)) return Cleaned(heard, true, null)
             val spelled = runCatching {
                 SoundAlike.fix(heard, saved.spellings + names, { Words.isCommon(ctx, it) }, max = 10)
@@ -458,9 +469,9 @@ object Brain {
                 else -> fix(rules(heard, style))
             }
         }
-        val usedLlm = models.selectedCleanup?.let { models.isReady(it) } == true || CloudText.on(ctx)
+        val usedLlm = models.selectedCleanup?.let { models.isReady(it) } == true || cloudText(ctx, localOnly)
         val text = try {
-            if (CloudText.on(ctx)) try {
+            if (cloudText(ctx, localOnly)) try {
                 val began = Timing.now()
                 withContext(Dispatchers.IO) {
                     fix(LlmCleaner.cleanWithOrThrow(heard, style) { input, words ->

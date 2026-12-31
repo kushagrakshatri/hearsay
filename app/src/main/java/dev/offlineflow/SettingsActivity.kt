@@ -14,6 +14,7 @@ import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -39,6 +40,7 @@ import dev.offlineflow.cleanup.Style
 import dev.offlineflow.cloud.ChatGptPlan
 import dev.offlineflow.cloud.CloudClient
 import dev.offlineflow.cloud.CloudText
+import dev.offlineflow.core.Readiness
 import dev.offlineflow.ime.MicDock
 import dev.offlineflow.model.ModelManager
 import kotlinx.coroutines.Dispatchers
@@ -177,7 +179,9 @@ class SettingsActivity : AppCompatActivity() {
         theme.resolveAttribute(android.R.attr.selectableItemBackground, tv, true)
         setBackgroundResource(tv.resourceId)
         addView(ui.icon(icon, ui.onSurfaceVariant, 22))
-        addView(TextView(context).apply { text = label; textSize = 12f; gravity = Gravity.CENTER; setPadding(0, ui.dp(2), 0, 0) })
+        // Sized to its words, so the column's centering puts it under the icon.
+        addView(TextView(context).apply { text = label; textSize = 12f; setPadding(0, ui.dp(2), 0, 0) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         setOnClickListener { pick() }
     }
 
@@ -206,9 +210,9 @@ class SettingsActivity : AppCompatActivity() {
     private fun enabledOk() = getSystemService(InputMethodManager::class.java).enabledInputMethodList.any { it.packageName == packageName }
     private fun currentOk() = Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)?.startsWith("$packageName/") == true
     private fun bubbleOk() = dev.offlineflow.bubble.BubbleService.enabled(this)
-    /** Ready once something can dictate; being the current keyboard right now isn't required. */
-    private fun allSet() = micOk() && speechReady() && (enabledOk() || bubbleOk())
-    private fun paused() = bubbleOk() && !Prefs.bubbleOn(this) && !currentOk()
+    /** Ready once something can dictate right now; set up but with nothing active is Paused. */
+    private fun readiness() = Readiness.of(micOk(), speechReady(), enabledOk(), currentOk(), bubbleOk(), Prefs.bubbleOn(this))
+    private fun allSet() = readiness() != Readiness.SETUP
     /** Audio goes to a cloud service, or (with a lab engine) the text does. */
     private fun cloudInUse() = CloudClient.speechOn(this) || (!models.selected.singlePassCleanup && CloudText.on(this))
 
@@ -236,7 +240,13 @@ class SettingsActivity : AppCompatActivity() {
 
         val box = EditText(this).apply {
             id = R.id.home_sandbox
-            hint = "Your words land here. This box is never sent."
+            hint = "Your words land here. Nothing here is saved or sent."
+            // Not kept across restarts, not offered to autofill or content capture, and keyboards are asked not to learn it.
+            isSaveEnabled = false
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+            if (android.os.Build.VERSION.SDK_INT >= 30) importantForContentCapture = View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS
+            imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            privateImeOptions = SandboxDictation.IME_OPTION
             textSize = 16f; setTextColor(ui.onSurface); setHintTextColor(ui.onSurfaceVariant)
             gravity = Gravity.TOP or Gravity.START
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
@@ -294,10 +304,10 @@ class SettingsActivity : AppCompatActivity() {
         val ready = ContextCompat.getColor(this, R.color.fr_ready)
         val amber = ContextCompat.getColor(this, R.color.fr_paused)
         homePill.removeAllViews()
-        homePill.addView(when {
-            !allSet() -> pill("Setup needed", amber)
-            paused() -> pill("Paused", amber)
-            else -> pill("Ready \u00b7 " + if (cloudInUse()) "Cloud" else "On-device", ready)
+        homePill.addView(when (readiness()) {
+            Readiness.SETUP -> pill("Setup needed", amber)
+            Readiness.PAUSED -> pill("Paused", amber)
+            Readiness.READY -> pill("Ready \u00b7 " + if (cloudInUse()) "Cloud" else "On-device", ready)
         })
         refreshBanner()
         homeFoot.text = privacyLine()
@@ -306,11 +316,11 @@ class SettingsActivity : AppCompatActivity() {
     /** Only what is true for the switches as they are set now. */
     private fun privacyLine(): String {
         val testLogs = dev.offlineflow.telemetry.Telemetry.available && Prefs.sendTestLogs(this)
-        val lines = mutableListOf(if (CloudClient.speechOn(this)) "Cloud speech is on: audio goes to your service."
+        val lines = mutableListOf(if (CloudClient.speechOn(this)) "Cloud speech is on: audio from other apps goes to your service. This box stays on the phone."
             else if (dev.offlineflow.recordings.DriveBackend.COMPILED_IN && Prefs.driveBackup(this) && Prefs.keepRecordings(this))
                 "Drive backup is on: kept clips are uploaded to your Google Drive."
             else "Audio stays on this phone.")
-        if (Prefs.keepRecordings(this)) lines += "Recordings are being kept."
+        if (Prefs.keepRecordings(this)) lines += "Recordings of dictation in other apps are being kept."
         else if (!testLogs) lines += "No transcript history stored."
         if (testLogs) lines += "Testing build: text dictated in other apps is sent to the developer."
         return lines.joinToString(" ")
