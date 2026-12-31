@@ -167,6 +167,21 @@ class DeliveryTest {
         assertEquals(Result.LANDED, commit(box, "there").result)
     }
 
+    @Test fun reusedViewSwitchingDuringPollingPauseIsUnconfirmed() {
+        val box = Box("Hi").apply { lateBy = 3 }
+        var pauses = 0
+        val d = Delivery(box) {
+            if (++pauses == 1) {
+                // User switched to another conversation reusing the same accessibility node whose text matches.
+                box.intact = false
+                box.lateBy = 0
+                box.type("Hi there")
+            }
+        }
+        val out = runBlocking { d.commit("there") }
+        assertEquals(Result.UNCONFIRMED, out.result)
+    }
+
     @Test fun acceptedWriteStillPendingOffersNoRetryAndArrivesOnce() {
         val box = Box("Hi").apply { lateBy = 30 }
         val out = commit(box, "there")

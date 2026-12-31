@@ -135,6 +135,7 @@ class Delivery(private val box: TextBox, private val pause: suspend (Long) -> Un
         onWritten()
         var tries = 0
         while (tries++ < TRIES) {
+            if (!box.intact()) break
             val seen = box.read()
             if (seen != null && seen.known && arrived(seen.text, before, piece, after)) {
                 return Outcome(Result.LANDED, piece, before.length, seen.text, at)
