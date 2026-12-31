@@ -22,8 +22,8 @@ class OverlayPlacementTest {
 
     private fun find(
         row: NodeBounds?, savedDy: Int? = null, left: Boolean = false, ime: Int = imeTop, screenW: Int = w,
-        widths: List<Int> = listOf(mic),
-    ) = OverlayPlacement.find(widths, mic, screenW, ime, inset, listOfNotNull(row), left, savedDy, d)
+        widths: List<Int> = listOf(mic), keep: Int = widths.size,
+    ) = OverlayPlacement.find(widths, mic, screenW, ime, inset, listOfNotNull(row), left, savedDy, d, keep)
 
     private fun assertClear(spot: Spot, r: NodeBounds, ime: Int = imeTop) {
         assertTrue("covers the row", spot.y + mic <= r.top - clear || spot.y >= r.bottom + clear)
@@ -106,6 +106,19 @@ class OverlayPlacementTest {
         val spot = find(NodeBounds(250, 150, 900, 1480), left = true, widths = listOf(312, mic))!!
         assertEquals(true, spot.left)
         assertEquals(1, spot.size)
+    }
+
+    @Test fun theActionMovesToTheOtherEdgeBeforeItIsDropped() {
+        // Beside the row: room for the square only on the saved (left) edge, for the chip on the right.
+        val spot = find(NodeBounds(250, 150, 600, 1480), left = true, widths = listOf(420, 312, mic), keep = 2)!!
+        assertEquals(false, spot.left)
+        assertEquals(0, spot.size)
+    }
+
+    @Test fun theActionIsDroppedOnlyWhenNeitherEdgeHasRoomForIt() {
+        val spot = find(NodeBounds(250, 150, 900, 1480), left = true, widths = listOf(420, 312, mic), keep = 2)!!
+        assertEquals(true, spot.left)
+        assertEquals(2, spot.size)
     }
 
     @Test fun savedSpotOverTheRowMovesAboveIt() {

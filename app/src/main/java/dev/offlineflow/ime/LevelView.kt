@@ -74,7 +74,14 @@ class LevelView(context: Context) : View(context) {
         invalidate()
     }
 
-    override fun onDetachedFromWindow() { clear(); super.onDetachedFromWindow() }
+    /**
+     * The floating mic re-adds this view when it changes edge, so a full stop in progress keeps its timeout:
+     * [endStop] still has to run, or the strip would stay out.
+     */
+    override fun onDetachedFromWindow() {
+        stopAnim?.end()
+        super.onDetachedFromWindow()
+    }
 
     override fun onDraw(canvas: Canvas) {
         val barW = 3 * d; val gap = 3 * d

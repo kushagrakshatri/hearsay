@@ -47,14 +47,16 @@ object OverlayPlacement {
     data class Spot(val left: Boolean, val y: Int, val size: Int)
 
     /**
-     * A clear spot for an overlay [height] tall that can be any of [widths] (fullest first). The saved edge
-     * ([preferLeft]) is tried first, slimmed down if need be, then the other edge. [savedDy] is where the user left
-     * it, relative to the keyboard's top; null for the default spot above the keyboard's toolbar. Null: nowhere is
-     * clear of [keepOut], the keyboard and the status bar, so don't show it.
+     * A clear spot for an overlay [height] tall that can be any of [widths] (fullest first). The first [keep] of
+     * them are worth changing edge for (they hold the action chip). The saved edge ([preferLeft]) is tried first,
+     * slimmed down if need be, then the other edge; only when neither takes one of those are the rest tried the
+     * same way. [savedDy] is where the user left it, relative to the keyboard's top; null for the default spot
+     * above the keyboard's toolbar. Null: nowhere is clear of [keepOut], the keyboard and the status bar, so
+     * don't show it.
      */
     fun find(
         widths: List<Int>, height: Int, screenW: Int, imeTop: Int, topInset: Int, keepOut: List<NodeBounds>,
-        preferLeft: Boolean, savedDy: Int?, density: Float,
+        preferLeft: Boolean, savedDy: Int?, density: Float, keep: Int = widths.size,
     ): Spot? {
         fun px(v: Int) = (v * density).toInt()
         val minY = topInset + px(EDGE_DP)
@@ -62,10 +64,12 @@ object OverlayPlacement {
         if (maxY < minY) return null
         val clear = px(CLEAR_DP)
         val wanted = (if (savedDy != null) imeTop + savedDy else imeTop - px(TOOLBAR_DP) - height).coerceIn(minY, maxY)
-        for (left in listOf(preferLeft, !preferLeft)) {
-            widths.forEachIndexed { size, w ->
+        val split = keep.coerceIn(0, widths.size)
+        for (sizes in listOf(0 until split, split until widths.size)) for (left in listOf(preferLeft, !preferLeft)) {
+            for (size in sizes) {
+                val w = widths[size]
                 val x = if (left) px(EDGE_DP) else screenW - px(EDGE_DP) - w
-                if (x < 0 || x + w > screenW) return@forEachIndexed
+                if (x < 0 || x + w > screenW) continue
                 val inWay = keepOut.filter { it.left - clear < x + w && it.right + clear > x }
                 val y = (listOf(wanted) + inWay.map { it.top - clear - height } + inWay.map { it.bottom + clear })
                     .filter { y -> y in minY..maxY && inWay.none { y < it.bottom + clear && y + height > it.top - clear } }

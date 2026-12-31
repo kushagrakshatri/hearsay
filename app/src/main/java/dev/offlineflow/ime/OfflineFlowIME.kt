@@ -24,6 +24,7 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
 import android.widget.LinearLayout
 import android.widget.TextView
 import dev.offlineflow.Prefs
@@ -67,10 +68,13 @@ class OfflineFlowIME : InputMethodService() {
     private var live: dev.offlineflow.core.LiveSpeech? = null
     private var micDownAt = 0L
     private var handsFree = false
-    /** The cursor is in Home's practice box: on-device only, and nothing is recorded, logged or learned. */
-    private var practice = false
-    /** The recording now running began there, so its words go nowhere else. */
-    private var startedInPractice = false
+    /** Which box the keyboard is serving; a dictation only ever reaches the one it began in. */
+    private val sessions = EditorSessions { currentInputConnection }
+    private val practice get() = sessions.current.practice
+    private var recordingIn: EditorSessions<InputConnection>.Session? = null
+    /** The boxes [lastInserted] and [watch] belong to. */
+    private var insertedIn: EditorSessions<InputConnection>.Session? = null
+    private var watchedIn: EditorSessions<InputConnection>.Session? = null
 
     private lateinit var status: TextView
     private lateinit var dock: MicDock
@@ -276,12 +280,27 @@ class OfflineFlowIME : InputMethodService() {
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
-        practice = attribute?.packageName == packageName && attribute?.privateImeOptions == SandboxDictation.IME_OPTION
+        val practiceBox = attribute?.packageName == packageName && attribute?.privateImeOptions == SandboxDictation.IME_OPTION
+        val box = attribute?.let {
+            listOf(it.packageName, it.fieldId, it.fieldName, it.inputType, it.privateImeOptions, it.hintText?.toString())
+        }
+        if (sessions.start(box, practiceBox, restarting)) abandonRecording()
     }
 
     override fun onFinishInput() {
-        practice = false
+        sessions.end()
+        abandonRecording()
         super.onFinishInput()
+    }
+
+    /** Drops a recording still running, live pieces and all: it belongs to a box we've left. */
+    private fun abandonRecording() {
+        val rec = recorder ?: return
+        recorder = null
+        rec.stop()
+        live?.cancel(); live = null
+        handsFree = false
+        setMic(MicButton.State.IDLE)
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
@@ -418,7 +437,7 @@ class OfflineFlowIME : InputMethodService() {
         if (!hasMicPermission() || !speechAvailable()) return
         // Models dropped under memory pressure: start loading now, while the user talks.
         val local = practice
-        startedInPractice = local
+        recordingIn = sessions.current
         if (!Brain.isSinglePassSpeech(this, models, local) && (!Brain.engineLoaded(models.selected) || !Brain.cleanerLoaded(models))) warmUp()
         setMic(MicButton.State.LISTENING)
         status.text = ""; status.setCompoundDrawablesRelative(null, null, null, null)
@@ -453,13 +472,14 @@ class OfflineFlowIME : InputMethodService() {
         val liveNow = live?.takeIf { rec.chunksSent > 0 || it.streaming }
         live = null
         val tail = rec.tail
+        // Everything below reads and writes the box the recording began in, or nothing.
+        val origin = recordingIn?.takeIf { it.here } ?: run { liveNow?.cancel(); return }
         // Captured now: with text selected the dictation replaces it, so nothing is previewed over it.
-        val selected = currentInputConnection?.getSelectedText(0)?.toString()?.takeIf { it.isNotEmpty() }
+        val selected = origin.connection()?.getSelectedText(0)?.toString()?.takeIf { it.isNotEmpty() }
         if (!rec.heardSpeech) { liveNow?.cancel(); say("Didn't catch that. Try again a little closer."); return }
         if (audio.size < Recorder.SAMPLE_RATE / 4) { liveNow?.cancel(); say("Too quick. Hold the mic while you talk."); return }
-        // Words from the practice box, or ones about to go into it: nothing leaves the phone or is kept.
-        val fromPractice = startedInPractice
-        val local = fromPractice || practice
+        // Words from the practice box: nothing leaves the phone or is kept.
+        val local = origin.practice
         val cloud = CloudClient.from(this)?.takeIf { Brain.cloudSpeech(this, local) }
         say(when {
             !Brain.engineLoaded(models.selected) -> "Warming up\u2026"
@@ -470,20 +490,26 @@ class OfflineFlowIME : InputMethodService() {
             this.upAt = upAt; recorderDrainMs = drainMs; stages["audio_flushed"] = drainMs }
         val cloudAsrModel = Prefs.cloudSpeechModel(this)
         val singlePass = cloud == null && Brain.isSinglePassSpeech(this, models, local)
-        val preNames = if (singlePass) runCatching { namesNearCursor() }.getOrDefault(emptyList()) else emptyList()
+        // Read once, now, for whichever pass uses them: later the cursor may be in another box.
+        val names = runCatching { namesNearCursor() }.getOrDefault(emptyList())
         val preStyle = style
+        val pkg = editorPkg
         setMic(MicButton.State.BUSY)
         scope.launch {
-          val streamBefore = if (singlePass && selected == null) currentInputConnection?.getTextBeforeCursor(2, 0) else null
+          val streamBefore = if (singlePass && selected == null) origin.connection()?.getTextBeforeCursor(2, 0) else null
           var streamedComposing = false
           var streamDone = false
           val firstTokenAt = java.util.concurrent.atomic.AtomicLong(-1L)
           val latestPartial = java.util.concurrent.atomic.AtomicReference<String?>(null)
           val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-          // The user has left the practice box it was spoken into: those words aren't written anywhere else.
-          fun leftPractice() = fromPractice && !practice
+          // The keyboard has moved to another box: this dictation is dropped, not written there.
+          fun discard() {
+              streamedComposing = false
+              say("You left that box, so nothing was inserted")
+          }
           val applyPartial = Runnable {
-              if (streamDone || leftPractice()) return@Runnable
+              val ic = origin.connection()
+              if (streamDone || ic == null) return@Runnable
               val partial = latestPartial.get() ?: return@Runnable
               if (partial.isEmpty()) return@Runnable
               if ("first_word" !in timing.stages && timing.upAt > 0) {
@@ -494,7 +520,7 @@ class OfflineFlowIME : InputMethodService() {
                   if (preStyle == Style.VERBATIM) partial else Continuity.apply(partial, streamBefore),
                   streamBefore,
               )
-              currentInputConnection?.setComposingText(formatted, 1)
+              ic.setComposingText(formatted, 1)
               streamedComposing = true
           }
           fun stopPartialUpdates() {
@@ -507,9 +533,10 @@ class OfflineFlowIME : InputMethodService() {
           }
           fun clearComposingIfStreamed() {
               stopPartialUpdates()
-              if (streamedComposing && !leftPractice()) {
-                  currentInputConnection?.setComposingText("", 1)
-                  currentInputConnection?.finishComposingText()
+              val ic = origin.connection()
+              if (streamedComposing && ic != null) {
+                  ic.setComposingText("", 1)
+                  ic.finishComposingText()
                   streamedComposing = false
               }
           }
@@ -523,6 +550,7 @@ class OfflineFlowIME : InputMethodService() {
               }
           } else null
           try {
+            if (!origin.here) { liveNow?.cancel(); discard(); return@launch }
             val raw = try {
                 if (cloud != null) {
                     try {
@@ -537,7 +565,7 @@ class OfflineFlowIME : InputMethodService() {
                 } else if (singlePass) {
                     Brain.transcribe(
                         this@OfflineFlowIME, models, audio, timing,
-                        live = liveNow, tail = tail, style = preStyle, names = preNames,
+                        live = liveNow, tail = tail, style = preStyle, names = names,
                         onPartial = onPartial, localOnly = local,
                     )
                 } else liveNow?.finish(tail, timing) ?: Brain.onAsr(timing) {
@@ -553,22 +581,23 @@ class OfflineFlowIME : InputMethodService() {
             stopPartialUpdates()
             val asrMs = SystemClock.elapsedRealtime() - t0
             timing.mark("speech_done")
-            if (leftPractice()) { streamedComposing = false; say(""); return@launch }
+            if (!origin.here) { discard(); return@launch }
             // A snippet trigger on its own inserts the saved text exactly, skipping cleanup.
             Snippets.load(this@OfflineFlowIME).match(raw)?.let { snippet ->
                 clearComposingIfStreamed()
-                val text = withLeadingSpace(snippet)
-                if (currentInputConnection?.commitText(text, 1) == true) dock.land()
-                lastRaw = withLeadingSpace(raw.trim()); lastInserted = text
+                val ic = origin.connection() ?: run { discard(); return@launch }
+                val before = ic.getTextBeforeCursor(1, 0)
+                val text = withLeadingSpace(snippet, before)
+                if (ic.commitText(text, 1)) dock.land()
+                lastRaw = withLeadingSpace(raw.trim(), before); lastInserted = text; insertedIn = origin
                 say("Snippet added", R.drawable.ic_bolt)
                 return@launch
             }
-            val s = style
+            val s = preStyle
             val useLlm = if (singlePass) s != Style.VERBATIM else (s != Style.VERBATIM && cleanupAvailable(local) && raw.isNotBlank())
             if (!singlePass && useLlm) say("Polishing\u2026", R.drawable.ic_sparkle)
             val t1 = SystemClock.elapsedRealtime()
             val saved = Dictionary.load(this@OfflineFlowIME)
-            val names = if (singlePass) preNames else namesNearCursor()
             val screen = Dictionary.exact(names)
             fun fixWords(t: String) = screen.apply(saved.apply(t))
             val heard = fixWords(raw)
@@ -612,18 +641,20 @@ class OfflineFlowIME : InputMethodService() {
             val cleanMs = SystemClock.elapsedRealtime() - t1
             timing.mark("cleanup_done")
             val ms = SystemClock.elapsedRealtime() - t0
-            if (leftPractice()) { streamedComposing = false; say(""); return@launch }
-            // Checked again: the cursor may have moved into the practice box while the words were being written.
-            val unkept = local || practice
+            val ic = origin.connection() ?: run { discard(); return@launch }
+            // Kept in a local: by the time the logging below runs, [lastInserted] may be another box's.
+            var inserted: String? = null
             if (cleaned.isNotEmpty()) {
-                val before = if (streamedComposing) streamBefore else currentInputConnection?.getTextBeforeCursor(2, 0)
+                val before = if (streamedComposing) streamBefore else ic.getTextBeforeCursor(2, 0)
                 val text = withLeadingSpace(if (s == Style.VERBATIM) cleaned else Continuity.apply(cleaned, before), before)
-                val committed = currentInputConnection?.commitText(text, 1) == true
+                val committed = ic.commitText(text, 1)
                 streamedComposing = false
                 timing.mark("inserted")
                 lastRaw = withLeadingSpace(if (s == Style.VERBATIM) raw.trim() else Continuity.apply(raw.trim(), before), before)
                 lastInserted = text
-                if (unkept) { lastDictationId = null; watchedId = null } else startWatch(text)
+                insertedIn = origin
+                inserted = text
+                if (local) { lastDictationId = null; watchedId = null } else startWatch(text)
                 if (committed) dock.land()
             } else {
                 clearComposingIfStreamed()
@@ -633,23 +664,22 @@ class OfflineFlowIME : InputMethodService() {
             else say("Done \u00b7 ${secs(ms)}" + if (useLlm || s == Style.VERBATIM) "" else " \u00b7 basic cleanup", R.drawable.ic_check)
             cloudNote = null
             Log.i(TAG, "latency=${ms}ms asr=${asrMs}ms cleanup=${cleanMs}ms audio=${audio.size}samples")
-            if (cleaned.isNotEmpty() && !unkept) {
+            val ins = inserted
+            if (ins != null && !local) {
                 timing.edges = dev.offlineflow.audio.EdgeEnergy.measure(full)
                 // Insert confirmed: the text before the cursor now ends with what was committed.
-                lastInserted?.let { ins ->
-                    if (dev.offlineflow.telemetry.Dictations.wanted(ctx)) for (i in 0 until 6) {
-                        val landed = runCatching { currentInputConnection?.getTextBeforeCursor(ins.length, 0)?.toString() == ins }.getOrDefault(false)
-                        if (landed) { timing.mark("insert_confirmed"); break }
-                        kotlinx.coroutines.delay(30)
-                    }
+                if (dev.offlineflow.telemetry.Dictations.wanted(ctx)) for (i in 0 until 6) {
+                    val box = origin.connection() ?: break
+                    val landed = runCatching { box.getTextBeforeCursor(ins.length, 0)?.toString() == ins }.getOrDefault(false)
+                    if (landed) { timing.mark("insert_confirmed"); break }
+                    kotlinx.coroutines.delay(30)
                 }
                 val line = timing.line(ms)
                 Prefs.recordTiming(ctx, line)
-                lastDictationId = dev.offlineflow.telemetry.Dictations.report(ctx, "keyboard", timing, ms, models, s, editorPkg,
-                    raw, lastInserted ?: cleaned, cloudSpeech = cloud != null, line = line)
-                watchedId = lastDictationId
-                dev.offlineflow.recordings.Recordings.keep(ctx, "keyboard", full, raw, lastInserted ?: cleaned, timing, ms, models,
-                    s, editorPkg)
+                val id = dev.offlineflow.telemetry.Dictations.report(ctx, "keyboard", timing, ms, models, s, pkg,
+                    raw, ins, cloudSpeech = cloud != null, line = line)
+                if (origin.here) { lastDictationId = id; watchedId = id }
+                dev.offlineflow.recordings.Recordings.keep(ctx, "keyboard", full, raw, ins, timing, ms, models, s, pkg)
             }
           } finally {
             clearComposingIfStreamed()
@@ -671,13 +701,15 @@ class OfflineFlowIME : InputMethodService() {
         val key = fieldKey ?: return
         val (text, cursor) = fieldText() ?: return
         watchedId = null
+        watchedIn = sessions.current
         watch.begin(key, text, cursor - piece.length, piece, SystemClock.elapsedRealtime())
     }
 
     /** Looks at the watched field as it is now, so a fix is seen before the message is sent and the box empties. */
     private fun snapshotField() {
         val w = watch.watching ?: return
-        if (fieldKey == null || fieldKey != w) return
+        // [fieldKey] only follows while the keyboard is showing, so also ask whether this is still that box.
+        if (fieldKey == null || fieldKey != w || watchedIn?.here != true) return
         val now = fieldText()?.first ?: return
         watch.observe(w, now, SystemClock.elapsedRealtime())
     }
@@ -720,7 +752,7 @@ class OfflineFlowIME : InputMethodService() {
         val ic = currentInputConnection ?: return
         val ins = lastInserted ?: return
         val raw = lastRaw ?: return
-        if (ic.getTextBeforeCursor(ins.length, 0)?.toString() == ins) {
+        if (insertedIn?.here == true && ic.getTextBeforeCursor(ins.length, 0)?.toString() == ins) {
             ic.deleteSurroundingText(ins.length, 0)
             ic.commitText(raw, 1)
             lastInserted = raw
@@ -729,7 +761,7 @@ class OfflineFlowIME : InputMethodService() {
         updateUndo()
     }
 
-    private fun withLeadingSpace(s: String, before: CharSequence? = currentInputConnection?.getTextBeforeCursor(1, 0)): String =
+    private fun withLeadingSpace(s: String, before: CharSequence?): String =
         if (!before.isNullOrEmpty() && !before.last().isWhitespace()) " $s" else s
 
     private fun buzz() {

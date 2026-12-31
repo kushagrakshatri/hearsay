@@ -72,8 +72,9 @@ import kotlin.math.abs
  * The floating mic. When a text field is focused and a keyboard (any keyboard but Hearsay's)
  * is up, the Hearsay key ([MicDock]) floats just above the row being typed in. Hold to talk, tap for
  * hands-free, drag to move. Text goes into the focused field through accessibility (set text, or paste
- * as a fallback), and the field is read back ([Delivery]): a Retry chip if nothing arrived, a Copy chip if
- * that can't be told. It never covers the box being typed in; with no clear spot it isn't shown.
+ * as a fallback), and the field is read back ([Delivery]): a Retry chip if the app refused it, a Copy chip if
+ * it can't be told whether it arrived. It never covers the box being typed in; with no clear spot it isn't shown.
+ * It never dictates into Home's practice box, which has its own on-device mic.
  *
  * It reads the focused field (its app, input type, text and selection) to insert at the cursor
  * and pick the writing style. When "names on screen" is on, it also reads the visible text of
@@ -107,6 +108,8 @@ class BubbleService : AccessibilityService() {
     private var intended: Editor? = null
     /** Nowhere clear to put the overlay just now: it is invisible and lets touches through. */
     private var suppressed = false
+    /** There is something to tap, but no clear spot takes it. */
+    private var actionHidden = false
     private var touching = false
 
     private var recorder: Recorder? = null
@@ -244,7 +247,7 @@ class BubbleService : AccessibilityService() {
         var seen = 0
         fun walk(n: AccessibilityNodeInfo, depth: Int) {
             if (seen++ > 800 || depth > 30) return
-            if (TargetFinder.isPasswordField(AndroidNodeHandle(n))) return
+            if (TargetFinder.isPasswordField(AndroidNodeHandle(n)) || isHomeSandbox(n)) return
             if (n.isVisibleToUser) {
                 n.text?.toString()?.takeIf { it.isNotBlank() }?.let { texts += it }
                 n.contentDescription?.toString()?.takeIf { it.isNotBlank() && it.length < 120 }?.let { texts += it }
@@ -282,14 +285,21 @@ class BubbleService : AccessibilityService() {
         val preconditionsMet = bubbleOn && !hearsayIme && micAllowed && speechReady
         // Home's practice box has the same mic built in; a second one on top would only confuse.
         if (target != null && isHomeSandbox(target)) {
-            dismissChip(); hide(); cancelRetries()
+            // Words still waiting to be copied aren't thrown away; the key itself refuses to start here.
+            if (chipAction !is ChipAction.Copy) { dismissChip(); hide() }
+            else if (ime == null) hide()
+            else {
+                imeTop = imeTopOf(ime); editorNode = target; editorRow = composerRow(target)
+                show()
+            }
+            cancelRetries()
             return
         }
         // A password box, or another app: forget the words waiting to be inserted or undone.
         if (resolved.passwordBlocked) dismissChip()
         (chipAction as? ChipAction.Retry)?.let { r -> if (target != null && target.packageName?.toString() != r.packageName) dismissChip() }
         (chipAction as? ChipAction.Copy)?.editor?.let { e -> if (target != null && target.packageName?.toString() != e.packageName) dismissChip() }
-        (chipAction as? ChipAction.Undo)?.let { u -> if (target != null && target != u.node) dismissChip() }
+        (chipAction as? ChipAction.Undo)?.let { u -> if (target != null && target != u.editor.node) dismissChip() }
         // Nothing to type into right now, but words are waiting: keep Retry up while the keyboard is.
         if (target == null && ime != null && preconditionsMet && !resolved.passwordBlocked && chipAction is ChipAction.Retry) {
             editorNode = null; editorRow = null
@@ -387,7 +397,10 @@ class BubbleService : AccessibilityService() {
     }
 
     /** A box and the screen it was on, so the same view showing another conversation isn't taken for it. */
-    private class Editor(val node: AccessibilityNodeInfo, val packageName: String?, val screen: String)
+    private class Editor(val node: AccessibilityNodeInfo, val packageName: String?, val screen: String) {
+        /** It has reported text at least once, so reporting none later means unreadable, not empty. */
+        var hadText = node.text != null
+    }
 
     private fun editorOf(node: AccessibilityNodeInfo) = Editor(node, node.packageName?.toString(), screenIdentity(node))
 
@@ -684,8 +697,11 @@ class BubbleService : AccessibilityService() {
             r.measuredWidth
         }
         val dy = Prefs.bubbleDy(this).takeIf { it != Int.MIN_VALUE }
+        // With something to tap, try both edges for a width that shows it before settling for the bare square.
+        val keep = if (chipAction != null) sizes.count { it.chip } else sizes.size
         val spot = OverlayPlacement.find(widths, height, screenW, imeTop, statusBarHeight(), listOfNotNull(editorRow),
-            preferLeft, dy, resources.displayMetrics.density)
+            preferLeft, dy, resources.displayMetrics.density, keep)
+        actionHidden = chipAction != null && (spot == null || spot.size >= keep)
         apply(sizes[spot?.size ?: 0])
         suppress(spot == null)
         if (spot != null) {
@@ -765,19 +781,18 @@ class BubbleService : AccessibilityService() {
 
     private sealed class ChipAction {
         /** Swap the [piece] inserted at [start] back to [raw]; only while the box still reads [after]. */
-        class Undo(val node: AccessibilityNodeInfo, val after: String, val start: Int, val piece: String, val raw: String) : ChipAction()
+        class Undo(val editor: Editor, val after: String, val start: Int, val piece: String, val raw: String) : ChipAction()
         /**
-         * Words that certainly didn't make it into the box: [text], for the app [packageName]. [base] is the box
+         * Words the app refused, or that were never written: [text], for the app [packageName]. [base] is the box
          * before the try and [left] how the try left it, so a half-written preview is written over, not added to.
-         * [pasteOnly]: the app accepted set-text and ignored it.
          */
         class Retry(val packageName: String?, val editor: Editor?, val base: TextBox.Field?, val left: String?,
-                    val expected: String?, val text: String, val raw: String?, val pasteOnly: Boolean) : ChipAction()
+                    val text: String, val raw: String?) : ChipAction()
         /**
-         * Words that may or may not be there (cut short, edited over, or the box can't be read): offered to the
-         * clipboard, since typing them again could double them. [expected]: the box, if they turn up after all.
+         * Words that may or may not be there, or may still be on their way: offered to the clipboard, since typing
+         * them again could double them. [sent]: the write that was made, to notice if it turns up after all.
          */
-        class Copy(val editor: Editor?, val expected: String?, val text: String) : ChipAction()
+        class Copy(val editor: Editor?, val sent: Delivery.Outcome?, val text: String) : ChipAction()
     }
 
     private fun showChip(action: ChipAction) {
@@ -803,7 +818,7 @@ class BubbleService : AccessibilityService() {
         place()
         announce("$label. $button button")
         // Nowhere to show it: say so. It comes up as soon as there is room.
-        if (suppressed && action !is ChipAction.Undo) toast("Hearsay: ${label.lowercase()}. Make room to see $button")
+        if (actionHidden && action !is ChipAction.Undo) toast("Hearsay: ${label.lowercase()}. Make room to see $button")
         main.removeCallbacks(chipTimeout)
         main.postDelayed(chipTimeout, if (action is ChipAction.Undo) UNDO_MS else RETRY_MS)
     }
@@ -830,17 +845,16 @@ class BubbleService : AccessibilityService() {
 
     /** The box changed under a chip: an edited field can't be undone, and words that turned up need no chip. */
     private fun checkChipStillApplies(changed: AccessibilityNodeInfo) {
-        val (node, expected) = when (val action = chipAction) {
-            is ChipAction.Undo -> {
-                if (changed == action.node && current(changed).first != action.after) dismissChip()
-                return
+        when (val action = chipAction) {
+            is ChipAction.Undo ->
+                if (changed == action.editor.node && current(changed).first != action.after) dismissChip()
+            is ChipAction.Copy -> {
+                val editor = action.editor ?: return
+                if (changed == editor.node && screenIdentity(changed) == editor.screen &&
+                    action.sent?.arrivedIn(current(changed).first) == true
+                ) { dismissChip(); dock.land(); announce("Inserted") }
             }
-            is ChipAction.Retry -> action.editor?.node to action.expected
-            is ChipAction.Copy -> action.editor?.node to action.expected
-            null -> return
-        }
-        if (changed == node && expected != null && Delivery.same(current(changed).first, expected)) {
-            dismissChip(); dock.land(); announce("Inserted")
+            is ChipAction.Retry, null -> Unit
         }
     }
 
@@ -853,8 +867,9 @@ class BubbleService : AccessibilityService() {
     /** Swaps the cleaned insert for the words as heard (the keyboard's undo key, for the bubble). */
     private fun undo(action: ChipAction.Undo) {
         dismissChip()
-        val node = action.node
-        val now = if (runCatching { node.refresh() }.getOrDefault(false)) current(node).first else null
+        val node = action.editor.node
+        val box = boxFor(action.editor)
+        val now = if (box.intact()) box.read()?.text else null
         if (now != action.after) { toast("The text changed, so Hearsay left it alone"); return }
         val updated = now.substring(0, action.start) + action.raw + now.substring(action.start + action.piece.length)
         if (!setText(node, updated)) { toast("This app won't let Hearsay swap it"); return }
@@ -867,7 +882,7 @@ class BubbleService : AccessibilityService() {
     private fun retry(action: ChipAction.Retry) {
         if (busy || recorder != null) return
         val node = target()
-        if (node == null) { toast("Tap the text box first"); return }
+        if (node == null || isHomeSandbox(node)) { toast("Tap the text box first"); return }
         if (action.packageName != null && node.packageName?.toString() != action.packageName) { dismissChip(); return }
         val dest = editorOf(node)
         val same = action.editor != null && node == action.editor.node && dest.screen == action.editor.screen
@@ -875,8 +890,8 @@ class BubbleService : AccessibilityService() {
         busy = true; dock.state = MicButton.State.BUSY
         scope.launch {
             try {
-                val out = Delivery(boxFor(dest), ::pause).retry(action.text, same, action.base, action.left, action.pasteOnly)
-                report(out, dest, action.text, action.raw, action.packageName, action.pasteOnly)
+                val out = Delivery(boxFor(dest), ::pause).retry(action.text, same, action.base, action.left)
+                report(out, dest, action.text, action.raw, action.packageName)
             } finally {
                 busy = false
                 if (dock.state == MicButton.State.BUSY) dock.state = MicButton.State.IDLE
@@ -985,10 +1000,14 @@ class BubbleService : AccessibilityService() {
 
     private fun startListening() {
         if (!hasMic()) { toast("Open Hearsay to allow the microphone"); return }
+        // Asked now, not left to the debounced check that hides this key: nothing said over the practice box
+        // may take the cloud, recording or logging routes.
+        val targetNode = target()
+        if (targetNode != null && isHomeSandbox(targetNode)) { intended = null; hide(); return }
         learnNow()
         dismissChip()
         // Models dropped under memory pressure: start loading now, while the user talks.
-        if (!Brain.isSinglePassSpeech(this, models) && (!Brain.engineLoaded(models.selected) || !Brain.cleanerLoaded(models))) target()?.let { n ->
+        if (!Brain.isSinglePassSpeech(this, models) && (!Brain.engineLoaded(models.selected) || !Brain.cleanerLoaded(models))) targetNode?.let { n ->
             preload(Style.forApp(this, n.packageName?.toString(), n.inputType))
         }
         dock.state = MicButton.State.LISTENING
@@ -996,7 +1015,6 @@ class BubbleService : AccessibilityService() {
         buzz()
         val gate = spareGate ?: SpeechGate.create(assets)
         spareGate = null; prepGate()
-        val targetNode = target()
         intended = targetNode?.let(::editorOf)
         val liveStyle = targetNode?.let { Style.forApp(this, it.packageName?.toString(), it.inputType) } ?: Style.fallback(this)
         // Names on screen for the cleanup model's live stretches (Hearsay Clean + names), read off the main thread.
@@ -1071,24 +1089,35 @@ class BubbleService : AccessibilityService() {
             scheduleCheck()
             return
         }
+        // With no box at the press, the one in front now is the destination, unless that's the practice box.
+        val front = if (intended == null) target() else null
+        if (front != null && isHomeSandbox(front)) {
+            liveNow?.cancel()
+            dock.state = MicButton.State.IDLE
+            scheduleCheck()
+            return
+        }
         busy = true; dock.state = MicButton.State.BUSY
         announce("Finishing")
         val t0 = SystemClock.elapsedRealtime()
         val timing = dev.offlineflow.core.Timing().apply { this.livePauses = livePauses; liveCuts = rec.cutCounts; this.upAt = upAt; recorderDrainMs = drainMs; stages["audio_flushed"] = drainMs }
         // The box the user was talking into (or, if none was reported at the press, the one in front now).
-        val dest = intended ?: target()?.let(::editorOf)
+        val dest = intended ?: front?.let(::editorOf)
         intended = null
         // Read the names on screen while the speech model works.
         val names = dest?.node?.let { n -> scope.async(Dispatchers.Default) { runCatching { screenNames(n) }.getOrDefault(emptyList()) } }
         scope.launch {
             val singlePass = Brain.isSinglePassSpeech(this@BubbleService, models)
-            val delivery = dest?.let { Delivery(boxFor(it), ::pause) }
+            val box = dest?.let(::boxFor)
+            val delivery = box?.let { Delivery(it, ::pause) }
+            /** The destination as it reads now, unless it has turned into something else. */
+            fun destNow() = box?.takeIf { it.intact() }?.read()
             val preStyle = if (singlePass) dest?.let { Style.forApp(this@BubbleService, it.packageName, it.node.inputType) }
                 ?: Style.fallback(this@BubbleService) else Style.POLISHED
             val preNames = if (singlePass) names?.await().orEmpty() else emptyList()
-            val atStop = dest?.node?.takeIf { singlePass && it.refresh() }?.let { current(it) }
-            val canPreview = atStop != null && atStop.second.first == atStop.second.last
-            val previewBefore = if (canPreview) atStop!!.first.substring(0, atStop.second.first).takeLast(2) else ""
+            val atStop = if (singlePass) destNow()?.takeIf { it.known } else null
+            val canPreview = atStop != null && atStop.selStart == atStop.selEnd
+            val previewBefore = if (canPreview) atStop!!.text.substring(0, atStop.selStart).takeLast(2) else ""
 
             var previewOk = canPreview
             var committed = false
@@ -1176,7 +1205,7 @@ class BubbleService : AccessibilityService() {
                 suspend fun put(words: String, heard: String?, marks: dev.offlineflow.core.Timing?): Boolean {
                     // No box was ever reported: keep the words, and offer them with Retry.
                     if (dest == null || delivery == null) {
-                        showChip(ChipAction.Retry(pkg, null, null, null, null, words, heard, false))
+                        showChip(ChipAction.Retry(pkg, null, null, null, words, heard))
                         return false
                     }
                     committed = true
@@ -1197,8 +1226,8 @@ class BubbleService : AccessibilityService() {
                     return@launch
                 }
                 // Capitals and joins follow what is before the cursor (not our own preview).
-                val before = if (canPreview) previewBefore else dest?.node?.takeIf { it.refresh() }?.let { current(it) }
-                    ?.let { (text, sel) -> text.substring(0, sel.first).takeLast(2) }.orEmpty()
+                val before = if (canPreview) previewBefore
+                    else destNow()?.let { it.text.substring(0, it.selStart).takeLast(2) }.orEmpty()
                 val out = if (style == Style.VERBATIM) cleaned.text else Continuity.apply(cleaned.text, before)
                 val heard = raw.trim().takeIf { style != Style.VERBATIM && it.isNotEmpty() }
                 put(out, heard, timing)
@@ -1252,11 +1281,18 @@ class BubbleService : AccessibilityService() {
         return atStart && r.length <= 40 && PLACEHOLDER.matches(r)
     }
 
-    private fun setText(node: AccessibilityNodeInfo, value: String): Boolean = runCatching {
+    /** True unless the app said no. A "no" that took seconds is a timeout: the write may still happen. */
+    private fun performed(write: () -> Boolean): Boolean {
+        val began = SystemClock.uptimeMillis()
+        val ok = runCatching(write).getOrDefault(false)
+        return ok || SystemClock.uptimeMillis() - began >= PENDING_MS
+    }
+
+    private fun setText(node: AccessibilityNodeInfo, value: String): Boolean = performed {
         node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
         })
-    }.getOrDefault(false)
+    }
 
     private fun select(node: AccessibilityNodeInfo, start: Int, end: Int = start) {
         runCatching {
@@ -1275,14 +1311,20 @@ class BubbleService : AccessibilityService() {
 
         override fun read(): TextBox.Field? {
             if (!runCatching { node.refresh() }.getOrDefault(false)) return null
+            if (node.text == null && !node.isShowingHintText) {
+                return TextBox.unreported(editor.hadText, node.textSelectionStart, node.textSelectionEnd)
+            }
+            editor.hadText = editor.hadText || node.text != null
             val (text, sel) = current(node)
             return TextBox.Field(text, sel.first, sel.last)
         }
 
+        override fun intact() =
+            runCatching { node.refresh() }.getOrDefault(false) && screenIdentity(node) == editor.screen
+
         override fun focused(): Boolean {
             // Nothing else claims focus (keyboard closed, say): it's still the box if it's still on screen.
-            val now = target() ?: return runCatching { node.refresh() && node.isVisibleToUser }.getOrDefault(false) &&
-                screenIdentity(node) == editor.screen
+            val now = target() ?: return intact() && node.isVisibleToUser
             return now == node && screenIdentity(now) == editor.screen
         }
 
@@ -1293,25 +1335,27 @@ class BubbleService : AccessibilityService() {
 
     /**
      * Shows how a write went: the full stop (and Undo back to [heard], if cleanup changed it) when the box reads
-     * what was meant, Retry when it certainly got nothing, Copy when that can't be told. True if it landed.
+     * what was meant, Retry when the app certainly got nothing, Copy when that can't be told. True if it landed.
      */
     private fun report(out: Delivery.Outcome, dest: Editor, words: String, heard: String?, pkg: String?,
-                       pasteOnly: Boolean = false, timing: dev.offlineflow.core.Timing? = null): Boolean {
+                       timing: dev.offlineflow.core.Timing? = null): Boolean {
         Log.i(TAG, "insert ${out.result}")
         when (out.result) {
             Delivery.Result.LANDED -> Unit
             Delivery.Result.REJECTED, Delivery.Result.MOVED -> {
-                val front = target()?.packageName?.toString()
+                val front = target()
+                // Another app, or the practice box, is in front, where Retry can't go: hand the words over instead.
+                val elsewhere = front != null && (isHomeSandbox(front) ||
+                    out.result == Delivery.Result.MOVED && front.packageName?.toString() != pkg)
                 showChip(
-                    // Another app is in front, where Retry can't follow: hand the words over instead.
-                    if (out.result == Delivery.Result.MOVED && front != null && front != pkg) ChipAction.Copy(null, null, words)
-                    else ChipAction.Retry(pkg, dest, out.base, out.left, out.expected, words, heard, pasteOnly || out.ignored)
+                    if (elsewhere) ChipAction.Copy(null, null, words)
+                    else ChipAction.Retry(pkg, dest, out.base, out.left, words, heard)
                 )
                 reject("Not inserted")
                 return false
             }
             Delivery.Result.UNCONFIRMED -> {
-                showChip(ChipAction.Copy(dest, out.expected, words))
+                showChip(ChipAction.Copy(dest, out, words))
                 reject("Check the text")
                 return false
             }
@@ -1321,21 +1365,20 @@ class BubbleService : AccessibilityService() {
         dock.land()
         announce("Inserted")
         val after = out.after ?: return true
-        if (out.piece.isEmpty()) return true // it had already arrived
         watch.begin(dest.node, after, out.start, out.piece, SystemClock.elapsedRealtime())
         if (heard == null || !Landing.cleanupChanged(heard, out.piece) || !after.startsWith(out.piece, out.start)) return true
         val back = (if (out.piece.startsWith(" ")) " " else "") + Continuity.apply(heard, after.substring(0, out.start).takeLast(2))
-        showChip(ChipAction.Undo(dest.node, after, out.start, out.piece, back))
+        showChip(ChipAction.Undo(dest, after, out.start, out.piece, back))
         return true
     }
 
     private fun paste(node: AccessibilityNodeInfo, piece: String): Boolean {
         val cm = getSystemService(ClipboardManager::class.java)
         val old = runCatching { cm.primaryClip }.getOrNull()
-        val ok = runCatching {
+        val ok = performed {
             cm.setPrimaryClip(ClipData.newPlainText("Hearsay", piece))
             node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-        }.getOrDefault(false)
+        }
         // Put the user's clipboard back once the paste has landed.
         main.postDelayed({ runCatching { if (old != null) cm.setPrimaryClip(old) else cm.clearPrimaryClip() } }, 600)
         return ok
@@ -1382,6 +1425,8 @@ class BubbleService : AccessibilityService() {
         /** Measure the composer row again this long after the draft changes. */
         private const val REPOSITION_MS = 80L
         private const val ROTATE_SETTLE_MS = 250L
+        /** An accessibility write that fails only after this long timed out rather than being refused. */
+        private const val PENDING_MS = 4_000L
         /** How long Undo, and Retry or Copy, stay up. */
         private const val UNDO_MS = 5_000L
         private const val RETRY_MS = 15_000L
