@@ -1006,7 +1006,7 @@ class BubbleService : AccessibilityService() {
         // Asked now, not left to the debounced check that hides this key: nothing said over the practice box
         // may take the cloud, recording or logging routes.
         val targetNode = target()
-        if (targetNode != null && isHomeSandbox(targetNode)) { intended = null; hide(); return }
+        if (targetNode != null && isHomeSandbox(targetNode)) { intended = null; scheduleCheck(); return }
         learnNow()
         dismissChip()
         // Models dropped under memory pressure: start loading now, while the user talks.
