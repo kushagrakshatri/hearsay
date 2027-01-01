@@ -132,14 +132,21 @@ chat() { adb shell am start -f 0x10008000 -n $P/$N.demo.DemoActivity --es scene 
 # Hold the key at $2 for clip $3 with shots mid-hold, then a burst of shots from release until it settles
 # (live text arrives while talking; the full stop and any chip last only a few seconds). $4: extra command
 # run right after release (e.g. switch field, to provoke Retry).
-dictate() { # prefix "x y" clip [after-release command]
-  local pre=$1 xy=$2 clip=$3 then=${4:-} i
+# Without $5 the burst stops once the demo field holds a finished sentence for 3 shots; with $5 it takes
+# exactly that many (Home's box and the Retry case can't be read back without uiautomator).
+dictate() { # prefix "x y" clip [after-release command] [shots]
+  local pre=$1 xy=$2 clip=$3 then=${4:-} fixed=${5:-} i=0 t last= stable=0
   queue $clip
   adb shell input swipe $xy $xy $(clipms $clip) & local H=$!
   sleep 1.6; fast $pre-holding-1; sleep 1.2; fast $pre-holding-2
   wait $H; [ -n "$then" ] && eval "$then"
-  for i in 01 02 03 04 05 06 07 08 09 10 11 12; do fast $pre-after-$i; done
-  log "$pre field: $(fieldtext)"
+  while [ $i -lt ${fixed:-45} ]; do
+    i=$((i+1)); fast $pre-after-$(printf %02d $i)
+    [ -n "$fixed" ] && continue
+    t=$(fieldtext); case "$t" in *[.?!]|*[.?!]~) [ "$t" = "$last" ] && stable=$((stable+1)) || stable=0;; *) stable=0;; esac
+    last=$t; [ $stable -ge 3 ] && break
+  done
+  log "$pre: $i shots after release; field: $(fieldtext)"; sleep 1.5
 }
 # Tap for hands-free, fed silence so it keeps listening, then tap again to stop.
 handsfree() { # prefix "x y"
@@ -161,6 +168,7 @@ for mode in light dark; do
     dictate kbd-$mode "$key" chat
     handsfree kbd-$mode "$key"
     # The style chip (top left of the keyboard, ~104 dp above the key's center) cycles the style for this app.
+    chat; sleep 3; shot kbd-$mode-idle-2 1
     if [ $mode = light ]; then
       for st in 1 2 3; do adb shell input tap 110 $((ky - 273)); sleep 0.8; fast kbd-light-style-tap$st; done
     fi
@@ -196,11 +204,18 @@ if [ $(left) -gt 150 ]; then
     adb shell rm -f $DEMO/bubble.txt
     chat; for i in $(seq 1 20); do [ -n "$(adb shell cat $DEMO/bubble.txt 2>/dev/null)" ] && break; sleep 0.5; done
     xy=$(adb shell cat $DEMO/bubble.txt 2>/dev/null); [ -z "$xy" ] && xy=$($UI orange 0.15 0.95)
-    [ -n "$xy" ] && dictate bubble-retry "$xy" mail "adb shell am start -n $P/$N.demo.DemoActivity --es scene mail >/dev/null"
+    [ -n "$xy" ] && dictate bubble-retry "$xy" chat "adb shell am start -n $P/$N.demo.DemoActivity --es scene mail >/dev/null" 30
   else log "MISSING bubble"; fi
   # Home and Settings with the floating mic on (screens only; no uiautomator).
-  app 0; shot ready-light-home-bubble 2
-  app 1; shot ready-light-settings-bubble-1; scroll_all ready-light-settings-bubble
+  # No force-stop here: it would unbind the accessibility service.
+  adb shell am start -n $P/$N.SettingsActivity --ei tab 0 >/dev/null; shot ready-light-home-bubble 3
+  adb shell am start -n $P/$N.SettingsActivity --ei tab 1 >/dev/null; shot ready-light-settings-bubble-1 2
+  scroll_all ready-light-settings-bubble
+  adb shell input keyevent HOME; night dark; bar
+  adb shell am start -n $P/$N.SettingsActivity --ei tab 0 >/dev/null; shot ready-dark-home-bubble 3
+  adb shell am start -n $P/$N.SettingsActivity --ei tab 1 >/dev/null; shot ready-dark-settings-bubble-1 2
+  scroll_all ready-dark-settings-bubble
+  night light
   adb logcat -d -s HearsayBubble:* > $OUT/bubble-log.txt 2>&1
   adb shell input keyevent BACK
   adb shell settings put secure enabled_accessibility_services null
@@ -217,7 +232,7 @@ if [ $(left) -gt 120 ]; then
     app 0; shot home-practice-$mode-idle 2
     key=$($UI orange 0.3 0.95); log "practice key at: $key"
     if [ -n "$key" ]; then
-      dictate home-practice-$mode "$key" chat
+      dictate home-practice-$mode "$key" chat "" 28
       handsfree home-practice-$mode "$key"
     else log "MISSING practice key"; fi
     [ $(left) -lt 90 ] && break
