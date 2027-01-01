@@ -204,7 +204,7 @@ if [ $(left) -gt 150 ]; then
     adb shell rm -f $DEMO/bubble.txt
     chat; for i in $(seq 1 20); do [ -n "$(adb shell cat $DEMO/bubble.txt 2>/dev/null)" ] && break; sleep 0.5; done
     xy=$(adb shell cat $DEMO/bubble.txt 2>/dev/null); [ -z "$xy" ] && xy=$($UI orange 0.15 0.95)
-    [ -n "$xy" ] && dictate bubble-retry "$xy" chat "adb shell am start -n $P/$N.demo.DemoActivity --es scene mail >/dev/null" 30
+    [ -n "$xy" ] && dictate bubble-retry "$xy" chat "adb shell am start -n $P/$N.demo.DemoActivity --es scene mail >/dev/null" 42
   else log "MISSING bubble"; fi
   # Home and Settings with the floating mic on (screens only; no uiautomator).
   # No force-stop here: it would unbind the accessibility service.
@@ -232,7 +232,7 @@ if [ $(left) -gt 120 ]; then
     app 0; shot home-practice-$mode-idle 2
     key=$($UI orange 0.3 0.95); log "practice key at: $key"
     if [ -n "$key" ]; then
-      dictate home-practice-$mode "$key" chat "" 28
+      dictate home-practice-$mode "$key" chat "" 50
       handsfree home-practice-$mode "$key"
     else log "MISSING practice key"; fi
     [ $(left) -lt 90 ] && break
