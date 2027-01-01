@@ -89,7 +89,8 @@ for mode in light dark; do
   for s in "Floating mic" "Dictionary" "Snippets" "Voice model storage"; do
     tag=$(echo "$s" | tr 'A-Z ' 'a-z-')
     app 1
-    if $UI tap "$s"; then shot $mode-sheet-$tag-1; scroll_all $mode-sheet-$tag; else log "MISSING sheet $s"; fi
+    # One shot: these sheets fit on screen, and a swipe that starts above a short sheet dismisses it.
+    if $UI tap "$s"; then shot $mode-sheet-$tag 1.5; else log "MISSING sheet $s"; fi
     adb shell input keyevent BACK; sleep 0.5
   done
   if [ $mode = light ]; then
@@ -128,19 +129,22 @@ queue() { adb push $A/$1.pcm $DEMO/next.tmp >/dev/null 2>&1 || adb push $1 $DEMO
 clipms() { echo $(( $(stat -c%s $A/$1.pcm) / 32 + 600 )); }
 chat() { adb shell am start -f 0x10008000 -n $P/$N.demo.DemoActivity --es scene chat --es name Maya \
   --es m1 "'dinner this week?'" --es m2 "'that new place on Santana Row finally opened'" >/dev/null; sleep 3; }
-# Hold the key at $2 for clip $3 with shots mid-hold, then shots while it finishes and once the text lands.
-dictate() { # prefix "x y" clip wait_s
-  local pre=$1 xy=$2 clip=$3 max=$4 before t0
-  before=$(fieldtext); queue $clip
+# Hold the key at $2 for clip $3 with shots mid-hold, then a burst of shots from release until it settles
+# (live text arrives while talking; the full stop and any chip last only a few seconds). $4: extra command
+# run right after release (e.g. switch field, to provoke Retry).
+dictate() { # prefix "x y" clip [after-release command]
+  local pre=$1 xy=$2 clip=$3 then=${4:-} i
+  queue $clip
   adb shell input swipe $xy $xy $(clipms $clip) & local H=$!
   sleep 1.6; fast $pre-holding-1; sleep 1.2; fast $pre-holding-2
-  wait $H; sleep 0.3; fast $pre-finishing-1; sleep 2; fast $pre-finishing-2
-  t0=$SECONDS
-  while [ $((SECONDS - t0)) -lt $max ] && [ $(left) -gt 60 ]; do
-    [ "$(fieldtext)" != "$before" ] && break; sleep 0.5; done
-  if [ "$(fieldtext)" != "$before" ]; then fast $pre-landed; log "landed after $((SECONDS - t0)) s: $(fieldtext)"
-    sleep 6; fast $pre-after
-  else log "NO TEXT for $pre after $((SECONDS - t0)) s"; fast $pre-nolanding; fi
+  wait $H; [ -n "$then" ] && eval "$then"
+  for i in 01 02 03 04 05 06 07 08 09 10 11 12; do fast $pre-after-$i; done
+  log "$pre field: $(fieldtext)"
+}
+# Tap for hands-free, fed silence so it keeps listening, then tap again to stop.
+handsfree() { # prefix "x y"
+  queue /tmp/silence.pcm; adb shell input tap $2; sleep 1.2; fast $1-handsfree-1; sleep 1; fast $1-handsfree-2
+  adb shell input tap $2; sleep 0.3; fast $1-handsfree-stopped-1; sleep 1; fast $1-handsfree-stopped-2
 }
 
 # ---------------------------------------------------------------- C: keyboard
@@ -148,13 +152,18 @@ for mode in light dark; do
   [ $(left) -lt 240 ] && { log "SKIP keyboard $mode (time)"; continue; }
   night $mode; bar
   adb shell ime set $P/$N.ime.OfflineFlowIME
-  chat; shot kbd-$mode-idle 2
+  chat; sleep 3; shot kbd-$mode-idle 1
   key=$($UI orange 0.5 1.0)
   [ -z "$key" ] && { adb shell input tap 540 2200; sleep 2; key=$($UI orange 0.5 1.0); }
   log "keyboard key at: $key"
   if [ -n "$key" ]; then
-    dictate kbd-$mode "$key" chat $([ $mode = light ] && echo 420 || echo 200)
-    # The style chip (top left of the keyboard) cycles the style for this app.
+    set -- $key; kx=$1; ky=$2
+    dictate kbd-$mode "$key" chat
+    handsfree kbd-$mode "$key"
+    # The style chip (top left of the keyboard, ~104 dp above the key's center) cycles the style for this app.
+    if [ $mode = light ]; then
+      for st in 1 2 3; do adb shell input tap 110 $((ky - 273)); sleep 0.8; fast kbd-light-style-tap$st; done
+    fi
   else log "MISSING keyboard mic key"; fi
   adb shell input keyevent BACK
 done
@@ -180,7 +189,18 @@ if [ $(left) -gt 150 ]; then
   [ -z "$xy" ] && xy=$($UI orange 0.15 0.95)
   log "bubble at: $xy"
   shot bubble-idle 1.5
-  if [ -n "$xy" ]; then dictate bubble "$xy" chat 300; else log "MISSING bubble"; fi
+  if [ -n "$xy" ]; then
+    dictate bubble "$xy" chat
+    handsfree bubble "$xy"
+    # Retry: leave for another box in the same app right after letting go, so the words can't land.
+    adb shell rm -f $DEMO/bubble.txt
+    chat; for i in $(seq 1 20); do [ -n "$(adb shell cat $DEMO/bubble.txt 2>/dev/null)" ] && break; sleep 0.5; done
+    xy=$(adb shell cat $DEMO/bubble.txt 2>/dev/null); [ -z "$xy" ] && xy=$($UI orange 0.15 0.95)
+    [ -n "$xy" ] && dictate bubble-retry "$xy" mail "adb shell am start -n $P/$N.demo.DemoActivity --es scene mail >/dev/null"
+  else log "MISSING bubble"; fi
+  # Home and Settings with the floating mic on (screens only; no uiautomator).
+  app 0; shot ready-light-home-bubble 2
+  app 1; shot ready-light-settings-bubble-1; scroll_all ready-light-settings-bubble
   adb logcat -d -s HearsayBubble:* > $OUT/bubble-log.txt 2>&1
   adb shell input keyevent BACK
   adb shell settings put secure enabled_accessibility_services null
@@ -189,23 +209,21 @@ else log "SKIP bubble (time)"; fi
 # ---------------------------------------------------------------- E: Home practice box
 if [ $(left) -gt 120 ]; then
   night light; bar
-  app 0; shot home-practice-idle 2
-  key=$($UI orange 0.3 0.95); log "practice key at: $key"
-  if [ -n "$key" ]; then
-    # Hands-free: a tap, fed silence, stays listening until tapped again.
-    queue /tmp/silence.pcm; adb shell input tap $key; shot home-practice-handsfree 1.5
-    adb shell input tap $key; shot home-practice-handsfree-stopped 1.5
-    queue chat; adb shell input swipe $key $key $(clipms chat) & H=$!
-    sleep 1.6; fast home-practice-holding-1; sleep 1.2; fast home-practice-holding-2
-    wait $H; sleep 0.3; fast home-practice-finishing
-    # The box isn't readable without uiautomator (now safe again: the bubble is off), so poll the screen.
-    NOUIA=0; t0=$SECONDS; prev=$(screen_sum)
-    while [ $((SECONDS - t0)) -lt 240 ] && [ $(left) -gt 30 ]; do
-      sleep 2; python3 -c 'import sys; sys.path.insert(0, "tools/ui"); import ui; sys.exit(0 if ui.find("Undo cleanup") else 1)' && break; done
-    fast home-practice-landed; log "practice after $((SECONDS - t0)) s"
-  else log "MISSING practice key"; fi
+  # Back to the Hearsay keyboard (ime reset turned it off), so Home reads Ready.
+  adb shell ime enable $P/$N.ime.OfflineFlowIME; adb shell ime set $P/$N.ime.OfflineFlowIME
+  adb shell settings get secure default_input_method | tee -a $OUT/timeline.txt
+  for mode in light dark; do
+    night $mode; bar
+    app 0; shot home-practice-$mode-idle 2
+    key=$($UI orange 0.3 0.95); log "practice key at: $key"
+    if [ -n "$key" ]; then
+      dictate home-practice-$mode "$key" chat
+      handsfree home-practice-$mode "$key"
+    else log "MISSING practice key"; fi
+    [ $(left) -lt 90 ] && break
+  done
 fi
-[ $(left) -gt 40 ] && { night dark; app 0; shot dark-home-ready 2; }
+if [ $(left) -gt 40 ]; then night dark; app 1; shot ready-dark-settings-1 2; scroll_all ready-dark-settings; fi
 
 adb logcat -d -b crash > "$OUT/crash-log.txt" 2>&1 || true
 adb logcat -d > "$OUT/full-log.txt" 2>&1 || true
