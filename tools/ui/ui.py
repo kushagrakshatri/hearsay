@@ -68,6 +68,26 @@ def hold(label, ms):
     if not p: print(f"not found: {label}", file=sys.stderr); return
     subprocess.Popen(["adb", "shell", "input", "swipe", str(p[0]), str(p[1]), str(p[0]), str(p[1]), str(ms)])
 
+def orange(ymin=0.0, ymax=1.0):
+    """Center of the vermilion mic key (#FF4D00) on screen, from a raw screencap: no uiautomator, so it is
+    safe while the floating mic's accessibility service is the subject."""
+    raw = subprocess.run(["adb", "exec-out", "screencap"], capture_output=True).stdout
+    if len(raw) < 16: return None
+    import struct
+    w, h = struct.unpack_from("<II", raw, 0)
+    off = len(raw) - w * h * 4
+    xs, ys = [], []
+    for y in range(int(h * ymin), int(h * ymax), 4):
+        row = off + y * w * 4
+        for x in range(0, w, 4):
+            i = row + x * 4
+            r, g, b = raw[i], raw[i + 1], raw[i + 2]
+            if r > 215 and 40 < g < 120 and b < 50:
+                xs.append(x); ys.append(y)
+    if len(xs) < 20: return None
+    xs.sort(); ys.sort()
+    return xs[len(xs) // 2], ys[len(ys) // 2]
+
 if __name__ == "__main__":
     cmd, *rest = sys.argv[1:]
     if cmd == "tap": sys.exit(0 if tap(rest[0]) else 1)
@@ -79,3 +99,7 @@ if __name__ == "__main__":
         ms = rest[2] if cmd == "holdat" else "60"
         subprocess.Popen(["adb", "shell", "input", "swipe", str(x), str(y), str(x), str(y), ms])
     if cmd == "up": swipe_up()
+    if cmd == "orange":
+        p = orange(float(rest[0]) if rest else 0.0, float(rest[1]) if len(rest) > 1 else 1.0)
+        if p: print(p[0], p[1])
+        else: sys.exit(1)

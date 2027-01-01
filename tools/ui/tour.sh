@@ -1,79 +1,213 @@
 #!/usr/bin/env bash
-# Screenshot tour of every screen and keyboard state, light and dark. Runs on the CI emulator.
+# Screenshot tour of the Field Recorder UI, light and dark. Runs on the CI emulator (screens job).
+#   A. Home and every Settings screen and sheet, scrolled to the end, fresh install (no mic, no model), light
+#      and dark; the hidden Diagnostics & Labs sheet (five taps on the version line) once.
+#   B. The voice model is fetched on the runner while A runs and copied into app storage (the same files and
+#      paths the in-app downloader writes), so dictation is real: speech comes from the debug-only demo mic
+#      (tools/demo/audio/*.pcm), no in-app 1.2 GB download.
+#   C. The Hearsay keyboard: idle, holding, finishing, landed (light, then dark).
+#   D. The floating mic over the system keyboard: idle, holding, landed + Undo chip. No uiautomator from here
+#      on: it registers a UiAutomation, which unbinds the floating mic's accessibility service. The mic key is
+#      found from its color in a raw screencap, or from the spot the debug build writes.
+#   E. Home's practice box: idle, holding, hands-free, landed + Undo cleanup.
+# Env: SKIP_A=1 skips A; LIMIT=<s> is the time budget (long waits are cut short near it).
 set -u
 P=dev.hearsay.debug
 N=dev.offlineflow
 UI="python3 tools/ui/ui.py"
+A=tools/demo/audio
 OUT=shots; mkdir -p $OUT
+DEMO=/sdcard/Android/data/$P/files/demo
+LIMIT=${LIMIT:-1380}
+NOUIA=0
 n=0
-# Emulator system apps (Pixel Launcher) sometimes ANR on CI; dismiss the dialog before any shot.
-unstick() { python3 -c 'import sys; sys.path.insert(0, "tools/ui"); import ui; ui.unstick()'; }
-shot() { sleep ${2:-1.5}; unstick; n=$((n+1)); adb exec-out screencap -p > "$OUT/$(printf %02d $n)-$1.png"; echo "shot $1"; }
-start() { adb shell am force-stop $P; adb shell am start -n $P/$N.SettingsActivity >/dev/null; sleep 3; }
-scroll_shots() { for i in 1 2 3; do $UI up; shot "$1-scroll$i" 0.5; done; }
+log() { echo "[$SECONDS s] $*" | tee -a $OUT/timeline.txt; }
+left() { echo $((LIMIT - SECONDS)); }
+nodialogs() { adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null 2>&1; }
+# Emulator system apps sometimes ANR on CI; dismiss the dialog before a shot (never while the bubble is the subject).
+unstick() { [ $NOUIA = 1 ] && { nodialogs; return; }; python3 -c 'import sys; sys.path.insert(0, "tools/ui"); import ui; ui.unstick()'; }
+snap() { n=$((n+1)); adb exec-out screencap -p > "$OUT/$(printf %03d $n)-$1.png"; log "shot $1"; }
+shot() { sleep ${2:-1.2}; unstick; snap "$1"; }
+fast() { snap "$1"; }   # mid-gesture: no settling, no dialog check
+screen_sum() { adb exec-out screencap | md5sum | cut -c1-12; }
+# Scroll to the end, a shot per screenful, until the screen stops changing.
+scroll_all() { local prev cur i; prev=$(screen_sum)
+  for i in 2 3 4 5 6; do $UI up; sleep 1.2; cur=$(screen_sum); [ "$cur" = "$prev" ] && break; prev=$cur; shot "$1-$i" 0.2; done; }
+bar() {
+  adb shell settings put global sysui_demo_allowed 1
+  adb shell am broadcast -a com.android.systemui.demo -e command enter >/dev/null
+  adb shell am broadcast -a com.android.systemui.demo -e command clock -e hhmm 0941 >/dev/null
+  adb shell am broadcast -a com.android.systemui.demo -e command battery -e level 100 -e plugged false >/dev/null
+  adb shell am broadcast -a com.android.systemui.demo -e command network -e wifi show -e level 4 -e mobile show -e level 4 -e datatype none >/dev/null
+  adb shell am broadcast -a com.android.systemui.demo -e command notifications -e visible false >/dev/null
+}
+app() { adb shell am force-stop $P; adb shell am start -n $P/$N.SettingsActivity --ei tab ${1:-0} >/dev/null; sleep 3; }
+prefs() { # extra xml lines
+  adb shell am force-stop $P; adb shell run-as $P mkdir -p shared_prefs
+  { echo "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>"; echo "<map>"
+    echo '    <boolean name="setup_done" value="true" />'; echo "${1:-}"; echo "</map>"; } |
+    adb shell "run-as $P sh -c 'cat > shared_prefs/hearsay.xml'"
+}
+night() { adb shell cmd uimode night $([ $1 = dark ] && echo yes || echo no) >/dev/null; sleep 2; }
 
 adb install -r "$1" || exit 1
-adb shell settings put global window_animation_scale 0
-adb shell settings put global transition_animation_scale 0
-adb shell settings put global animator_duration_scale 0
+for s in window_animation_scale transition_animation_scale animator_duration_scale; do adb shell settings put global $s 0; done
 adb shell settings put global hide_error_dialogs 1
+adb shell pm grant $P android.permission.POST_NOTIFICATIONS 2>/dev/null
+adb shell df -h /data | tee $OUT/disk.txt
+bar
 
+# ---------------------------------------------------------------- B (download starts now, in the background)
+MODELS=$PWD/models-lfm3; mkdir -p $MODELS
+GG=hearsay-lfm3-audio-2b-cleanup-v4-Q4_0.gguf; MM=mmproj-LFM3-Audio-2B-Q4_K_M.gguf
+( curl -fsSL -o $MODELS/$GG https://github.com/kushagrakshatri/hearsay/releases/download/model-hearsay-lfm3-audio-2b-cleanup-v4/$GG &&
+  curl -fsSL -o $MODELS/$MM https://huggingface.co/LiquidAI/LFM3-Audio-2B-GGUF/resolve/main/$MM &&
+  ls -l $MODELS > $OUT/models-host.txt && touch $MODELS/.done ) > $OUT/fetch.log 2>&1 &
+FETCH=$!
+
+# ---------------------------------------------------------------- A
+adb shell pm clear $P >/dev/null
+adb shell ime disable $P/$N.ime.OfflineFlowIME >/dev/null 2>&1
+prefs
+# Stage the model in app storage (outside files/models, so the fresh-install screens stay fresh) once fetched.
+( wait_fetch() { for i in $(seq 1 300); do [ -f $MODELS/.done ] && return 0; sleep 2; done; return 1; }
+  wait_fetch || { echo "fetch timed out"; exit 1; }
+  adb shell run-as $P mkdir -p files/stage
+  for f in $GG $MM; do
+    adb exec-in "run-as $P sh -c 'cat > files/stage/$f'" < $MODELS/$f
+  done
+  adb shell run-as $P ls -l files/stage; echo staged ) > $OUT/stage.log 2>&1 &
+STAGE=$!
+
+if [ "${SKIP_A:-0}" != 1 ]; then
 for mode in light dark; do
-  adb shell cmd uimode night $([ $mode = dark ] && echo yes || echo no); sleep 2
-  adb shell pm clear $P >/dev/null
-  adb shell ime disable $P/$N.ime.OfflineFlowIME >/dev/null 2>&1
-  # Guided setup, step by step.
-  start; shot $mode-setup-welcome
-  $UI tapnoscroll "Get started"; shot $mode-setup-mic
-  $UI tapnoscroll "Not now"; shot $mode-setup-models
-  $UI tapnoscroll "Later"; shot $mode-setup-bubble
-  $UI tapnoscroll "Use the Hearsay keyboard instead"; shot $mode-setup-enable
-  $UI tapnoscroll "Not now"; shot $mode-setup-switch
-  $UI tapnoscroll "Not now"; shot $mode-setup-try
-  $UI tapnoscroll "Done"; shot $mode-settings-unset
-  scroll_shots $mode-settings
-  start
-  $UI tap "Floating mic"; shot $mode-sheet-bubble; adb shell input keyevent BACK; sleep 1
-  $UI tap "Voice"; shot $mode-sheet-voice; adb shell input keyevent BACK; sleep 1
-  $UI tap "Cleanup"; shot $mode-sheet-cleanup; adb shell input keyevent BACK; sleep 1
-  $UI tap "Writing style"; shot $mode-sheet-style; adb shell input keyevent BACK; sleep 1
-  $UI tap "Dictionary"; shot $mode-sheet-dictionary; adb shell input keyevent BACK; sleep 1
+  night $mode; bar
+  app 0; shot $mode-home
+  scroll_all $mode-home
+  app 1; shot $mode-settings-1
+  scroll_all $mode-settings
+  for s in "Floating mic" "Dictionary" "Snippets" "Voice model storage"; do
+    tag=$(echo "$s" | tr 'A-Z ' 'a-z-')
+    app 1
+    if $UI tap "$s"; then shot $mode-sheet-$tag-1; scroll_all $mode-sheet-$tag; else log "MISSING sheet $s"; fi
+    adb shell input keyevent BACK; sleep 0.5
+  done
+  if [ $mode = light ]; then
+    app 1
+    # The version line is the last thing on the page.
+    for i in 1 2 3 4 5 6; do $UI up; done
+    xy=$(python3 -c 'import sys; sys.path.insert(0, "tools/ui"); import ui; p = ui.find("Tap 5"); print(*p) if p else None')
+    if [ -n "$xy" ] && [ "$xy" != None ]; then
+      for i in 1 2 3 4 5; do adb shell input tap $xy; done
+      shot lab-1 1.5; scroll_all lab
+      if $UI tapnoscroll "Cloud services"; then shot lab-cloud-1; scroll_all lab-cloud; adb shell input keyevent BACK; fi
+    else log "MISSING version line"; fi
+    adb shell input keyevent BACK
+  fi
 done
+fi
+log "A done"
 
-# Make it usable: mic, keyboard, the light voice model, cleanup off. Then the keyboard states.
-adb shell cmd uimode night no; sleep 1
+# ---------------------------------------------------------------- B: make it ready
+wait $STAGE; cat $OUT/stage.log
+adb shell am force-stop $P
+adb shell run-as $P mkdir -p files/models/lfm3-audio-2b
+adb shell run-as $P mv files/stage/$GG files/stage/$MM files/models/lfm3-audio-2b/
+adb shell run-as $P ls -l files/models/lfm3-audio-2b | tee $OUT/models.txt
 adb shell pm grant $P android.permission.RECORD_AUDIO
 adb shell ime enable $P/$N.ime.OfflineFlowIME
-start
-$UI tap "Cleanup"; $UI tapnoscroll "Off"; adb shell input keyevent BACK; sleep 1
-$UI tap "Voice"; $UI tapnoscroll "Light"; $UI tapnoscroll "Download Light"; sleep 3
-for i in $(seq 1 80); do sleep 3; python3 - <<'PY' && break
-import sys; sys.path.insert(0, "tools/ui"); import ui; sys.exit(1 if ui.find("Downloading") else 0)
-PY
+adb shell ime set $P/$N.ime.OfflineFlowIME
+night light; bar
+app 0; shot ready-light-home 2
+app 1; shot ready-light-settings-1; scroll_all ready-light-settings
+adb shell rm -f $DEMO/next.pcm $DEMO/bubble.txt
+head -c 256000 /dev/zero > /tmp/silence.pcm
+
+fieldtext() { adb shell cat $DEMO/field.txt 2>/dev/null | tr '\n' '~'; }
+queue() { adb push $A/$1.pcm $DEMO/next.tmp >/dev/null 2>&1 || adb push $1 $DEMO/next.tmp >/dev/null; adb shell mv $DEMO/next.tmp $DEMO/next.pcm; }
+clipms() { echo $(( $(stat -c%s $A/$1.pcm) / 32 + 600 )); }
+chat() { adb shell am start -f 0x10008000 -n $P/$N.demo.DemoActivity --es scene chat --es name Maya \
+  --es m1 "'dinner this week?'" --es m2 "'that new place on Santana Row finally opened'" >/dev/null; sleep 3; }
+# Hold the key at $2 for clip $3 with shots mid-hold, then shots while it finishes and once the text lands.
+dictate() { # prefix "x y" clip wait_s
+  local pre=$1 xy=$2 clip=$3 max=$4 before t0
+  before=$(fieldtext); queue $clip
+  adb shell input swipe $xy $xy $(clipms $clip) & local H=$!
+  sleep 1.6; fast $pre-holding-1; sleep 1.2; fast $pre-holding-2
+  wait $H; sleep 0.3; fast $pre-finishing-1; sleep 2; fast $pre-finishing-2
+  t0=$SECONDS
+  while [ $((SECONDS - t0)) -lt $max ] && [ $(left) -gt 60 ]; do
+    [ "$(fieldtext)" != "$before" ] && break; sleep 0.5; done
+  if [ "$(fieldtext)" != "$before" ]; then fast $pre-landed; log "landed after $((SECONDS - t0)) s: $(fieldtext)"
+    sleep 6; fast $pre-after
+  else log "NO TEXT for $pre after $((SECONDS - t0)) s"; fast $pre-nolanding; fi
+}
+
+# ---------------------------------------------------------------- C: keyboard
+for mode in light dark; do
+  [ $(left) -lt 240 ] && { log "SKIP keyboard $mode (time)"; continue; }
+  night $mode; bar
+  adb shell ime set $P/$N.ime.OfflineFlowIME
+  chat; shot kbd-$mode-idle 2
+  key=$($UI orange 0.5 1.0)
+  [ -z "$key" ] && { adb shell input tap 540 2200; sleep 2; key=$($UI orange 0.5 1.0); }
+  log "keyboard key at: $key"
+  if [ -n "$key" ]; then
+    dictate kbd-$mode "$key" chat $([ $mode = light ] && echo 420 || echo 200)
+    # The style chip (top left of the keyboard) cycles the style for this app.
+  else log "MISSING keyboard mic key"; fi
+  adb shell input keyevent BACK
 done
-adb shell input keyevent BACK; sleep 1
-start; adb shell ime set $P/$N.ime.OfflineFlowIME; sleep 2; shot settings-ready
-$UI tapnoscroll "Try it"; shot keyboard-idle 2.5
-python3 tools/ui/ui.py holdat 0.5 0.855 4000; shot keyboard-listening 1.5; sleep 4; shot keyboard-after 2
-python3 tools/ui/ui.py tapat 0.12 0.70; shot keyboard-style-tap 1
-adb shell cmd uimode night yes; sleep 2; start; adb shell ime set $P/$N.ime.OfflineFlowIME; sleep 1
-$UI tapnoscroll "Try it"; shot dark-keyboard-idle 2.5
-# Floating mic over the system keyboard.
-adb shell cmd uimode night no; sleep 1
-adb shell ime reset; sleep 1
-adb shell settings put secure enabled_accessibility_services $P/$N.bubble.BubbleService
-adb shell settings put secure accessibility_enabled 1; sleep 2
-{ adb shell settings get secure enabled_accessibility_services; adb shell settings get secure default_input_method;
-  adb shell dumpsys accessibility | grep -iE "hearsay|offlineflow|Bound services|Enabled services" | head -20; } > "$OUT/bubble-debug.txt" 2>&1
-# Force-stop unbinds accessibility services: start the app, then re-enable so it rebinds, then reopen.
-start
-adb shell settings put secure enabled_accessibility_services null; sleep 1
-adb shell settings put secure enabled_accessibility_services $P/$N.bubble.BubbleService; sleep 3
-adb shell input keyevent HOME; sleep 1; adb shell am start -n $P/$N.SettingsActivity >/dev/null; sleep 3
-adb shell dumpsys accessibility | grep -iE "Bound services" >> "$OUT/bubble-debug.txt" 2>&1
-shot bubble-settings
-$UI tapnoscroll "Try it: tap here and hold the mic"; shot bubble-over-keyboard 3
-adb logcat -d -s HearsayBubble:* AccessibilityManagerService:* >> "$OUT/bubble-debug.txt" 2>&1
-python3 tools/ui/ui.py tapat 0.89 0.60; shot bubble-tap 1.5
+
+# ---------------------------------------------------------------- D: floating mic over the system keyboard
+NOUIA=1
+night light; bar
+if [ $(left) -gt 150 ]; then
+  adb shell ime reset; sleep 1
+  app 0
+  adb shell settings put secure enabled_accessibility_services $P/$N.bubble.BubbleService
+  adb shell settings put secure accessibility_enabled 1; sleep 3
+  for i in 1 2 3; do
+    adb shell dumpsys accessibility | grep -i "Bound services" | grep -qi "floating mic" && break
+    adb shell settings put secure enabled_accessibility_services null; sleep 1
+    adb shell settings put secure enabled_accessibility_services $P/$N.bubble.BubbleService; sleep 3
+  done
+  adb shell dumpsys accessibility | grep -iA2 "Bound services" > $OUT/a11y.txt
+  adb shell rm -f $DEMO/bubble.txt
+  chat
+  xy=; for i in $(seq 1 30); do xy=$(adb shell cat $DEMO/bubble.txt 2>/dev/null); [ -n "$xy" ] && break
+    [ $i = 10 ] && adb shell input tap $(adb shell cat $DEMO/fieldpos.txt); sleep 0.5; done
+  [ -z "$xy" ] && xy=$($UI orange 0.15 0.95)
+  log "bubble at: $xy"
+  shot bubble-idle 1.5
+  if [ -n "$xy" ]; then dictate bubble "$xy" chat 300; else log "MISSING bubble"; fi
+  adb logcat -d -s HearsayBubble:* > $OUT/bubble-log.txt 2>&1
+  adb shell input keyevent BACK
+  adb shell settings put secure enabled_accessibility_services null
+else log "SKIP bubble (time)"; fi
+
+# ---------------------------------------------------------------- E: Home practice box
+if [ $(left) -gt 120 ]; then
+  night light; bar
+  app 0; shot home-practice-idle 2
+  key=$($UI orange 0.3 0.95); log "practice key at: $key"
+  if [ -n "$key" ]; then
+    # Hands-free: a tap, fed silence, stays listening until tapped again.
+    queue /tmp/silence.pcm; adb shell input tap $key; shot home-practice-handsfree 1.5
+    adb shell input tap $key; shot home-practice-handsfree-stopped 1.5
+    queue chat; adb shell input swipe $key $key $(clipms chat) & H=$!
+    sleep 1.6; fast home-practice-holding-1; sleep 1.2; fast home-practice-holding-2
+    wait $H; sleep 0.3; fast home-practice-finishing
+    # The box isn't readable without uiautomator (now safe again: the bubble is off), so poll the screen.
+    NOUIA=0; t0=$SECONDS; prev=$(screen_sum)
+    while [ $((SECONDS - t0)) -lt 240 ] && [ $(left) -gt 30 ]; do
+      sleep 2; python3 -c 'import sys; sys.path.insert(0, "tools/ui"); import ui; sys.exit(0 if ui.find("Undo cleanup") else 1)' && break; done
+    fast home-practice-landed; log "practice after $((SECONDS - t0)) s"
+  else log "MISSING practice key"; fi
+fi
+[ $(left) -gt 40 ] && { night dark; app 0; shot dark-home-ready 2; }
+
 adb logcat -d -b crash > "$OUT/crash-log.txt" 2>&1 || true
-echo "done: $n shots"
+adb logcat -d > "$OUT/full-log.txt" 2>&1 || true
+kill $FETCH 2>/dev/null
+log "done: $n shots"
