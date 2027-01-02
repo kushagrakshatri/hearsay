@@ -11,7 +11,7 @@ import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.InsetDrawable
+import androidx.core.content.ContextCompat
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -95,6 +95,11 @@ class BubbleService : AccessibilityService() {
     private lateinit var chipText: TextView
     private lateinit var chipButton: TextView
     private var params: WindowManager.LayoutParams? = null
+    /** The action chip has its own window: left-aligned above the box, apart from the mic at its edge. */
+    private var chipWindow: android.widget.FrameLayout? = null
+    private var chipParams: WindowManager.LayoutParams? = null
+    /** Room around the housing for its shadow (light mode). */
+    private var shadowPad = 0
     private var imeTop = 0
     private var leftDock = false
     /** How far the system puts the window from the y asked for, measured once it is laid out. */
@@ -560,8 +565,7 @@ class BubbleService : AccessibilityService() {
         Prefs.setBubbleWhy(this, line)
     }
 
-    private fun hearsayKeyboardActive() =
-        Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)?.startsWith("$packageName/") == true
+    private fun hearsayKeyboardActive() = dev.offlineflow.ime.Keyboards.hearsaySelected(this)
 
     private fun hasMic() = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
@@ -578,6 +582,7 @@ class BubbleService : AccessibilityService() {
             arrange()
             place()
             runCatching { wm.addView(root, params) }.onFailure { Log.e(TAG, "overlay failed", it); root = null; return }
+            chipWindow?.let { cw -> runCatching { wm.addView(cw, chipParams) }.onFailure { Log.e(TAG, "chip overlay failed", it) } }
         }
         root?.visibility = View.VISIBLE
         place()
@@ -588,18 +593,26 @@ class BubbleService : AccessibilityService() {
 
     private fun build() {
         val t = ContextThemeWrapper(this, R.style.Theme_Hearsay)
-        dock = MicDock(t, compact = true).apply {
+        val ui = dev.offlineflow.Ui(t)
+        shadowPad = dp(10)
+        dock = MicDock(t, Hardware.Size.FLOATING).apply {
             onPress(::onTouch)
             onAccessibilityTap = ::accessibilityTap
-            // Listening is wider than idle: check the spot is still clear.
+            // Squeezed to the bare key or back: check the spot is still clear.
             onWidthChanged = { main.removeCallbacks(repositionRunnable); main.post(repositionRunnable) }
         }
         chipText = TextView(t).apply {
-            textSize = 12.5f; setTextColor(Hardware.BONE); maxLines = 2; ellipsize = TextUtils.TruncateAt.END
+            textSize = 15f; typeface = ui.font(); setTextColor(ui.onSurfaceVariant); maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val chipDot = TextView(t).apply {
+            text = "\u00b7"; textSize = 15f; setTextColor(ui.onSurfaceVariant); setPadding(dp(6), 0, dp(4), 0)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         chipButton = TextView(t).apply {
-            textSize = 12f; typeface = Typeface.create("sans-serif-medium", Typeface.BOLD); gravity = Gravity.CENTER
-            minWidth = dp(56); minimumWidth = dp(56); minHeight = dp(48); minimumHeight = dp(48)
+            textSize = 15f; typeface = ui.font(600); setTextColor(ui.vermilion); gravity = Gravity.CENTER
+            minWidth = dp(48); minimumWidth = dp(48); minHeight = dp(48); minimumHeight = dp(48)
+            setPadding(dp(4), 0, dp(12), 0)
             isClickable = true; isFocusable = true
             setOnClickListener { onChipAction() }
         }
@@ -608,18 +621,32 @@ class BubbleService : AccessibilityService() {
             layoutDirection = View.LAYOUT_DIRECTION_LTR
             visibility = View.GONE
             background = GradientDrawable().apply {
-                cornerRadius = dp(13).toFloat(); setColor(Hardware.CHARCOAL); setStroke(dp(1), Hardware.RIM)
+                cornerRadius = dp(20).toFloat(); setColor(ContextCompat.getColor(t, R.color.tape_paper))
+                setStroke(maxOf(1, dp(1) / 2), ui.hairline)
             }
-            setPadding(dp(12), 0, dp(4), 0)
+            outlineProvider = android.view.ViewOutlineProvider.BACKGROUND
+            elevation = dp(6).toFloat()
+            outlineAmbientShadowColor = Hardware.SHADOW; outlineSpotShadowColor = Hardware.SHADOW
+            setPadding(dp(16), 0, dp(2), 0)
+            minimumHeight = dp(40)
             addView(chipText)
-            addView(chipButton, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(48)).apply { marginStart = dp(6) })
+            addView(chipDot)
+            addView(chipButton, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(40)))
+        }
+        chipWindow = android.widget.FrameLayout(t).apply {
+            setPadding(shadowPad, shadowPad, shadowPad, shadowPad)
+            clipToPadding = false
+            visibility = View.GONE
+            addView(chip, android.widget.FrameLayout.LayoutParams(android.widget.FrameLayout.LayoutParams.WRAP_CONTENT, dp(40)))
         }
         root = LinearLayout(t).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_LTR
+            setPadding(shadowPad, shadowPad, shadowPad, shadowPad)
+            clipToPadding = false
             addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> measureOffset() }
         }
-        params = WindowManager.LayoutParams(
+        fun overlayParams() = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
@@ -630,20 +657,17 @@ class BubbleService : AccessibilityService() {
             if (Build.VERSION.SDK_INT >= 30) fitInsetsTypes = 0
             if (Build.VERSION.SDK_INT >= 28) layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         }
+        params = overlayParams()
+        chipParams = overlayParams().apply { gravity = Gravity.TOP or Gravity.LEFT }
     }
 
-    /** Puts the chip on the inward side of the dock, so the key stays at the docked edge. */
+    /** The key sits at the docked edge; the window is on its inner side. */
     private fun arrange() {
         val r = root ?: return
         dock.mirrored = leftDock
-        if (r.childCount == 2 && (r.getChildAt(0) === dock) == leftDock) return
+        if (r.childCount == 1 && r.getChildAt(0) === dock) return
         r.removeAllViews()
-        fun chipLp() = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(48)).apply {
-            if (leftDock) leftMargin = dp(8) else rightMargin = dp(8)
-        }
-        val dockLp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(Hardware.HOUSING_DP))
-        if (leftDock) { r.addView(dock, dockLp); r.addView(chip, chipLp()) }
-        else { r.addView(chip, chipLp()); r.addView(dock, dockLp) }
+        r.addView(dock, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
     }
 
     /** Debug builds only: where the mic sits on screen, so the launch-video script can press it. */
@@ -683,45 +707,61 @@ class BubbleService : AccessibilityService() {
         if (dragging) return
         val (screenW, _) = screenSize()
         val preferLeft = Prefs.bubbleLeft(this, screenW)
-        val dockW = dp(Hardware.HOUSING_DP + Hardware.STRIP_DP)
-        val chipRest = dp(12 + 6 + 4 + 8) + maxOf(dp(56), chipButton.paint.measureText(chipButton.text.toString()).toInt() + dp(28))
-        chipText.maxWidth = OverlayPlacement.chipLabelMaxWidth(screenW, dockW, chipRest, resources.displayMetrics.density)
-        // Fullest first: everything, then without the chip's label, then the bare square.
-        val sizes = if (chipAction != null) listOf(
-            Slim(label = true, chip = true, strip = true), Slim(label = false, chip = true, strip = false),
-            Slim(label = false, chip = false, strip = false),
-        ) else listOf(Slim(label = false, chip = false, strip = true), Slim(label = false, chip = false, strip = false))
-        var height = dp(Hardware.HOUSING_DP)
-        val widths = sizes.map { slim ->
-            apply(slim)
+        // Fullest first: key and window, then the bare key.
+        val sizes = listOf(false, true)
+        val widths = sizes.map { squeeze ->
+            dock.squeezed = squeeze
             r.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
-            height = maxOf(height, r.measuredHeight)
             r.measuredWidth
         }
+        val height = r.measuredHeight
         val dy = Prefs.bubbleDy(this).takeIf { it != Int.MIN_VALUE }
-        // With something to tap, try both edges for a width that shows it before settling for the bare square.
-        val keep = if (chipAction != null) sizes.count { it.chip } else sizes.size
+        val density = resources.displayMetrics.density
         val spot = OverlayPlacement.find(widths, height, screenW, imeTop, statusBarHeight(), listOfNotNull(editorRow),
-            preferLeft, dy, resources.displayMetrics.density, keep)
-        actionHidden = chipAction != null && (spot == null || spot.size >= keep)
-        apply(sizes[spot?.size ?: 0])
+            preferLeft, dy, density, sizes.size, sidePx = dp(OverlayPlacement.SIDE_DP) - shadowPad)
+        dock.squeezed = sizes[spot?.size ?: 0]
         suppress(spot == null)
         if (spot != null) {
             if (spot.left != leftDock) { leftDock = spot.left; arrange() }
             p.gravity = Gravity.TOP or if (spot.left) Gravity.LEFT else Gravity.RIGHT
-            p.x = dp(OverlayPlacement.EDGE_DP)
+            p.x = dp(OverlayPlacement.SIDE_DP) - shadowPad
             p.y = spot.y - yOffset
         }
         if (r.isAttachedToWindow) runCatching { wm.updateViewLayout(r, p) }
+        placeChip(spot, widths.getOrElse(spot?.size ?: 0) { widths[0] }, height, screenW)
     }
 
-    /** What the overlay shows at one of its widths. */
-    private class Slim(val label: Boolean, val chip: Boolean, val strip: Boolean)
-
-    private fun apply(slim: Slim) {
-        chipText.visibility = if (slim.label) View.VISIBLE else View.GONE
-        chip.visibility = if (slim.chip) View.VISIBLE else View.GONE
-        dock.squeezed = !slim.strip
+    /**
+     * The chip goes on the other side from the mic, [OverlayPlacement.SIDE_DP] from the screen edge, level with
+     * the mic when that is clear of the box being typed in and of the mic itself, else the nearest clear height.
+     */
+    private fun placeChip(dockSpot: OverlayPlacement.Spot?, dockW: Int, dockH: Int, screenW: Int) {
+        val cw = chipWindow ?: return
+        val cp = chipParams ?: return
+        val action = chipAction
+        if (action == null || dockSpot == null || root?.visibility != View.VISIBLE) {
+            actionHidden = action != null
+            cw.visibility = View.GONE
+            return
+        }
+        chip.visibility = View.VISIBLE
+        val side = dp(OverlayPlacement.SIDE_DP)
+        chipText.maxWidth = maxOf(dp(80), screenW - 2 * side - chipButton.paint.measureText(chipButton.text.toString()).toInt() - dp(80))
+        cw.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
+        val w = cw.measuredWidth; val h = cw.measuredHeight
+        val dockX = if (dockSpot.left) side - shadowPad else screenW - side + shadowPad - dockW
+        val dockBox = TargetFinder.NodeBounds(dockX + shadowPad, dockSpot.y + shadowPad, dockX + dockW - shadowPad, dockSpot.y + dockH - shadowPad)
+        val level = dockSpot.y + (dockH - h) / 2
+        val chipLeft = !dockSpot.left
+        val spot = OverlayPlacement.find(listOf(w), h, screenW, imeTop, statusBarHeight(), listOfNotNull(editorRow, dockBox),
+            chipLeft, level - imeTop, resources.displayMetrics.density, 1, sidePx = side - shadowPad, bothEdges = false)
+        actionHidden = spot == null
+        if (spot == null) { cw.visibility = View.GONE; return }
+        cp.gravity = Gravity.TOP or if (spot.left) Gravity.LEFT else Gravity.RIGHT
+        cp.x = side - shadowPad
+        cp.y = spot.y - yOffset
+        cw.visibility = if (suppressed) View.GONE else View.VISIBLE
+        if (cw.isAttachedToWindow) runCatching { wm.updateViewLayout(cw, cp) }
     }
 
     /**
@@ -757,6 +797,7 @@ class BubbleService : AccessibilityService() {
         val r = root ?: return
         if (r.visibility != View.VISIBLE) return
         r.visibility = View.GONE
+        chipWindow?.visibility = View.GONE
         // Models stay loaded while hidden: their weights are memory-mapped file pages the system
         // can drop without us, and reloading them made the first dictation after a break slow.
         // Real memory pressure frees them in onTrimMemory.
@@ -809,14 +850,6 @@ class BubbleService : AccessibilityService() {
         chipText.text = label
         chipButton.text = button
         chipButton.contentDescription = described
-        val primary = action is ChipAction.Retry
-        chipButton.setTextColor(if (primary) Hardware.GLYPH else Hardware.BONE)
-        // The visible pill is 32dp; the touch target around it stays 48dp.
-        chipButton.background = InsetDrawable(GradientDrawable().apply {
-            cornerRadius = dp(8).toFloat()
-            if (primary) setColor(Hardware.VERMILION) else { setColor(0x1AFFFFFF); setStroke(dp(1), 0x38FFFFFF) }
-        }, 0, dp(8), 0, dp(8))
-        chipButton.setPadding(dp(12), 0, dp(12), 0)
         root?.visibility = View.VISIBLE
         place()
         announce("$label. $button button")
@@ -832,6 +865,7 @@ class BubbleService : AccessibilityService() {
         chipAction = null
         if (root == null) return
         chip.visibility = View.GONE
+        chipWindow?.visibility = View.GONE
         place()
         // A retry kept the overlay up without a text box: check again.
         if (was !is ChipAction.Undo && editorNode == null) scheduleCheck()
@@ -940,8 +974,8 @@ class BubbleService : AccessibilityService() {
                 snap?.cancel(); snap = null
                 // Where the resting square sits now, for a drag (read before anything changes width).
                 val loc = IntArray(2); dock.getLocationOnScreen(loc)
-                startX = if (leftDock) loc[0] else loc[0] + dock.width - dp(Hardware.HOUSING_DP)
-                startY = loc[1]
+                startX = loc[0] - shadowPad
+                startY = loc[1] - shadowPad
                 dragging = false
                 startListening()
             }
@@ -954,7 +988,7 @@ class BubbleService : AccessibilityService() {
                 }
                 if (dragging) {
                     // One window move per frame, however many touch events arrive.
-                    pendingX = (startX + (e.rawX - downX)).toInt().coerceIn(0, maxOf(0, screenSize().first - dp(Hardware.HOUSING_DP)))
+                    pendingX = (startX + (e.rawX - downX)).toInt().coerceIn(-shadowPad, maxOf(0, screenSize().first - (root?.width ?: 0) + shadowPad))
                     pendingY = (startY - yOffset + (e.rawY - downY)).toInt().coerceAtLeast(statusBarHeight())
                     if (!framePosted) {
                         framePosted = true
@@ -1043,8 +1077,8 @@ class BubbleService : AccessibilityService() {
     private fun snapToEdge() {
         val p = params ?: run { dragging = false; scheduleCheck(); return }
         val screenW = screenSize().first
-        val w = dp(Hardware.HOUSING_DP)
-        val margin = dp(OverlayPlacement.EDGE_DP)
+        val w = root?.width ?: dp(Hardware.Size.FLOATING.width)
+        val margin = dp(OverlayPlacement.SIDE_DP) - shadowPad
         val left = p.x + w / 2 < screenW / 2
         val target = if (left) margin else (screenW - w - margin).coerceAtLeast(margin)
         snap = android.animation.ValueAnimator.ofInt(p.x, target).apply {
@@ -1417,6 +1451,7 @@ class BubbleService : AccessibilityService() {
         recorder?.stop(); recorder = null
         live?.cancel(); live = null
         root?.let { runCatching { wm.removeViewImmediate(it) } }; root = null
+        chipWindow?.let { runCatching { wm.removeViewImmediate(it) } }; chipWindow = null
         scope.cancel()
         super.onDestroy()
     }

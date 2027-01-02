@@ -94,7 +94,7 @@ class SetupActivity : AppCompatActivity() {
     private fun modelsOk() = models.isReady(models.selected)
     private fun enabledOk() = getSystemService(InputMethodManager::class.java).enabledInputMethodList.any { it.packageName == packageName }
     private fun bubbleOk() = dev.offlineflow.bubble.BubbleService.enabled(this)
-    private fun currentOk() = Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)?.startsWith("$packageName/") == true
+    private fun currentOk() = dev.offlineflow.ime.Keyboards.hearsaySelected(this)
 
     private fun done(s: Step) = when (s) {
         Step.WELCOME -> false

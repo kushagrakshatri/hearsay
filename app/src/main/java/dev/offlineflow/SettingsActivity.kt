@@ -59,7 +59,8 @@ class SettingsActivity : AppCompatActivity() {
 
     private lateinit var homePage: ScrollView
     private lateinit var settingsPage: ScrollView
-    private lateinit var homePill: FrameLayout
+    private lateinit var homeStatus: TextView
+    private lateinit var homeStatusIcon: android.widget.ImageView
     private lateinit var banner: LinearLayout
     private lateinit var homeFoot: TextView
     private lateinit var settingsBox: LinearLayout
@@ -106,11 +107,10 @@ class SettingsActivity : AppCompatActivity() {
         val settings = tabView(R.drawable.ic_settings, "Settings") { select(TAB_SETTINGS) }
         tabs = listOf(home, settings)
         val nav = ui.column().apply {
-            setBackgroundColor(ui.surface)
-            addView(View(context).apply { setBackgroundColor(ui.hairline) },
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, maxOf(1, ui.dp(1))))
+            setBackgroundColor(ui.canvas)
+            addView(ui.hairlineView())
             addView(ui.row().apply {
-                tabs.forEach { addView(it, LinearLayout.LayoutParams(0, ui.dp(60), 1f)) }
+                tabs.forEach { addView(it, LinearLayout.LayoutParams(0, ui.dp(68), 1f)) }
             })
         }
         val root = ui.column().apply {
@@ -168,7 +168,7 @@ class SettingsActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------------ pages and tabs
 
-    private fun pageColumn() = ui.column().apply { setPadding(ui.dp(16), ui.dp(16), ui.dp(16), ui.dp(24)) }
+    private fun pageColumn() = ui.column().apply { setPadding(ui.dp(24), ui.dp(20), ui.dp(24), ui.dp(24)) }
 
     private fun page(content: View) = ScrollView(this).apply { isFillViewport = true; addView(content) }
 
@@ -178,9 +178,9 @@ class SettingsActivity : AppCompatActivity() {
         val tv = android.util.TypedValue()
         theme.resolveAttribute(android.R.attr.selectableItemBackground, tv, true)
         setBackgroundResource(tv.resourceId)
-        addView(ui.icon(icon, ui.onSurfaceVariant, 22))
+        addView(ui.icon(icon, ui.onSurfaceVariant, 24))
         // Sized to its words, so the column's centering puts it under the icon.
-        addView(TextView(context).apply { text = label; textSize = 12f; setPadding(0, ui.dp(2), 0, 0) },
+        addView(TextView(context).apply { text = label; textSize = 13f; setPadding(0, ui.dp(4), 0, 0) },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         setOnClickListener { pick() }
     }
@@ -195,10 +195,16 @@ class SettingsActivity : AppCompatActivity() {
             v.isSelected = on
             val column = v as LinearLayout
             val color = if (on) ui.onSurface else ui.onSurfaceVariant
-            (column.getChildAt(0) as android.widget.ImageView).imageTintList = ColorStateList.valueOf(color)
+            (column.getChildAt(0) as android.widget.ImageView).apply {
+                imageTintList = ColorStateList.valueOf(color)
+                setImageResource(when (i) {
+                    TAB_HOME -> if (on) R.drawable.ic_home_fill else R.drawable.ic_home
+                    else -> if (on) R.drawable.ic_settings_fill else R.drawable.ic_settings
+                })
+            }
             (column.getChildAt(1) as TextView).apply {
                 setTextColor(color)
-                typeface = Typeface.create(if (on) "sans-serif-medium" else "sans-serif", Typeface.NORMAL)
+                typeface = ui.font(if (on) 600 else 400)
             }
         }
     }
@@ -208,7 +214,7 @@ class SettingsActivity : AppCompatActivity() {
     private fun micOk() = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
     private fun speechReady() = models.isReady(models.selected) || CloudClient.speechOn(this)
     private fun enabledOk() = getSystemService(InputMethodManager::class.java).enabledInputMethodList.any { it.packageName == packageName }
-    private fun currentOk() = Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)?.startsWith("$packageName/") == true
+    private fun currentOk() = dev.offlineflow.ime.Keyboards.hearsaySelected(this)
     private fun bubbleOk() = dev.offlineflow.bubble.BubbleService.enabled(this)
     /** Ready once something can dictate right now; set up but with nothing active is Paused. */
     private fun readiness() = Readiness.of(micOk(), speechReady(), enabledOk(), currentOk(), bubbleOk(), Prefs.bubbleOn(this))
@@ -222,93 +228,102 @@ class SettingsActivity : AppCompatActivity() {
         updateDownloads()
     }
 
-    /** A status pill: a dot and a few words. */
-    private fun pill(text: String, dot: Int) = ui.row().apply {
-        background = ui.box(ui.surface, 9, ui.hairline)
-        setPadding(ui.dp(10), ui.dp(6), ui.dp(10), ui.dp(6))
-        addView(View(context).apply { background = ui.box(dot, 4) },
-            LinearLayout.LayoutParams(ui.dp(8), ui.dp(8)).apply { marginEnd = ui.dp(6) })
-        addView(TextView(context).apply { this.text = text; textSize = 12f; setTextColor(ui.onSurface) })
-    }
-
     // ------------------------------------------------------------------ Home
 
     private fun home(): View {
-        homePill = FrameLayout(this)
         banner = ui.column()
-        homeFoot = ui.hint("").apply { textSize = 12f; gravity = Gravity.CENTER; setPadding(ui.dp(8), ui.dp(16), ui.dp(8), 0) }
+        // Testing builds only (a public build compiles telemetry out): what this build does with your words.
+        homeFoot = ui.hint("", 13f).apply {
+            gravity = Gravity.CENTER; setPadding(ui.dp(8), ui.dp(12), ui.dp(8), 0)
+            visibility = if (BuildConfig.TELEMETRY) View.VISIBLE else View.GONE
+        }
 
         val box = EditText(this).apply {
             id = R.id.home_sandbox
-            hint = "Your words land here. Nothing here is saved or sent."
+            hint = "Your words land here."
             // Not kept across restarts, not offered to autofill or content capture, and keyboards are asked not to learn it.
             isSaveEnabled = false
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
             if (android.os.Build.VERSION.SDK_INT >= 30) importantForContentCapture = View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS
             imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
             privateImeOptions = SandboxDictation.IME_OPTION
-            textSize = 16f; setTextColor(ui.onSurface); setHintTextColor(ui.onSurfaceVariant)
+            textSize = 26f; typeface = ui.font(); letterSpacing = -0.012f; setLineSpacing(0f, 1.18f)
+            setTextColor(ui.onSurface); setHintTextColor(ui.onSurfaceVariant)
             gravity = Gravity.TOP or Gravity.START
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-            minLines = 5; maxLines = 12
-            background = ui.box(ui.canvas, 9, ui.hairline)
-            setPadding(ui.dp(12), ui.dp(12), ui.dp(12), ui.dp(12))
+            minLines = 3
+            isVerticalScrollBarEnabled = true
+            background = null
+            setPadding(0, ui.dp(4), 0, ui.dp(12))
         }
-        val status = ui.hint("").apply {
-            textSize = 13f; gravity = Gravity.CENTER; visibility = View.GONE
-            setPadding(0, ui.dp(8), 0, 0)
+        // Under the mic: what to do now, or what just happened (one line, ink 60).
+        val idleHint = "Hold to speak \u00b7 tap for hands-free"
+        val micLine = ui.hint(idleHint, 16f).apply {
+            gravity = Gravity.CENTER; maxLines = 2
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
-        val undo = ui.outlined("Undo cleanup") {}.apply { minHeight = ui.dp(48); visibility = View.GONE }
-        val dock = MicDock(this)
+        val undo = TextView(this).apply {
+            text = "Undo cleanup"; textSize = 15f; typeface = ui.font(600); setTextColor(ui.vermilion)
+            gravity = Gravity.CENTER; minHeight = ui.dp(48); setPadding(ui.dp(16), 0, ui.dp(16), 0)
+            isClickable = true; isFocusable = true; visibility = View.GONE
+        }
+        val dock = MicDock(this, Hardware.Size.HOME)
         sandbox = SandboxDictation(this, lifecycleScope, models, box, dock,
-            status = { status.text = it; status.visibility = if (it.isEmpty()) View.GONE else View.VISIBLE },
+            status = { micLine.text = it.ifEmpty { idleHint } },
             offerUndo = { action ->
                 undo.visibility = if (action == null) View.GONE else View.VISIBLE
                 undo.setOnClickListener { action?.invoke() }
             })
 
-        val card = ui.flatCard().apply {
-            addView(ui.column(ui.dp(14), ui.dp(14)).apply {
-                addView(ui.overline("Try it here").apply { setPadding(0, 0, 0, ui.dp(8)) })
-                addView(box, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-                addView(status)
-                addView(undo, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                    .apply { gravity = Gravity.CENTER_HORIZONTAL; topMargin = ui.dp(8) })
-                addView(dock, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ui.dp(Hardware.HOUSING_DP))
-                    .apply { gravity = Gravity.CENTER_HORIZONTAL; topMargin = ui.dp(12) })
-                addView(ui.hint("Tap for hands-free \u00b7 Hold to speak").apply {
-                    textSize = 12f; gravity = Gravity.CENTER; setPadding(0, ui.dp(8), 0, 0)
-                })
-            })
+        homeStatusIcon = ui.icon(R.drawable.ic_lock, ui.onSurfaceVariant, 18).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
+        homeStatus = ui.hint("", 16f).apply { maxLines = 2 }
 
         return pageColumn().apply {
+            setPadding(ui.dp(24), ui.dp(20), ui.dp(24), ui.dp(16))
+            clipChildren = false; clipToPadding = false
             // Keeps the keyboard down until the box is tapped.
             isFocusableInTouchMode = true
             addView(ui.row().apply {
                 minimumHeight = ui.dp(40)
-                addView(ui.mark(12))
-                addView(ui.title("Hearsay", 22f).apply { setPadding(ui.dp(8), 0, 0, 0) })
-                addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
-                addView(homePill)
+                addView(ui.mark(24))
+                addView(ui.title("Hearsay", 23f).apply { setPadding(ui.dp(10), 0, 0, 0) })
             })
-            addView(ui.space(16))
+            addView(ui.row().apply {
+                setPadding(0, ui.dp(14), 0, 0)
+                addView(homeStatusIcon, LinearLayout.LayoutParams(ui.dp(18), ui.dp(18)).apply { marginEnd = ui.dp(8) })
+                addView(homeStatus, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            })
             addView(banner)
-            addView(card)
+            addView(TextView(context).apply {
+                text = "Try it here"; textSize = 15f; typeface = ui.font(600); setTextColor(ui.onSurface)
+                setPadding(0, ui.dp(40), 0, ui.dp(10))
+            })
+            // The box takes the room there is, so the mic sits low, near the thumb, with its hint.
+            addView(box, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { })
+            addView(ui.hairlineView())
+            addView(ui.hint("Nothing here is saved or sent.", 14f).apply { setPadding(0, ui.dp(12), 0, 0) })
+            addView(undo, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                .apply { gravity = Gravity.CENTER_HORIZONTAL; topMargin = ui.dp(8) })
+            addView(dock, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                .apply { gravity = Gravity.CENTER_HORIZONTAL; topMargin = ui.dp(28) })
+            addView(micLine, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                .apply { topMargin = ui.dp(20) })
             addView(homeFoot)
+            box.minHeight = ui.dp(96)
         }
     }
 
     private fun refreshHome() {
-        val ready = ContextCompat.getColor(this, R.color.fr_ready)
-        val amber = ContextCompat.getColor(this, R.color.fr_paused)
-        homePill.removeAllViews()
-        homePill.addView(when (readiness()) {
-            Readiness.SETUP -> pill("Setup needed", amber)
-            Readiness.PAUSED -> pill("Paused", amber)
-            Readiness.READY -> pill("Ready \u00b7 " + if (cloudInUse()) "Cloud" else "On-device", ready)
-        })
+        val (icon, line) = when (readiness()) {
+            Readiness.SETUP -> R.drawable.ic_lock to "Almost ready. One step left."
+            Readiness.PAUSED -> R.drawable.ic_keyboard to "Paused. Pick the Hearsay keyboard or turn on the floating mic."
+            Readiness.READY -> if (cloudInUse()) R.drawable.ic_sparkle to "Ready. Cloud is on."
+                else R.drawable.ic_lock to "Ready. Everything stays on this phone."
+        }
+        homeStatusIcon.setImageResource(icon)
+        homeStatus.text = line
         refreshBanner()
         homeFoot.text = privacyLine()
     }
@@ -330,10 +345,10 @@ class SettingsActivity : AppCompatActivity() {
     private fun refreshBanner() {
         banner.removeAllViews()
         if (allSet()) return
-        val content = ui.column()
+        val content = ui.column().apply { setPadding(0, ui.dp(24), 0, 0) }
         fun step(title: String, line: String) {
-            content.addView(ui.title(title, 16f))
-            content.addView(ui.hint(line).apply { textSize = 13f; setPadding(0, ui.dp(4), 0, 0) })
+            content.addView(ui.title(title, 17f))
+            content.addView(ui.hint(line).apply { setPadding(0, ui.dp(4), 0, 0) })
         }
         fun button(label: String, action: () -> Unit) =
             content.addView(ui.filled(label, action).withTopMargin(12))
@@ -355,7 +370,7 @@ class SettingsActivity : AppCompatActivity() {
                 })
             }
         }
-        banner.addView(ui.card(content))
+        banner.addView(content)
     }
 
     private fun openAppInfo() =
@@ -368,33 +383,37 @@ class SettingsActivity : AppCompatActivity() {
         box.removeAllViews()
         val cloud = cloudInUse()
 
-        box.addView(ui.row().apply {
-            minimumHeight = ui.dp(40)
-            addView(ui.title("Settings", 22f), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(pill(if (cloud) "Cloud on" else "On-device",
-                ContextCompat.getColor(context, if (cloud) R.color.fr_paused else R.color.fr_ready)))
-        })
+        box.addView(ui.title("Settings", 30f).apply { letterSpacing = -0.02f; setPadding(0, ui.dp(10), 0, ui.dp(4)) })
 
+        val pause = Prefs.pauseMs(this)
+        val style = Style.fallback(this)
         box.addView(ui.overline("Dictation"))
         box.addView(ui.group(
             floatingMicRow(),
-            ui.switchRow("Spell names on screen", "Reads visible names when you stop talking, never saved",
+            ui.switchRow("Spell names on screen", "Reads visible names when you stop talking. Never saved.",
                 ui.switch(Prefs.screenContext(this)) { Prefs.setScreenContext(this, it) }),
-            ui.switchRow("Haptic feedback", "A tick when the mic starts and stops",
+            ui.switchRow("Haptic feedback", "One tick when the mic starts and lands",
                 ui.switch(Prefs.haptics(this)) { Prefs.setHaptics(this, it) }),
-            ui.segmentedRow("Hands-free pause",
-                ui.segmented(Prefs.PAUSES, Prefs.pauseMs(this)) { Prefs.setPauseMs(this, it) }),
-            ui.segmentedRow("Default writing style",
-                ui.segmented(Style.entries.map { it to it.label }, Style.fallback(this)) { Style.setFallback(this, it) }),
+            ui.choiceRow("Hands-free pause",
+                ui.words(Prefs.PAUSES.map { it.first to it.second.substringBefore(" \u00b7") }, pause) { Prefs.setPauseMs(this, it); refreshSettings() },
+                "Stops after ${Prefs.PAUSES.firstOrNull { it.first == pause }?.second?.substringAfter("\u00b7 ") ?: "1.5 s"} of quiet"),
+            ui.choiceRow("Default writing style",
+                ui.words(Style.entries.map { it to it.label }, style) { Style.setFallback(this, it); refreshSettings() },
+                when (style) {
+                    Style.CASUAL -> "Relaxed, like you talk"
+                    Style.POLISHED -> "Clean and complete, in your words"
+                    Style.VERBATIM -> "Exactly what you say"
+                }),
         ))
         val overrides = Prefs.styleOverrides(this)
-        if (overrides > 0) box.addView(ui.text("Reset the style in $overrides app${if (overrides == 1) "" else "s"} you changed") {
+        if (overrides > 0) box.addView(ui.group(ui.listRow(0, "Styles you changed",
+            TextView(this).apply { text = "$overrides app${if (overrides == 1) "" else "s"} \u00b7 tap to reset to the default" }) {
             Prefs.resetStyleOverrides(this); refresh(); toast("Styles reset")
-        })
+        }).apply { addView(ui.hairlineView(), 0) })
 
         val d = Dictionary.load(this)
         val snippets = Snippets.load(this).entries.size
-        box.addView(ui.overline("Your words"))
+        box.addView(ui.overline("Your words").apply { setPadding(0, ui.dp(26), 0, ui.dp(2)) })
         box.addView(ui.group(
             ui.listRow(R.drawable.ic_book, "Dictionary", TextView(this).apply {
                 text = if (d.terms.isEmpty() && d.fixes.isEmpty()) "Teach Hearsay names and jargon"
@@ -408,8 +427,8 @@ class SettingsActivity : AppCompatActivity() {
 
         val bytes = ModelManager.Model.entries.sumOf { models.bytesOnDisk(it) }
         val modelReady = models.isReady(models.selected)
-        box.addView(ui.overline("Voice model"))
-        box.addView(ui.group(ui.listRow(R.drawable.ic_storage, "Voice model storage", TextView(this).apply {
+        box.addView(ui.overline("Voice").apply { setPadding(0, ui.dp(26), 0, ui.dp(2)) })
+        box.addView(ui.group(ui.listRow(R.drawable.ic_storage, "Voice model", TextView(this).apply {
             val used = if (bytes == 0L) "" else "%.1f GB".format(bytes / 1e9)
             text = when {
                 modelReady -> "$used \u00b7 Ready offline"
@@ -419,18 +438,23 @@ class SettingsActivity : AppCompatActivity() {
         }) { storageSheet() }))
 
         if (cloud) {
-            box.addView(ui.overline("Cloud"))
+            box.addView(ui.overline("Cloud").apply { setPadding(0, ui.dp(26), 0, ui.dp(2)) })
             box.addView(ui.group(ui.listRow(R.drawable.ic_key, "Cloud is on", TextView(this).apply {
                 text = if (CloudClient.speechOn(context)) "Audio is sent to your service" else "Text is sent for cleanup"
             }) { cloudSheet() }))
         }
 
-        box.addView(ui.hint("Version ${packageManager.getPackageInfo(packageName, 0).versionName} \u00b7 Tap 5\u00d7 for Diagnostics").apply {
-            textSize = 12f; gravity = Gravity.CENTER; minHeight = ui.dp(56)
+        // Five taps here open Diagnostics & Labs; the line itself just says which build this is.
+        val info = packageManager.getPackageInfo(packageName, 0)
+        val version = info.versionName?.substringBefore("-") ?: ""
+        @Suppress("DEPRECATION")
+        val build = if (android.os.Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong()
+        box.addView(ui.hint("Hearsay $version ($build)", 13f).apply {
+            gravity = Gravity.CENTER; minHeight = ui.dp(56)
             isClickable = true
             setOnClickListener { versionTap() }
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            .apply { topMargin = ui.dp(8) })
+            .apply { topMargin = ui.dp(24) })
     }
 
     private fun floatingMicRow(): View =
@@ -973,7 +997,9 @@ class SettingsActivity : AppCompatActivity() {
     // ------------------------------------------------------------------ builders
 
     private fun switch(label: String, on: Boolean, change: (Boolean) -> Unit) = MaterialSwitch(this).apply {
-        text = label; isChecked = on; textSize = 15f; minHeight = ui.dp(52)
+        text = label; isChecked = on; textSize = 16f; minHeight = ui.dp(52)
+        typeface = ui.font(); setTextColor(ui.onSurface)
+        ui.tapeSwitch(this)
         setOnCheckedChangeListener { _, checked -> change(checked) }
     }
 

@@ -6,14 +6,28 @@
     <color name="icon_bg_start">#6366F1</color>
     <color name="icon_bg_end">#3730A3</color>
 
-    <!-- Field Recorder palette; values-night/colors.xml has the dark one. No wallpaper colors. -->
-    <color name="fr_canvas">#F4F2ED</color>
-    <color name="fr_surface">#FAF9F6</color>
-    <color name="fr_surface_muted">#EBE8E0</color>
-    <color name="fr_ink">#141413</color>
-    <color name="fr_ink_muted">#66635B</color>
-    <color name="fr_hairline">#DCD8CE</color>
-    <color name="fr_hairline_strong">#C8C3B7</color>
+    <!-- Tape: paper, two inks (ink and ink at 60%), 13% hairlines, one vermilion. values-night has the dark one. -->
+    <color name="tape_paper">#F3F1EC</color>
+    <color name="tape_ink">#1B1A17</color>
+    <color name="tape_ink60">#991B1A17</color>
+    <color name="tape_hairline">#211B1A17</color>
+    <color name="tape_vermilion">#F04A14</color>
+    <color name="tape_verm_top">#F65A26</color>
+    <color name="tape_verm_bottom">#E2400C</color>
+    <color name="tape_housing_top">#35322F</color>
+    <color name="tape_housing_bottom">#24221F</color>
+    <color name="tape_housing_edge">#00FFFFFF</color>
+    <color name="tape_on_housing">#F3F1EC</color>
+    <color name="tape_raised">#FBFAF7</color>
+
+    <!-- The roles the rest of the app reads (kept names). -->
+    <color name="fr_canvas">@color/tape_paper</color>
+    <color name="fr_surface">@color/tape_paper</color>
+    <color name="fr_surface_muted">#E9E6DF</color>
+    <color name="fr_ink">@color/tape_ink</color>
+    <color name="fr_ink_muted">@color/tape_ink60</color>
+    <color name="fr_hairline">@color/tape_hairline</color>
+    <color name="fr_hairline_strong">#421B1A17</color>
     <color name="fr_ready">#15803D</color>
     <color name="fr_paused">#A16207</color>
     <color name="fr_error">#B3261E</color>

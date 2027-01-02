@@ -3,120 +3,124 @@ package dev.offlineflow.ime
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.Shader
+import android.os.SystemClock
 import android.view.View
-import android.view.animation.DecelerateInterpolator
+import androidx.core.graphics.ColorUtils
 import dev.offlineflow.Hardware
+import kotlin.math.PI
 import kotlin.math.min
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * The short 5-bar level strip beside the key. Every bar is a real mic reading (the last five, newest on
- * the right): no pulsing at rest and nothing made up. When text lands the bars snap into one vermilion
- * full stop for a moment. With the phone's animations off, bars and dot change without moving in between.
+ * The housing's window. Idle: one flat ink line. Listening: a live ink waveform drawn from the real mic level
+ * (the newest reading next to the key), fading from 35% to full ink toward the key. Writing it down: a caret.
+ * No pulsing at rest and nothing made up: with no readings the line is flat. With the phone's animations off
+ * the caret holds still.
  */
 class LevelView(context: Context) : View(context) {
+    enum class Mode { LINE, WAVE, CARET }
+
+    var mode = Mode.LINE
+        set(v) { if (field != v) { field = v; if (v != Mode.WAVE) clear() else invalidate() } }
+
+    /** The key is on the left (floating mic docked left): the newest reading goes on the left too. */
+    var keyOnLeft = false
+        set(v) { field = v; shaderW = -1; invalidate() }
+
     private val d = resources.displayMetrics.density
-    private val target = FloatArray(BARS)
-    private val shown = FloatArray(BARS)
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    /** 0 = bars, 1 = the full stop. */
-    private var stop = 0f
-    private var stopAnim: ValueAnimator? = null
-    private var onStopEnd: (() -> Unit)? = null
-    private val endStop = Runnable { val done = onStopEnd; clear(); done?.invoke() }
+    private val ink = Hardware.onHousing(context)
+    private val well = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x2E000000 }
+    private val wellEdge = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x26000000; style = Paint.Style.STROKE; strokeWidth = d }
+    private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 1.6f * d; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
+    }
+    private val caret = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = ink }
+    private val levels = FloatArray(SAMPLES)
+    private var count = 0
+    private val path = Path()
+    private var shaderW = -1
+    private var wave: Shader? = null
+    var radiusPx = 12 * d
 
     init { importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO }
 
-    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        setMeasuredDimension(
-            resolveSize((Hardware.STRIP_DP * d).toInt(), widthMeasureSpec),
-            resolveSize((Hardware.KEY_DP * d).toInt(), heightMeasureSpec),
-        )
-    }
-
     /** Adds one RMS reading (0..1). Main thread. */
     fun push(rms: Float) {
-        if (stop > 0f) endFullStop()
-        System.arraycopy(target, 1, target, 0, BARS - 1)
-        target[BARS - 1] = loudness(rms)
-        if (!ValueAnimator.areAnimatorsEnabled()) target.copyInto(shown)
-        invalidate()
+        System.arraycopy(levels, 1, levels, 0, SAMPLES - 1)
+        levels[SAMPLES - 1] = loudness(rms)
+        count = min(SAMPLES, count + 1)
+        if (mode == Mode.WAVE) invalidate()
     }
 
-    /** Text landed: a single full stop for [holdMs], then quiet bars again. */
-    fun fullStop(holdMs: Long, done: () -> Unit = {}) {
-        clear()
-        onStopEnd = done
-        if (ValueAnimator.areAnimatorsEnabled()) {
-            stopAnim = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 220
-                interpolator = DecelerateInterpolator()
-                addUpdateListener { stop = it.animatedValue as Float; invalidate() }
-                start()
-            }
-        } else stop = 1f
-        postDelayed(endStop, holdMs)
-        invalidate()
-    }
-
-    private fun endFullStop() {
-        removeCallbacks(endStop)
-        stopAnim?.cancel(); stopAnim = null
-        stop = 0f
-        onStopEnd = null
-    }
-
-    /** Back to five quiet bars. */
+    /** Back to a flat line. */
     fun clear() {
-        endFullStop()
-        target.fill(0f); shown.fill(0f)
+        levels.fill(0f); count = 0
         invalidate()
-    }
-
-    /**
-     * The floating mic re-adds this view when it changes edge, so a full stop in progress keeps its timeout:
-     * [endStop] still has to run, or the strip would stay out.
-     */
-    override fun onDetachedFromWindow() {
-        stopAnim?.end()
-        super.onDetachedFromWindow()
     }
 
     override fun onDraw(canvas: Canvas) {
-        val barW = 3 * d; val gap = 3 * d
-        var x = (width - BARS * barW - (BARS - 1) * gap) / 2f
-        val mid = height / 2f
-        var moving = false
-        if (stop < 1f) for (i in 0 until BARS) {
-            val delta = target[i] - shown[i]
-            if (delta > 0.02f || delta < -0.02f) { shown[i] += delta * 0.5f; moving = true } else shown[i] = target[i]
-            val v = shown[i]
-            val h = (MIN_H + (MAX_H - MIN_H) * v * (1f - stop)) * d
-            paint.color = when {
-                v > PEAK -> Hardware.VERMILION
-                v > QUIET -> Hardware.BONE
-                else -> Hardware.BAR_REST
+        val w = width.toFloat(); val h = height.toFloat()
+        canvas.drawRoundRect(0f, 0f, w, h, radiusPx, radiusPx, well)
+        canvas.drawRoundRect(d / 2, d / 2, w - d / 2, h - d / 2, radiusPx, radiusPx, wellEdge)
+        val mid = h / 2
+        when (mode) {
+            Mode.LINE -> {
+                line.shader = null
+                line.color = ColorUtils.setAlphaComponent(ink, 158) // 62%
+                canvas.drawLine(w * 0.14f, mid, w * 0.86f, mid, line)
             }
-            paint.alpha = (255 * (1f - stop)).toInt()
-            canvas.drawRoundRect(x, mid - h / 2, x + barW, mid + h / 2, barW / 2, barW / 2, paint)
-            x += barW + gap
+            Mode.CARET -> {
+                val ch = h * 0.46f; val cw = 2.5f * d
+                val on = !ValueAnimator.areAnimatorsEnabled() || (SystemClock.uptimeMillis() / BLINK_MS) % 2 == 0L
+                if (on) canvas.drawRoundRect(w / 2 - cw / 2, mid - ch / 2, w / 2 + cw / 2, mid + ch / 2, cw / 2, cw / 2, caret)
+                if (ValueAnimator.areAnimatorsEnabled()) postInvalidateDelayed(BLINK_MS - SystemClock.uptimeMillis() % BLINK_MS)
+            }
+            Mode.WAVE -> drawWave(canvas, w, h, mid)
         }
-        if (stop > 0f) {
-            paint.color = Hardware.VERMILION
-            canvas.drawCircle(width / 2f, mid, 4.5f * d * stop, paint)
+    }
+
+    private fun drawWave(canvas: Canvas, w: Float, h: Float, mid: Float) {
+        val left = 6 * d; val right = w - 6 * d
+        if (shaderW != width) {
+            val faint = ColorUtils.setAlphaComponent(ink, 89)   // 35%
+            val mids = ColorUtils.setAlphaComponent(ink, 204)   // 80%
+            wave = if (keyOnLeft) LinearGradient(left, 0f, right, 0f, intArrayOf(ink, mids, faint), floatArrayOf(0f, 0.45f, 1f), Shader.TileMode.CLAMP)
+            else LinearGradient(left, 0f, right, 0f, intArrayOf(faint, mids, ink), floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
+            shaderW = width
         }
-        if (moving) postInvalidateOnAnimation()
+        line.shader = wave
+        path.reset()
+        val span = right - left
+        val steps = (span / (0.75f * d)).toInt().coerceAtLeast(8)
+        val amp = h * 0.42f
+        val cycles = span / (9f * d) // one swing every ~9dp, like speech at this scale
+        for (i in 0..steps) {
+            val t = i.toFloat() / steps
+            // Reading for this x: newest next to the key.
+            val pos = (if (keyOnLeft) 1f - t else t) * (SAMPLES - 1)
+            val a = pos.toInt().coerceIn(0, SAMPLES - 1); val b = min(SAMPLES - 1, a + 1)
+            val f = pos - a
+            val level = levels[a] * (1 - f) + levels[b] * f
+            val edge = min(1f, min(t / 0.05f, (1 - t) / 0.05f))
+            val phase = 2 * PI.toFloat() * cycles * t
+            val y = mid + amp * level * edge * (0.85f * sin(phase) + 0.15f * sin(phase * 1.9f + 0.7f))
+            val x = left + span * t
+            if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+        }
+        canvas.drawPath(path, line)
     }
 
     companion object {
-        const val BARS = 5
-        private const val MIN_H = 4f
-        private const val MAX_H = 22f
-        private const val QUIET = 0.18f
-        private const val PEAK = 0.72f
+        /** Readings across the window: the recorder gives one per 100 ms, so the last 2.4 s. */
+        const val SAMPLES = 24
+        private const val BLINK_MS = 530L
 
-        /** RMS (0..1) to bar height (0..1): speech sits well below full scale, so the low end is stretched. */
+        /** RMS (0..1) to height (0..1): speech sits well below full scale, so the low end is stretched. */
         fun loudness(rms: Float): Float = sqrt(min(1f, maxOf(0f, rms) * 10f))
     }
 }

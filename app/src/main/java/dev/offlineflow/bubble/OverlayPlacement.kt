@@ -10,6 +10,8 @@ import kotlin.math.abs
 object OverlayPlacement {
     private const val CLEAR_DP = 8
     const val EDGE_DP = 8
+    /** The floating mic and its chip keep this far from the side of the screen. */
+    const val SIDE_DP = 16
     /** Send buttons are at least this tall, and often taller than a one-line text box. */
     private const val ROW_DP = 56
     /** How much taller than the box its own row may be before an ancestor is more than the row. */
@@ -57,6 +59,7 @@ object OverlayPlacement {
     fun find(
         widths: List<Int>, height: Int, screenW: Int, imeTop: Int, topInset: Int, keepOut: List<NodeBounds>,
         preferLeft: Boolean, savedDy: Int?, density: Float, keep: Int = widths.size,
+        sidePx: Int? = null, bothEdges: Boolean = true,
     ): Spot? {
         fun px(v: Int) = (v * density).toInt()
         val minY = topInset + px(EDGE_DP)
@@ -65,10 +68,12 @@ object OverlayPlacement {
         val clear = px(CLEAR_DP)
         val wanted = (if (savedDy != null) imeTop + savedDy else imeTop - px(TOOLBAR_DP) - height).coerceIn(minY, maxY)
         val split = keep.coerceIn(0, widths.size)
-        for (sizes in listOf(0 until split, split until widths.size)) for (left in listOf(preferLeft, !preferLeft)) {
+        val edges = if (bothEdges) listOf(preferLeft, !preferLeft) else listOf(preferLeft)
+        val side = sidePx ?: px(EDGE_DP)
+        for (sizes in listOf(0 until split, split until widths.size)) for (left in edges) {
             for (size in sizes) {
                 val w = widths[size]
-                val x = if (left) px(EDGE_DP) else screenW - px(EDGE_DP) - w
+                val x = if (left) side else screenW - side - w
                 if (x < 0 || x + w > screenW) continue
                 val inWay = keepOut.filter { it.left - clear < x + w && it.right + clear > x }
                 val y = (listOf(wanted) + inWay.map { it.top - clear - height } + inWay.map { it.bottom + clear })

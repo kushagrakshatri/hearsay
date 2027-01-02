@@ -80,7 +80,6 @@ class OfflineFlowIME : InputMethodService() {
     private lateinit var dock: MicDock
     private lateinit var micHint: TextView
     private lateinit var undoKey: ImageView
-    private lateinit var styleChip: TextView
     private var style = Style.POLISHED
     private var editorPkg: String? = null
     private val nameCache = ScreenNameCache()
@@ -100,52 +99,47 @@ class OfflineFlowIME : InputMethodService() {
     }
 
     override fun onCreateInputView(): View {
-        // The fixed Field Recorder theme (no wallpaper colors); follows dark mode.
+        // Tape, following dark mode (no wallpaper colors). A fresh wrapper each time, so a theme switch while the
+        // keyboard was away is read now rather than from the old configuration.
         val t = ContextThemeWrapper(this, R.style.Theme_Hearsay)
         val ui = Ui(t)
         fun px(v: Int) = ui.dp(v)
-        val onSurface = ui.onSurface
-        val ripple = ColorStateList.valueOf(ColorUtils.setAlphaComponent(onSurface, 40))
+        val ink = ui.onSurface
+        val ink60 = ui.onSurfaceVariant
+        val ripple = ColorStateList.valueOf(ColorUtils.setAlphaComponent(ink, 40))
 
+        // Status: one sentence with a fixed icon slot, left-aligned with the style words.
+        statusIcon = ImageView(t).apply {
+            imageTintList = ColorStateList.valueOf(ink60)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
         status = TextView(t).apply {
-            textSize = 13f; setTextColor(ui.onSurfaceVariant); maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END; gravity = Gravity.CENTER
-            compoundDrawablePadding = px(6)
+            textSize = 14f; typeface = ui.font(); setTextColor(ink60); maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        val statusRow = LinearLayout(t).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             setPadding(px(16), 0, px(16), 0)
+            addView(statusIcon, LinearLayout.LayoutParams(px(17), px(17)).apply { marginEnd = px(8) })
+            addView(status, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         }
-        statusIconTint = ui.onSurfaceVariant
-        styleChip = TextView(t).apply {
-            textSize = 13f; setTextColor(onSurface); gravity = Gravity.CENTER
-            minHeight = px(36); setPadding(px(14), px(6), px(14), px(6))
-            background = RippleDrawable(ripple, ui.box(ui.surface, 9, ui.hairline), null)
-            contentDescription = "Writing style. Tap to change for this app"
-            setOnClickListener {
-                style = style.next()
-                editorPkg?.let { Style.save(this@OfflineFlowIME, it, style) }
-                text = style.label
-                say(when (style) {
-                    Style.CASUAL -> "Casual here \u00b7 relaxed, like you talk"
-                    Style.POLISHED -> "Polished here \u00b7 clean and complete"
-                    Style.VERBATIM -> "Verbatim here \u00b7 exactly what you say"
-                })
-                it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                warmStyle()
-            }
-        }
-        dock = MicDock(t).apply {
+        styleWords = LinearLayout(t).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        styleUi = ui
+        dock = MicDock(t, dev.offlineflow.Hardware.Size.KEYBOARD).apply {
             onPress(::onMicTouch)
             onAccessibilityTap = ::accessibilityTap
         }
         micHint = TextView(t).apply {
-            textSize = 12f; setTextColor(ui.onSurfaceVariant); gravity = Gravity.CENTER
-            setPadding(0, px(8), 0, 0)
+            textSize = 14f; typeface = ui.font(); setTextColor(ink60); gravity = Gravity.CENTER
         }
         fun key(icon: Int, desc: String) = ImageView(t).apply {
-            setImageResource(icon); imageTintList = ColorStateList.valueOf(onSurface)
-            scaleType = ImageView.ScaleType.CENTER; contentDescription = desc
-            background = RippleDrawable(ripple, ui.box(ui.surface, 8, ui.hairline), null)
+            setImageResource(icon); imageTintList = ColorStateList.valueOf(ink)
+            scaleType = ImageView.ScaleType.FIT_CENTER; contentDescription = desc
+            val pad = px(13); setPadding(pad, pad, pad, pad)
+            background = RippleDrawable(ripple, null, ui.box(Color.WHITE, 26))
             isClickable = true
-            layoutParams = LinearLayout.LayoutParams(0, px(48), 1f).apply { marginStart = px(2); marginEnd = px(2) }
+            layoutParams = LinearLayout.LayoutParams(px(52), px(52))
         }
         val switchKey = key(R.drawable.ic_keyboard, "Switch keyboard").apply {
             setOnClickListener { tap(it); if (Build.VERSION.SDK_INT >= 28) switchToPreviousInputMethod() }
@@ -159,9 +153,9 @@ class OfflineFlowIME : InputMethodService() {
         updateUndo()
 
         val gear = ImageView(t).apply {
-            setImageResource(R.drawable.ic_settings); imageTintList = ColorStateList.valueOf(ui.onSurfaceVariant)
+            setImageResource(R.drawable.ic_settings); imageTintList = ColorStateList.valueOf(ink)
             scaleType = ImageView.ScaleType.CENTER; contentDescription = "Hearsay settings"
-            background = RippleDrawable(ripple, null, ui.box(Color.WHITE, 9))
+            background = RippleDrawable(ripple, null, ui.box(Color.WHITE, 24))
             setOnClickListener {
                 tap(it)
                 startActivity(android.content.Intent(this@OfflineFlowIME, dev.offlineflow.SettingsActivity::class.java)
@@ -171,53 +165,99 @@ class OfflineFlowIME : InputMethodService() {
         }
         val side = { LinearLayout(t).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL } }
         val left = side().apply { addView(switchKey); addView(undoKey) }
-        val right = side().apply { addView(backKey); addView(enterKey) }
+        val right = side().apply { gravity = Gravity.CENTER_VERTICAL or Gravity.END; addView(backKey); addView(enterKey) }
         val main = LinearLayout(t).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_LTR
+            setPadding(px(10), 0, px(10), 0)
+            clipChildren = false; clipToPadding = false
             addView(left, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            addView(dock, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, px(dev.offlineflow.Hardware.HOUSING_DP))
-                .apply { marginStart = px(4); marginEnd = px(4) })
+            addView(dock, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
             addView(right, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         }
+        val hairline = View(t).apply { setBackgroundColor(ui.hairline) }
         return LinearLayout(t).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(ui.canvas)
-            setPadding(px(8), px(10), px(8), px(12))
-            // Top: style on the left, settings on the right.
+            clipChildren = false
+            addView(hairline, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, maxOf(1, px(1))))
+            // Top: the style words on the left, settings on the right.
             addView(LinearLayout(t).apply {
                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                addView(styleChip)
+                setPadding(px(16), 0, px(8), 0)
+                addView(styleWords)
                 addView(View(t), LinearLayout.LayoutParams(0, 1, 1f))
                 addView(gear, LinearLayout.LayoutParams(px(48), px(48)))
-            })
-            // What's happening, in words. While listening the level strip in the dock speaks instead.
-            addView(status, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, px(52)))
-            addView(main)
-            addView(micHint)
+            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, px(50)))
+            addView(statusRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, px(24)))
+            addView(main, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, px(96)))
+            addView(micHint, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, px(28)))
             setMic(MicButton.State.IDLE)
-            // Android 15 draws the keyboard edge to edge: keep the hint clear of the gesture bar
-            // and the system's back / switch-keyboard buttons.
-            val base = paddingBottom
+            drawStyleWords()
+            // Android 15 draws the keyboard edge to edge: keep the hint clear of the gesture bar and the system's
+            // back / switch-keyboard buttons. Start from the insets the window has now (or the usual navigation
+            // bar), so the first layout is already the right height, and lay out again whenever they change: the
+            // first show after a dark-mode switch used to keep the shorter height and clip the key row.
+            val base = px(6)
+            setPadding(0, 0, 0, base + currentNavInset())
             ViewCompat.setOnApplyWindowInsetsListener(this) { v, insets ->
                 val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars() or WindowInsetsCompat.Type.mandatorySystemGestures())
-                v.setPadding(v.paddingLeft, v.paddingTop, v.paddingRight, base + nav.bottom)
+                val bottom = base + nav.bottom
+                if (v.paddingBottom != bottom) {
+                    v.setPadding(v.paddingLeft, v.paddingTop, v.paddingRight, bottom)
+                    v.post { v.requestLayout(); v.rootView?.requestLayout() }
+                }
                 insets
             }
         }
     }
 
-    private var statusIconTint = Color.GRAY
+    /** The bottom inset the keyboard's window has right now, or the system's navigation bar height. */
+    private fun currentNavInset(): Int {
+        val live = window?.window?.decorView?.rootWindowInsets?.let {
+            WindowInsetsCompat.toWindowInsetsCompat(it)
+                .getInsets(WindowInsetsCompat.Type.navigationBars() or WindowInsetsCompat.Type.mandatorySystemGestures()).bottom
+        }
+        if (live != null && live > 0) return live
+        val id = resources.getIdentifier("navigation_bar_height", "dimen", "android")
+        return if (id > 0) resources.getDimensionPixelSize(id) else 0
+    }
 
-    /** Puts [text] on the stage, with an optional small icon before it. */
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // The service rebuilds the view for the new configuration; make sure it is measured again once shown.
+        window?.window?.decorView?.let { dv -> dv.post { ViewCompat.requestApplyInsets(dv); dv.requestLayout() } }
+    }
+
+    private lateinit var statusIcon: ImageView
+    private lateinit var styleWords: LinearLayout
+    private var styleUi: Ui? = null
+
+    /** "Casual · Polished · Verbatim": the style for this app in bold ink; tap another word to change it here. */
+    private fun drawStyleWords() {
+        if (!::styleWords.isInitialized) return
+        val ui = styleUi ?: return
+        styleWords.removeAllViews()
+        styleWords.addView(ui.words(Style.entries.map { it to it.label }, style, 15f) { picked ->
+            if (picked == style) return@words
+            style = picked
+            editorPkg?.let { Style.save(this@OfflineFlowIME, it, style) }
+            styleWords.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            drawStyleWords()
+            say(when (style) {
+                Style.CASUAL -> "Casual here \u00b7 relaxed, like you talk"
+                Style.POLISHED -> "Polished here \u00b7 clean and complete"
+                Style.VERBATIM -> "Verbatim here \u00b7 exactly what you say"
+            }, R.drawable.ic_edit)
+            warmStyle()
+        })
+    }
+
+    /** Puts [text] in the status line, with [icon] in the fixed icon slot (empty when null, so text never moves). */
     private fun say(text: String, icon: Int? = null) {
         if (!::status.isInitialized) return
         status.text = text
-        val d = icon?.let { resources.getDrawable(it, null)?.mutate() }?.apply {
-            val sz = (16 * resources.displayMetrics.density).toInt()
-            setBounds(0, 0, sz, sz); setTint(statusIconTint)
-        }
-        status.setCompoundDrawablesRelative(d, null, null, null)
+        if (icon != null) statusIcon.setImageResource(icon) else statusIcon.setImageDrawable(null)
     }
 
     private fun secs(ms: Long) = if (ms < 1000) "$ms ms" else "%.1f s".format(ms / 1000f)
@@ -227,7 +267,7 @@ class OfflineFlowIME : InputMethodService() {
         if (!::dock.isInitialized) return
         dock.state = state
         micHint.text = when (state) {
-            MicButton.State.IDLE -> "Hold to talk · tap for hands-free"
+            MicButton.State.IDLE -> "Hold to speak \u00b7 tap for hands-free"
             MicButton.State.LISTENING -> "Let go when done"
             MicButton.State.HANDS_FREE -> "Pause or tap to stop"
             MicButton.State.BUSY -> ""
@@ -321,16 +361,16 @@ class OfflineFlowIME : InputMethodService() {
             nameCache.put(key, runCatching { namesNearCursor() }.getOrDefault(emptyList()), SystemClock.elapsedRealtime())
         }
         style = Style.forEditor(this, info)
-        styleChip.text = style.label
+        drawStyleWords()
         when {
             !hasMicPermission() -> say("Open Hearsay to allow the microphone")
             !speechAvailable() -> say("Open Hearsay to download a voice model")
-            practice -> say("Practice box \u00b7 stays on this phone", R.drawable.ic_lock)
+            practice -> say("Practice box. Nothing here is saved or sent.", R.drawable.ic_lock)
             CloudClient.speechOn(this) -> say("Cloud speech is on")
             // The one-pass voice model cleans up by itself; cloud cleanup only applies to a lab engine.
             !models.selected.singlePassCleanup && CloudText.usingPlan(this) -> say("Voice on this phone \u00b7 cleanup by ChatGPT", R.drawable.ic_sparkle)
             !models.selected.singlePassCleanup && CloudText.on(this) -> say("Voice on this phone \u00b7 cloud cleanup")
-            else -> say("Private \u00b7 everything stays on this phone", R.drawable.ic_lock)
+            else -> say("Ready. Everything stays on this phone.", R.drawable.ic_lock)
         }
         warmUp()
     }
@@ -440,7 +480,7 @@ class OfflineFlowIME : InputMethodService() {
         recordingIn = sessions.current
         if (!Brain.isSinglePassSpeech(this, models, local) && (!Brain.engineLoaded(models.selected) || !Brain.cleanerLoaded(models))) warmUp()
         setMic(MicButton.State.LISTENING)
-        status.text = ""; status.setCompoundDrawablesRelative(null, null, null, null)
+        say("Listening\u2026", R.drawable.ic_mic_line)
         val gate = SpeechGate.create(assets)
         buzz()
         // Names already in the field, for the cleanup model's live stretches (Hearsay Clean + names); the text before the
@@ -484,7 +524,7 @@ class OfflineFlowIME : InputMethodService() {
         say(when {
             !Brain.engineLoaded(models.selected) -> "Warming up\u2026"
             else -> "Writing it down\u2026"
-        })
+        }, R.drawable.ic_edit)
         val t0 = SystemClock.elapsedRealtime()
         val timing = dev.offlineflow.core.Timing().apply { this.livePauses = livePauses; liveCuts = rec.cutCounts; audioMs = audio.size * 1000L / Recorder.SAMPLE_RATE
             this.upAt = upAt; recorderDrainMs = drainMs; stages["audio_flushed"] = drainMs }

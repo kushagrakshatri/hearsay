@@ -21,6 +21,8 @@ import android.widget.RadioGroup
 import android.widget.TextView
 import androidx.annotation.AttrRes
 import androidx.annotation.DrawableRes
+import androidx.core.content.ContextCompat
+import androidx.core.content.res.ResourcesCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -33,26 +35,45 @@ import com.google.android.material.textfield.TextInputLayout
 import com.google.android.material.R as M
 
 /**
- * The Field Recorder hardware motif. Theme-independent on purpose: the floating mic sits on other apps,
- * light or dark, and Home and the keyboard repeat exactly the same object.
+ * The Tape motif: the mic is the only physical object (a vermilion key in a charcoal housing); everything
+ * else is paper, two inks and hairlines. The housing and key follow dark mode with the rest of the app.
  */
 object Hardware {
-    const val CHARCOAL = 0xFF141413.toInt()
-    const val RIM = 0x29FFFFFF
-    const val VERMILION = 0xFFFF4D00.toInt()
-    const val VERMILION_PRESSED = 0xFFE04300.toInt()
-    /** Dark on vermilion: about 5.5:1. */
-    const val GLYPH = CHARCOAL
-    const val BONE = 0xFFF4F2ED.toInt()
-    const val BAR_REST = 0xFF52504A.toInt()
-    const val BUSY_KEY = 0xFF2C2C29.toInt()
-    const val BUSY_TRACK = 0x33F4F2ED
+    /** Housing sizes (dp): Home's big instrument, the keyboard's, and the floating mic's. */
+    enum class Size(val width: Int, val height: Int, val keyWidth: Int, val radius: Int, val glyph: Int) {
+        HOME(216, 84, 84, 29, 36),
+        KEYBOARD(184, 64, 60, 22, 26),
+        FLOATING(112, 52, 50, 18, 22),
+    }
+    const val PAD_DP = 6
+    const val GAP_DP = 6
 
-    /** 48dp key + 5dp of housing each side = 58dp at rest; the strip adds 46dp = 104dp. */
-    const val KEY_DP = 48
-    const val HOUSING_PAD_DP = 5
-    const val STRIP_DP = 46
-    const val HOUSING_DP = KEY_DP + 2 * HOUSING_PAD_DP
+    /** The glyph on the key: warm white, both themes. */
+    const val GLYPH = 0xFFFFF6F0.toInt()
+    /** Warm brown shadow under the housing (light only). */
+    const val SHADOW = 0x61281A0A
+
+    fun dark(ctx: Context) =
+        (ctx.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+    fun vermilion(ctx: Context) = ContextCompat.getColor(ctx, R.color.tape_vermilion)
+    fun vermTop(ctx: Context) = ContextCompat.getColor(ctx, R.color.tape_verm_top)
+    fun vermBottom(ctx: Context) = ContextCompat.getColor(ctx, R.color.tape_verm_bottom)
+    fun housingTop(ctx: Context) = ContextCompat.getColor(ctx, R.color.tape_housing_top)
+    fun housingBottom(ctx: Context) = ContextCompat.getColor(ctx, R.color.tape_housing_bottom)
+    fun housingEdge(ctx: Context) = ContextCompat.getColor(ctx, R.color.tape_housing_edge)
+    fun onHousing(ctx: Context) = ContextCompat.getColor(ctx, R.color.tape_on_housing)
+}
+
+/** Tape type: Inter for the UI, JetBrains Mono for words while they stream in. */
+object Type {
+    private var inter: Typeface? = null
+    private var mono: Typeface? = null
+    private fun family(ctx: Context) = inter ?: (runCatching { ResourcesCompat.getFont(ctx, R.font.inter) }.getOrNull()
+        ?: Typeface.SANS_SERIF).also { inter = it }
+    /** [weight]: 400 regular, 500 medium, 600 semibold. */
+    fun ui(ctx: Context, weight: Int = 400): Typeface = Typeface.create(family(ctx), weight, false)
+    fun mono(ctx: Context): Typeface = mono ?: (runCatching { ResourcesCompat.getFont(ctx, R.font.jetbrains_mono) }.getOrNull()
+        ?: Typeface.MONOSPACE).also { mono = it }
 }
 
 /** Small view builders shared by Settings and Setup, so both screens look the same. */
@@ -75,7 +96,9 @@ class Ui(val ctx: Context) {
     val error get() = color(M.attr.colorError)
     val dark get() = (ctx.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
 
-    private val medium = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+    val vermilion get() = Hardware.vermilion(ctx)
+
+    fun font(weight: Int = 400) = Type.ui(ctx, weight)
 
     /** A rounded rectangle with an optional 1dp border. */
     fun box(fill: Int, radiusDp: Int, stroke: Int? = null) = GradientDrawable().apply {
@@ -83,28 +106,32 @@ class Ui(val ctx: Context) {
         if (stroke != null) setStroke(maxOf(1, dp(1)), stroke)
     }
 
-    /** The small vermilion square that marks Hearsay. */
-    fun mark(sizeDp: Int = 11) = View(ctx).apply {
-        background = box(Hardware.VERMILION, maxOf(3, sizeDp / 4))
+    /** The Hearsay mark: the vermilion key with the flat line and the caret. */
+    fun mark(sizeDp: Int = 24) = ImageView(ctx).apply {
+        setImageResource(R.drawable.ic_hearsay_mark)
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
     }
 
     fun title(t: String, size: Float = 22f) = TextView(ctx).apply {
-        text = t; textSize = size; typeface = medium; setTextColor(onSurface)
+        text = t; textSize = size; typeface = font(600); setTextColor(onSurface); letterSpacing = -0.015f
     }
 
-    fun body(t: String, size: Float = 15f) = TextView(ctx).apply {
-        text = t; textSize = size; setTextColor(onSurface); setLineSpacing(0f, 1.15f)
+    fun body(t: String, size: Float = 16f) = TextView(ctx).apply {
+        text = t; textSize = size; typeface = font(); setTextColor(onSurface); setLineSpacing(0f, 1.2f)
+        breakStrategy = android.text.Layout.BREAK_STRATEGY_BALANCED
     }
 
-    fun hint(t: String) = TextView(ctx).apply {
-        text = t; textSize = 14f; setTextColor(onSurfaceVariant); setLineSpacing(0f, 1.15f)
+    /** The second ink: 60% of the first. Never smaller than 13sp. */
+    fun hint(t: String, size: Float = 15f) = TextView(ctx).apply {
+        text = t; textSize = maxOf(13f, size); typeface = font(); setTextColor(onSurfaceVariant); setLineSpacing(0f, 1.2f)
+        breakStrategy = android.text.Layout.BREAK_STRATEGY_BALANCED
     }
 
+    /** A section label in a list: words, not caps. */
     fun overline(t: String) = TextView(ctx).apply {
-        text = t.uppercase(); textSize = 11f; letterSpacing = 0.06f
-        typeface = medium; setTextColor(onSurfaceVariant)
-        setPadding(dp(2), dp(14), dp(2), dp(8))
+        text = t; textSize = 14f; typeface = font(600); setTextColor(onSurfaceVariant)
+        setPadding(0, dp(18), 0, dp(2))
     }
 
     fun filled(label: String, action: () -> Unit) = MaterialButton(ctx).apply {
@@ -127,16 +154,12 @@ class Ui(val ctx: Context) {
             text = label; isAllCaps = false; cornerRadius = dp(9); setOnClickListener { action() }
         }
 
-    /** A flat card: surface, 12dp corners, a 1dp hairline. */
-    fun card(vararg children: View) = flatCard().apply {
-        addView(column(dp(14), dp(14)).apply { children.forEach { addView(it) } })
-    }
+    /** Tape has no boxed cards: a group of views on the paper, spaced from what follows. */
+    fun card(vararg children: View) = flatCard().apply { children.forEach { addView(it) } }
 
-    fun flatCard() = MaterialCardView(ctx).apply {
-        radius = dp(12).toFloat(); cardElevation = 0f; strokeWidth = maxOf(1, dp(1)); strokeColor = hairline
-        setCardBackgroundColor(surface)
+    fun flatCard() = column().apply {
         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            .apply { bottomMargin = dp(10) }
+            .apply { bottomMargin = dp(16) }
     }
 
     fun column(padH: Int = 0, padV: Int = 0) = LinearLayout(ctx).apply {
@@ -178,44 +201,53 @@ class Ui(val ctx: Context) {
         v.setBackgroundResource(tv.resourceId)
     }
 
-    private fun rowTitle(title: String) = body(title, 14f).apply { typeface = medium }
+    private fun rowTitle(title: String) = body(title, 17f).apply { typeface = font(500); letterSpacing = -0.005f }
+
+    private fun rowSummary(summary: TextView) = summary.apply {
+        textSize = 15f; typeface = font(); setTextColor(onSurfaceVariant); setLineSpacing(0f, 1.2f)
+        breakStrategy = android.text.Layout.BREAK_STRATEGY_BALANCED
+        setPadding(0, dp(3), 0, 0)
+    }
 
     private fun rowText(title: String, summary: TextView) = column().apply {
         addView(rowTitle(title))
-        addView(summary.apply { textSize = 12f; setTextColor(onSurfaceVariant); setPadding(0, dp(2), 0, 0) })
+        addView(rowSummary(summary))
     }
 
-    /** A settings row: icon in a crisp 8dp square, title, live summary, chevron. */
+    /** A list row on the paper: title, live summary, chevron. [iconRes] is not drawn (Tape rows carry no icons). */
+    @Suppress("UNUSED_PARAMETER")
     fun listRow(@DrawableRes iconRes: Int, title: String, summary: TextView, onClick: () -> Unit) = row().apply {
-        minimumHeight = dp(64); setPadding(dp(14), dp(10), dp(12), dp(10))
+        minimumHeight = dp(64); setPadding(0, dp(13), 0, dp(13))
         isClickable = true; isFocusable = true
         ripple(this)
         setOnClickListener { onClick() }
-        addView(FrameLayout(ctx).apply {
-            background = box(surfaceMuted, 8, hairline)
-            addView(icon(iconRes, onSurface, 18), FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
-        }, LinearLayout.LayoutParams(dp(34), dp(34)))
-        addView(rowText(title, summary).apply { setPadding(dp(12), 0, dp(8), 0) },
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        addView(icon(R.drawable.ic_chevron, onSurfaceVariant, 18))
+        addView(rowText(title, summary), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        addView(icon(R.drawable.ic_chevron, onSurfaceVariant, 24).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        })
     }
 
-    /** An on/off switch: ink when on in light, vermilion in dark. */
+    /** An on/off switch, vermilion when on in light and dark; off is an ink-60 outline. */
     fun switch(on: Boolean, change: (Boolean) -> Unit) = MaterialSwitch(ctx).apply {
         isChecked = on
-        val checked = intArrayOf(android.R.attr.state_checked)
-        trackTintList = ColorStateList(arrayOf(checked, intArrayOf()),
-            intArrayOf(if (dark) Hardware.VERMILION else onSurface, hairlineStrong))
-        thumbTintList = ColorStateList.valueOf(Color.WHITE)
-        trackDecorationTintList = ColorStateList.valueOf(Color.TRANSPARENT)
+        tapeSwitch(this)
         setOnCheckedChangeListener { _, v -> change(v) }
+    }
+
+    fun tapeSwitch(sw: MaterialSwitch) = sw.apply {
+        val checked = intArrayOf(android.R.attr.state_checked)
+        val states = arrayOf(checked, intArrayOf())
+        trackTintList = ColorStateList(states, intArrayOf(vermilion, Color.TRANSPARENT))
+        trackDecorationTintList = ColorStateList(states, intArrayOf(Color.TRANSPARENT, onSurfaceVariant))
+        thumbTintList = ColorStateList(states, intArrayOf(Color.WHITE, onSurfaceVariant))
+        thumbIconTintList = ColorStateList.valueOf(Color.TRANSPARENT)
     }
 
     /** A title and line with [control]; the whole row toggles it. TalkBack reads the switch with both lines. */
     fun switchRow(title: String, summary: String, control: MaterialSwitch) = row().apply {
-        minimumHeight = dp(64); setPadding(dp(14), dp(10), dp(14), dp(10))
+        minimumHeight = dp(64); setPadding(0, dp(13), 0, dp(13))
         addView(rowText(title, TextView(ctx).apply { text = summary }).apply {
-            setPadding(0, 0, dp(12), 0)
+            setPadding(0, 0, dp(16), 0)
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         control.contentDescription = "$title. $summary"
@@ -225,54 +257,65 @@ class Ui(val ctx: Context) {
         isFocusable = false
     }
 
-    /** A one-of-few control: radio buttons dressed as segments, so TalkBack reads them as radio buttons. */
-    fun <T> segmented(options: List<Pair<T, String>>, selected: T, pick: (T) -> Unit) = RadioGroup(ctx).apply {
-        orientation = RadioGroup.HORIZONTAL
-        background = box(surfaceMuted, 8, hairline)
-        setPadding(dp(3), dp(3), dp(3), dp(3))
-        options.forEach { (value, label) ->
-            val radio = RadioButton(ctx).apply {
-                id = View.generateViewId()
-                text = label; textSize = 12f; gravity = Gravity.CENTER; maxLines = 2
-                buttonDrawable = null
-                minHeight = dp(42); minimumHeight = dp(42)
-                setPadding(dp(4), 0, dp(4), 0)
-                setTextColor(ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-                    intArrayOf(onSurface, onSurfaceVariant)))
-                background = StateListDrawable().apply {
-                    addState(intArrayOf(android.R.attr.state_checked), box(surface, 6, hairline))
-                    addState(intArrayOf(), ColorDrawable(Color.TRANSPARENT))
+    /**
+     * A one-of-few choice as tappable words ("Short · Normal · Long"): the selected word in bold ink, the rest in
+     * ink 60. TalkBack reads each word as a radio button. [size] in sp.
+     */
+    fun <T> words(options: List<Pair<T, String>>, selected: T, size: Float = 17f, pick: (T) -> Unit): LinearLayout {
+        val row = row().apply { gravity = Gravity.CENTER_VERTICAL or Gravity.START }
+        options.forEachIndexed { i, (value, label) ->
+            if (i > 0) row.addView(TextView(ctx).apply {
+                text = "\u00b7"; textSize = size; typeface = font(); setTextColor(onSurfaceVariant)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                setPadding(dp(7), 0, dp(7), 0)
+            })
+            val on = value == selected
+            row.addView(TextView(ctx).apply {
+                text = label; textSize = size
+                typeface = font(if (on) 600 else 400)
+                setTextColor(if (on) onSurface else onSurfaceVariant)
+                minHeight = dp(40); gravity = Gravity.CENTER_VERTICAL
+                isClickable = true; isFocusable = true
+                if (android.os.Build.VERSION.SDK_INT >= 30) stateDescription = if (on) "Selected" else "Not selected"
+                accessibilityDelegate = object : View.AccessibilityDelegate() {
+                    override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
+                        super.onInitializeAccessibilityNodeInfo(host, info)
+                        info.className = RadioButton::class.java.name
+                        info.isCheckable = true; info.isChecked = on
+                    }
                 }
-            }
-            addView(radio, RadioGroup.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            if (value == selected) check(radio.id)
-            radio.setOnClickListener { pick(value) }
+                setOnClickListener { pick(value) }
+            })
         }
+        return row
     }
 
-    /** A title over a segmented control, as one row of a group. */
-    fun segmentedRow(title: String, control: View) = column(dp(14), dp(12)).apply {
+    /** A title, its choice words and a one-line meaning of the current choice. */
+    fun choiceRow(title: String, words: View, meaning: String) = column().apply {
+        setPadding(0, dp(13), 0, dp(13))
         addView(rowTitle(title))
-        addView(control, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            .apply { topMargin = dp(8) })
+        addView(words, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        addView(rowSummary(TextView(ctx).apply { text = meaning }).apply { setPadding(0, 0, 0, 0) })
     }
 
-    /** A card holding rows with hairlines between them. */
-    fun group(vararg rows: View) = flatCard().apply {
-        addView(column().apply {
-            rows.forEachIndexed { i, r ->
-                if (i > 0) addView(View(ctx).apply { setBackgroundColor(hairline) },
-                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, maxOf(1, dp(1))))
-                addView(r)
-            }
-        })
+    /** Rows on the paper with hairlines between them (no card). */
+    fun group(vararg rows: View) = column().apply {
+        rows.forEachIndexed { i, r ->
+            if (i > 0) addView(hairlineView())
+            addView(r)
+        }
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
     }
 
-    /** A small filled pill, e.g. "Recommended". */
+    fun hairlineView() = View(ctx).apply {
+        setBackgroundColor(hairline)
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, maxOf(1, dp(1)))
+    }
+
+    /** A small word in ink 60, e.g. "Recommended". */
     fun badge(t: String) = TextView(ctx).apply {
-        text = t; textSize = 11f; setTextColor(onSurface)
+        text = t; textSize = 13f; typeface = font(500); setTextColor(onSurfaceVariant)
         setPadding(dp(8), dp(2), dp(8), dp(2))
-        background = box(surfaceMuted, 8, hairline)
     }
 
     fun space(h: Int) = View(ctx).apply { layoutParams = LinearLayout.LayoutParams(1, dp(h)) }

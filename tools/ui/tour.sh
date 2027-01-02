@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Screenshot tour of the Field Recorder UI, light and dark. Runs on the CI emulator (screens job).
+# Screenshot tour of the Tape UI, light and dark. Runs on the CI emulator (screens job).
 #   A. Home and every Settings screen and sheet, scrolled to the end, fresh install (no mic, no model), light
 #      and dark; the hidden Diagnostics & Labs sheet (five taps on the version line) once.
 #   B. The voice model is fetched on the runner while A runs and copied into app storage (the same files and
@@ -86,7 +86,7 @@ for mode in light dark; do
   scroll_all $mode-home
   app 1; shot $mode-settings-1
   scroll_all $mode-settings
-  for s in "Floating mic" "Dictionary" "Snippets" "Voice model storage"; do
+  for s in "Floating mic" "Dictionary" "Snippets" "Voice model"; do
     tag=$(echo "$s" | tr 'A-Z ' 'a-z-')
     app 1
     # One shot: these sheets fit on screen, and a swipe that starts above a short sheet dismisses it.
@@ -97,7 +97,8 @@ for mode in light dark; do
     app 1
     # The version line is the last thing on the page.
     for i in 1 2 3 4 5 6; do $UI up; done
-    xy=$(python3 -c 'import sys; sys.path.insert(0, "tools/ui"); import ui; p = ui.find("Tap 5"); print(*p) if p else None')
+    # The quiet "Hearsay 0.1.0 (N)" line; five taps on it open Diagnostics & Labs.
+    xy=$(python3 -c 'import sys; sys.path.insert(0, "tools/ui"); import ui; p = ui.find("Hearsay 0."); print(*p) if p else None')
     if [ -n "$xy" ] && [ "$xy" != None ]; then
       for i in 1 2 3 4 5; do adb shell input tap $xy; done
       shot lab-1 1.5; scroll_all lab
@@ -167,10 +168,11 @@ for mode in light dark; do
     set -- $key; kx=$1; ky=$2
     dictate kbd-$mode "$key" chat
     handsfree kbd-$mode "$key"
-    # The style chip (top left of the keyboard, ~104 dp above the key's center) cycles the style for this app.
+    # The style words (top left of the keyboard, ~97 dp above the key's center): Casual · Polished · Verbatim.
     chat; sleep 3; shot kbd-$mode-idle-2 1
     if [ $mode = light ]; then
-      for st in 1 2 3; do adb shell input tap 110 $((ky - 273)); sleep 0.8; fast kbd-light-style-tap$st; done
+      for st in "302 polished" "507 verbatim" "110 casual"; do set -- $st
+        adb shell input tap $1 $((ky - 255)); sleep 0.8; fast kbd-light-style-$2; done
     fi
   else log "MISSING keyboard mic key"; fi
   adb shell input keyevent BACK

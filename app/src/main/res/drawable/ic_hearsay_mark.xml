@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Hearsay mark: the vermilion key with the flat ink line and the caret. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+    <path android:fillColor="@color/tape_vermilion"
+        android:pathData="M7,0h10a7,7 0 0,1 7,7v10a7,7 0 0,1 -7,7h-10a7,7 0 0,1 -7,-7v-10a7,7 0 0,1 7,-7z" />
+    <path android:strokeColor="#FFFFF6F0" android:strokeWidth="2" android:strokeLineCap="round"
+        android:pathData="M5.5,12L13.2,12" />
+    <path android:strokeColor="#FFFFF6F0" android:strokeWidth="2.2" android:strokeLineCap="round"
+        android:pathData="M17.2,7.2L17.2,16.8" />
+</vector>

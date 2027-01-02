@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Field Recorder, dark: same roles as values/themes.xml; the colors come from values-night/colors.xml. -->
+    <!-- Tape (was Field Recorder), dark: same roles as values/themes.xml; the colors come from values-night/colors.xml. -->
     <style name="Theme.Hearsay" parent="Theme.Material3.DayNight.NoActionBar">
-        <item name="colorPrimary">@color/fr_ink</item>
-        <item name="colorOnPrimary">@color/fr_canvas</item>
+        <item name="colorPrimary">@color/tape_vermilion</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
         <item name="colorPrimaryContainer">@color/fr_surface_muted</item>
         <item name="colorOnPrimaryContainer">@color/fr_ink</item>
         <item name="colorPrimaryInverse">@color/fr_canvas</item>
@@ -35,6 +35,10 @@
         <item name="colorError">@color/fr_error</item>
         <item name="colorOnError">@color/fr_on_error</item>
         <item name="elevationOverlayEnabled">false</item>
+        <item name="android:fontFamily">@font/inter</item>
+        <item name="fontFamily">@font/inter</item>
+        <item name="android:textColorHint">@color/tape_ink60</item>
+        <item name="bottomSheetDialogTheme">@style/ThemeOverlay.Hearsay.BottomSheet</item>
         <item name="android:windowBackground">@color/fr_canvas</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
