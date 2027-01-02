@@ -780,8 +780,13 @@ class BubbleService : AccessibilityService() {
         val dockBox = TargetFinder.NodeBounds(dockX + shadowPad, dockSpot.y + shadowPad, dockX + dockW - shadowPad, dockSpot.y + dockH - shadowPad)
         val level = dockSpot.y + (dockH - h) / 2
         val chipLeft = !dockSpot.left
+        // A tall box being typed in (an email body) is mostly empty room: the chip keeps off its first line only,
+        // as it does for other text boxes, instead of being pushed up onto the Subject and To lines.
+        val row = editorRow?.let { e ->
+            if (e.height > screenSize().second / 3) TargetFinder.NodeBounds(e.left, e.top, e.right, e.top + dp(TALL_BOX_LINE_DP)) else e
+        }
         // Keep off the box being typed in, the mic, and any other text on screen (a Subject line, a To field).
-        val keepOut = listOfNotNull(editorRow, dockBox) + textOnScreen()
+        val keepOut = listOfNotNull(row, dockBox) + textOnScreen()
         val spot = OverlayPlacement.find(listOf(w), h, screenW, imeTop, statusBarHeight(), keepOut,
             chipLeft, level - imeTop, resources.displayMetrics.density, 1, sidePx = side - shadowPad, bothEdges = false)
             ?: OverlayPlacement.find(listOf(w), h, screenW, imeTop, statusBarHeight(), listOfNotNull(editorRow, dockBox),
