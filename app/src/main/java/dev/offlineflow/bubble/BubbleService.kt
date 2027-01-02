@@ -663,7 +663,7 @@ class BubbleService : AccessibilityService() {
 
     /**
      * Bounds of the text fields and lines of text in the app's windows (not the keyboard, not Hearsay), so the chip
-     * never sits on words. Very tall boxes (a whole-page editor) are left out: they would leave nowhere at all.
+     * never sits on words. Of a text box only its first 56dp count, so a tall empty editor still leaves room.
      */
     private fun textOnScreen(): List<TargetFinder.NodeBounds> {
         val out = mutableListOf<TargetFinder.NodeBounds>()
@@ -677,8 +677,11 @@ class BubbleService : AccessibilityService() {
             if (budget-- <= 0 || depth > 40) return
             if (n.packageName?.toString() == packageName) return
             n.getBoundsInScreen(r)
-            if (n.isVisibleToUser && r.width() > 0 && r.height() in 1 until screenH / 3 &&
-                (n.isEditable || !n.text.isNullOrBlank())) out += TargetFinder.NodeBounds(r.left, r.top, r.right, r.bottom)
+            if (n.isVisibleToUser && r.width() > 0 && r.height() > 0) {
+                // A tall text box (an email body) is mostly empty room: keep off its first line only.
+                if (n.isEditable) out += TargetFinder.NodeBounds(r.left, r.top, r.right, minOf(r.bottom, r.top + dp(TALL_BOX_LINE_DP)))
+                else if (!n.text.isNullOrBlank() && r.height() < screenH / 3) out += TargetFinder.NodeBounds(r.left, r.top, r.right, r.bottom)
+            }
             for (i in 0 until n.childCount) runCatching { n.getChild(i) }.getOrNull()?.let { walk(it, depth + 1) }
         }
         roots.forEach { runCatching { walk(it, 0) } }
@@ -1486,6 +1489,7 @@ class BubbleService : AccessibilityService() {
 
     companion object {
         private const val TAG = "HearsayBubble"
+        private const val TALL_BOX_LINE_DP = 56
         private const val TAP_MS = 350L
         private const val CHECK_DEBOUNCE_MS = 120L
         /** Measure the composer row again this long after the draft changes. */
