@@ -15,6 +15,7 @@ object Keyboards {
     fun hearsaySelected(ctx: Context): Boolean {
         if (Build.VERSION.SDK_INT >= 34) {
             val info = runCatching { ctx.getSystemService(InputMethodManager::class.java)?.currentInputMethodInfo }.getOrNull()
+            if (dev.offlineflow.BuildConfig.DEBUG) android.util.Log.d("HearsayIme", "current IME: ${info?.id}")
             if (info != null) return info.packageName == ctx.packageName
         }
         val id = runCatching { Settings.Secure.getString(ctx.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD) }.getOrNull()

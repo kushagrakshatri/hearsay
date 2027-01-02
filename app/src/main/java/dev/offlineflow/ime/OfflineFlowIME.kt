@@ -139,7 +139,8 @@ class OfflineFlowIME : InputMethodService() {
             val pad = px(13); setPadding(pad, pad, pad, pad)
             background = RippleDrawable(ripple, null, ui.box(Color.WHITE, 26))
             isClickable = true
-            layoutParams = LinearLayout.LayoutParams(px(52), px(52))
+            // 52dp each, shrinking evenly on a narrow screen rather than pushing into the housing.
+            layoutParams = LinearLayout.LayoutParams(0, px(52), 1f)
         }
         val switchKey = key(R.drawable.ic_keyboard, "Switch keyboard").apply {
             setOnClickListener { tap(it); if (Build.VERSION.SDK_INT >= 28) switchToPreviousInputMethod() }
@@ -163,7 +164,7 @@ class OfflineFlowIME : InputMethodService() {
                     .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
             }
         }
-        val side = { LinearLayout(t).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL } }
+        val side = { LinearLayout(t).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; weightSum = 2f } }
         val left = side().apply { addView(switchKey); addView(undoKey) }
         val right = side().apply { gravity = Gravity.CENTER_VERTICAL or Gravity.END; addView(backKey); addView(enterKey) }
         val main = LinearLayout(t).apply {

@@ -41,7 +41,12 @@ bar() {
   adb shell am broadcast -a com.android.systemui.demo -e command network -e wifi show -e level 4 -e mobile show -e level 4 -e datatype none >/dev/null
   adb shell am broadcast -a com.android.systemui.demo -e command notifications -e visible false >/dev/null
 }
-app() { adb shell am force-stop $P; adb shell am start -n $P/$N.SettingsActivity --ei tab ${1:-0} >/dev/null; sleep 3; }
+# Force-stopping the app also stops its keyboard, and Android then falls back to another one: with KEEP_IME=1
+# the Hearsay keyboard is picked again before the screen opens, so Home reads Ready as it would on a phone.
+KEEP_IME=0
+app() { adb shell am force-stop $P
+  [ $KEEP_IME = 1 ] && { adb shell ime set $P/$N.ime.OfflineFlowIME >/dev/null; sleep 1; }
+  adb shell am start -n $P/$N.SettingsActivity --ei tab ${1:-0} >/dev/null; sleep 3; }
 prefs() { # extra xml lines
   adb shell am force-stop $P; adb shell run-as $P mkdir -p shared_prefs
   { echo "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>"; echo "<map>"
@@ -119,8 +124,11 @@ adb shell run-as $P ls -l files/models/lfm3-audio-2b | tee $OUT/models.txt
 adb shell pm grant $P android.permission.RECORD_AUDIO
 adb shell ime enable $P/$N.ime.OfflineFlowIME
 adb shell ime set $P/$N.ime.OfflineFlowIME
+KEEP_IME=1
 night light; bar
 app 0; shot ready-light-home 2
+adb shell dumpsys input_method | grep -m2 -i "mCurMethodId\|curId=" | tee -a $OUT/timeline.txt
+adb logcat -d -s HearsayIme:* | tail -3 | tee -a $OUT/timeline.txt
 app 1; shot ready-light-settings-1; scroll_all ready-light-settings
 adb shell rm -f $DEMO/next.pcm $DEMO/bubble.txt
 head -c 256000 /dev/zero > /tmp/silence.pcm
@@ -183,6 +191,7 @@ NOUIA=1
 night light; bar
 if [ $(left) -gt 150 ]; then
   adb shell ime reset; sleep 1
+  KEEP_IME=0
   app 0
   adb shell settings put secure enabled_accessibility_services $P/$N.bubble.BubbleService
   adb shell settings put secure accessibility_enabled 1; sleep 3
@@ -229,6 +238,7 @@ if [ $(left) -gt 120 ]; then
   # Back to the Hearsay keyboard (ime reset turned it off), so Home reads Ready.
   adb shell ime enable $P/$N.ime.OfflineFlowIME; adb shell ime set $P/$N.ime.OfflineFlowIME
   adb shell settings get secure default_input_method | tee -a $OUT/timeline.txt
+  KEEP_IME=1
   for mode in light dark; do
     night $mode; bar
     app 0; shot home-practice-$mode-idle 2

@@ -661,6 +661,30 @@ class BubbleService : AccessibilityService() {
         chipParams = overlayParams().apply { gravity = Gravity.TOP or Gravity.LEFT }
     }
 
+    /**
+     * Bounds of the text fields and lines of text in the app's windows (not the keyboard, not Hearsay), so the chip
+     * never sits on words. Very tall boxes (a whole-page editor) are left out: they would leave nowhere at all.
+     */
+    private fun textOnScreen(): List<TargetFinder.NodeBounds> {
+        val out = mutableListOf<TargetFinder.NodeBounds>()
+        val screenH = screenSize().second
+        val roots = runCatching {
+            windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }.mapNotNull { it.root }
+        }.getOrDefault(emptyList())
+        var budget = 400
+        val r = Rect()
+        fun walk(n: AccessibilityNodeInfo, depth: Int) {
+            if (budget-- <= 0 || depth > 40) return
+            if (n.packageName?.toString() == packageName) return
+            n.getBoundsInScreen(r)
+            if (n.isVisibleToUser && r.width() > 0 && r.height() in 1 until screenH / 3 &&
+                (n.isEditable || !n.text.isNullOrBlank())) out += TargetFinder.NodeBounds(r.left, r.top, r.right, r.bottom)
+            for (i in 0 until n.childCount) runCatching { n.getChild(i) }.getOrNull()?.let { walk(it, depth + 1) }
+        }
+        roots.forEach { runCatching { walk(it, 0) } }
+        return out
+    }
+
     /** The key sits at the docked edge; the window is on its inner side. */
     private fun arrange() {
         val r = root ?: return
@@ -753,8 +777,12 @@ class BubbleService : AccessibilityService() {
         val dockBox = TargetFinder.NodeBounds(dockX + shadowPad, dockSpot.y + shadowPad, dockX + dockW - shadowPad, dockSpot.y + dockH - shadowPad)
         val level = dockSpot.y + (dockH - h) / 2
         val chipLeft = !dockSpot.left
-        val spot = OverlayPlacement.find(listOf(w), h, screenW, imeTop, statusBarHeight(), listOfNotNull(editorRow, dockBox),
+        // Keep off the box being typed in, the mic, and any other text on screen (a Subject line, a To field).
+        val keepOut = listOfNotNull(editorRow, dockBox) + textOnScreen()
+        val spot = OverlayPlacement.find(listOf(w), h, screenW, imeTop, statusBarHeight(), keepOut,
             chipLeft, level - imeTop, resources.displayMetrics.density, 1, sidePx = side - shadowPad, bothEdges = false)
+            ?: OverlayPlacement.find(listOf(w), h, screenW, imeTop, statusBarHeight(), listOfNotNull(editorRow, dockBox),
+                chipLeft, level - imeTop, resources.displayMetrics.density, 1, sidePx = side - shadowPad, bothEdges = false)
         actionHidden = spot == null
         if (spot == null) { cw.visibility = View.GONE; return }
         cp.gravity = Gravity.TOP or if (spot.left) Gravity.LEFT else Gravity.RIGHT
