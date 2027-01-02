@@ -662,7 +662,7 @@ class BubbleService : AccessibilityService() {
     }
 
     /**
-     * Bounds of the text fields and lines of text in the app's windows (not the keyboard, not Hearsay), so the chip
+     * Bounds of the text fields and lines of text in the app's windows (not the keyboard or overlays), so the chip
      * never sits on words. Of a text box only its first 56dp count, so a tall empty editor still leaves room.
      */
     private fun textOnScreen(): List<TargetFinder.NodeBounds> {
@@ -675,7 +675,8 @@ class BubbleService : AccessibilityService() {
         val r = Rect()
         fun walk(n: AccessibilityNodeInfo, depth: Int) {
             if (budget-- <= 0 || depth > 40) return
-            if (n.packageName?.toString() == packageName) return
+            // Hearsay's own overlays are not application windows, so no package check: an app screen of ours (the
+            // home practice box, the debug demo's compose screen) has text to keep off like any other app.
             n.getBoundsInScreen(r)
             if (n.isVisibleToUser && r.width() > 0 && r.height() > 0) {
                 // A tall text box (an email body) is mostly empty room: keep off its first line only.
